@@ -117,7 +117,7 @@ pub fn add(
                 let mut values = Vec::with_capacity(condition_values.len());
                 // convert each literal from the query into this field's type
                 for found in condition_values {
-                    let value = ::shoal::serde_json::from_value::<#ty>(found.value.clone())
+                    let value = found.value.read::<#ty>()
                         .map_err(|error| ::shoal::client::ShqlParseError::new(
                             format!("Failed to deserialize filter '{}': {}", #field_name_str, error),
                             found.start,

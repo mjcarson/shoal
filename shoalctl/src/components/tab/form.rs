@@ -11,8 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::serde_json::Value;
-use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, Literal, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
@@ -77,7 +76,7 @@ impl FormField {
     /// # Errors
     ///
     /// A field that needs a value and has none, or whose text is no value of its type.
-    pub fn given(&self) -> Result<Option<&Value>, String> {
+    pub fn given(&self) -> Result<Option<&Literal>, String> {
         if self.typed.touched() || self.holds {
             return self.typed.value().map(Some).map_err(str::to_owned);
         }
@@ -341,7 +340,7 @@ impl Form {
         self.fields
             .iter()
             .filter(|field| field.info.has_role(ColumnRole::Partition) || field.info.has_role(ColumnRole::Sort))
-            .map(|field| WriteField::new(field.info.name, field.typed.value().cloned().unwrap_or(Value::Null)))
+            .map(|field| WriteField::new(field.info.name, field.typed.value().cloned().unwrap_or(Literal::Null)))
             .collect()
     }
 

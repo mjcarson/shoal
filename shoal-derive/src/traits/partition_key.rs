@@ -207,7 +207,7 @@ fn single_partition_keys(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenS
         // convert each literal into the key's type
         let mut partition_keys = Vec::with_capacity(partition_values.len());
         for found in partition_values {
-            let value = ::shoal::serde_json::from_value::<#ty>(found.value.clone())
+            let value = found.value.read::<#ty>()
                 .map_err(|e| ::shoal::client::ShqlParseError::new(
                     format!("Failed to deserialize partition key: {}", e),
                     found.start,

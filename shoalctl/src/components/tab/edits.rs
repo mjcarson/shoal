@@ -11,10 +11,10 @@
 //! An edit takes its row's key and filter fields as its cell is opened, so it does not need its row afterwards: a
 //! scan's grid may let it go.
 
-use shoal::serde_json::{Map, Value};
 use shoal::shared::queries::parser::{
-    self, ColumnInfo, LITERAL_NESTING_CAP, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
+    self, ColumnInfo, LITERAL_NESTING_CAP, Literal, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
 };
+use std::collections::BTreeMap;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ use super::value::ValueEditor;
 ///
 /// * `text` - The debug text
 #[must_use]
-pub fn read_debug(text: &str) -> Option<Value> {
+pub fn read_debug(text: &str) -> Option<Literal> {
     let mut rest = text;
     let value = debug_value(&mut rest, 0)?;
     // text that goes on past a value is of something this does not know
@@ -43,13 +43,13 @@ pub fn read_debug(text: &str) -> Option<Value> {
 ///
 /// * `rest` - The text left to read
 /// * `depth` - How many lists and maps this value is inside
-fn debug_value(rest: &mut &str, depth: usize) -> Option<Value> {
+fn debug_value(rest: &mut &str, depth: usize) -> Option<Literal> {
     // held to what a literal may nest, since this calls itself for each
     if depth > LITERAL_NESTING_CAP {
         return None;
     }
     if rest.starts_with('"') {
-        return debug_string(rest).map(Value::String);
+        return debug_string(rest).map(Literal::String);
     }
     // an option is the value in it
     if let Some(inner) = rest.strip_prefix("Some(") {
@@ -80,31 +80,31 @@ fn debug_value(rest: &mut &str, depth: usize) -> Option<Value> {
 /// # Arguments
 ///
 /// * `word` - The word
-fn debug_word(word: &str) -> Option<Value> {
+fn debug_word(word: &str) -> Option<Literal> {
     match word {
         "" => return None,
-        "None" => return Some(Value::Null),
-        "true" => return Some(Value::Bool(true)),
-        "false" => return Some(Value::Bool(false)),
+        "None" => return Some(Literal::Null),
+        "true" => return Some(Literal::Bool(true)),
+        "false" => return Some(Literal::Bool(false)),
         _ => {}
     }
     // a whole number is held exactly or not at all
     let digits = word.strip_prefix('-').unwrap_or(word);
     if digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return word
-            .parse::<i64>()
-            .map(Value::from)
-            .or_else(|_| word.parse::<u64>().map(Value::from))
+            .parse::<i128>()
+            .map(Literal::from)
+            .or_else(|_| word.parse::<u128>().map(Literal::from))
             .ok();
     }
     // a float starts as a number does, so a word that reads as one, such as `inf`, stays a word
     if digits.starts_with(|c: char| c.is_ascii_digit())
         && let Ok(float) = word.parse::<f64>()
     {
-        return float.is_finite().then(|| Value::from(float));
+        return float.is_finite().then(|| Literal::from(float));
     }
     // a unit variant, a time or an id is written as its text
-    Some(Value::String(word.to_owned()))
+    Some(Literal::String(word.to_owned()))
 }
 
 /// Read the items of a list, a set or a map, past its opening bracket and through its closing one
@@ -114,20 +114,20 @@ fn debug_word(word: &str) -> Option<Value> {
 /// * `rest` - The text left to read
 /// * `close` - The closing bracket
 /// * `depth` - How many lists and maps it is inside
-fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Value> {
+fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Literal> {
     let mut items = Vec::new();
-    let mut entries = Map::new();
+    let mut entries = BTreeMap::new();
     // an empty one is told by its brackets alone
     if let Some(after) = rest.strip_prefix(close) {
         *rest = after;
-        return Some(if close == '}' { Value::Object(entries) } else { Value::Array(items) });
+        return Some(if close == '}' { Literal::Map(entries) } else { Literal::List(items) });
     }
     loop {
         let item = debug_value(rest, depth + 1)?;
         // only a map's items have a value after a colon, and a literal's keys are strings
         if close == '}' && let Some(after) = rest.strip_prefix(": ") {
             *rest = after;
-            let Value::String(key) = item else { return None };
+            let Literal::String(key) = item else { return None };
             entries.insert(key, debug_value(rest, depth + 1)?);
         } else {
             items.push(item);
@@ -140,8 +140,8 @@ fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Value> {
     }
     // some of each is neither
     match (items.is_empty(), entries.is_empty()) {
-        (false, true) => Some(Value::Array(items)),
-        (true, false) => Some(Value::Object(entries)),
+        (false, true) => Some(Literal::List(items)),
+        (true, false) => Some(Literal::Map(entries)),
         _ => None,
     }
 }
@@ -276,7 +276,7 @@ pub struct CellEditor {
     /// The cell's column, by its place in the grid
     column: usize,
     /// The value the grid shows, if it could be read
-    shown: Option<Value>,
+    shown: Option<Literal>,
     /// The value as it is typed
     typed: ValueEditor,
 }
@@ -298,8 +298,8 @@ impl CellEditor {
         column: usize,
         info: &ColumnInfo,
         validator: TypeValidator,
-        shown: Option<Value>,
-        staged: Option<Value>,
+        shown: Option<Literal>,
+        staged: Option<Literal>,
     ) -> Self {
         // start from what the cell says now
         let typed = ValueEditor::open(info, validator, staged.or_else(|| shown.clone()));
@@ -351,7 +351,7 @@ pub struct Edit {
     /// The field and the value it is to hold
     set: WriteField,
     /// The value it was shown holding, which its update is held to, if that could be read
-    shown: Option<Value>,
+    shown: Option<Literal>,
     /// What has become of it
     state: EditState,
 }
@@ -359,7 +359,7 @@ pub struct Edit {
 impl Edit {
     /// The value the cell is to hold
     #[must_use]
-    pub fn value(&self) -> &Value {
+    pub fn value(&self) -> &Literal {
         &self.set.value
     }
 
@@ -599,7 +599,7 @@ impl Edits {
 #[cfg(test)]
 mod tests {
     use shoal::serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use super::*;
 
@@ -626,7 +626,16 @@ mod tests {
             ("2026-11-05T09:30:00.5Z".to_owned(), json!("2026-11-05T09:30:00.5Z")),
             ("Released".to_owned(), json!("Released")),
         ] {
-            assert_eq!(read_debug(&text).as_ref(), Some(&value), "{text}");
+            assert_eq!(read_debug(&text), Some(value.into()), "{text}");
+        }
+        // and an integer JSON has no number for, wherever it is (F183)
+        let wide = u128::from(u64::MAX) + 1;
+        for (text, value) in [
+            (format!("{:?}", u128::MAX), Literal::from(u128::MAX)),
+            (format!("{:?}", Some(i128::MIN)), Literal::from(i128::MIN)),
+            (format!("{:?}", [1, wide]), Literal::List(vec![Literal::from(1u8), Literal::from(wide)])),
+        ] {
+            assert_eq!(read_debug(&text), Some(value), "{text}");
         }
     }
 
@@ -643,7 +652,7 @@ mod tests {
             "[1, 2",
             "{1: 2}",
             "'c'",
-            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
             "1e999",
             nested.as_str(),
         ] {
@@ -651,7 +660,7 @@ mod tests {
         }
         // what is no number is left a word, which no number's type takes
         for text in ["NaN", "inf", "-inf"] {
-            assert_eq!(read_debug(text), Some(json!(text)));
+            assert_eq!(read_debug(text), Some(Literal::from(text)));
         }
     }
 }

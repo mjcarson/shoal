@@ -29,9 +29,8 @@ use rkyv::Archive;
 use shoal::QuerySuceededOpts;
 use shoal::client::{Errors, SendOptions, Shoal, ShqlParseError};
 use shoal::serde_json::value::RawValue;
-use shoal::serde_json::{self, Value};
 use shoal::shared::protocol::error::ErrorCode;
-use shoal::shared::queries::parser::{self, ColumnRole, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{self, ColumnRole, Literal, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashSet;
 use std::fs::{File, Metadata};
@@ -51,7 +50,7 @@ pub mod pace;
 pub mod rows;
 
 use pace::{Overload, Pace};
-use rows::{Broken, Cell, Held, Object, RefusedFile, Row, RowReader};
+use rows::{Broken, Cell, Held, Object, RefusedFile, Row, RowReader, read_json};
 
 /// How many rows a bundle holds at most, as decided with the user (2026-12-24)
 pub const ROWS_A_BUNDLE: usize = 100;
@@ -262,18 +261,18 @@ impl Field {
     /// # Arguments
     ///
     /// * `cell` - The value
-    fn value(&self, cell: &Cell) -> Value {
+    fn value(&self, cell: &Cell) -> Literal {
         // nothing at all is no value, where the field may hold none
         if self.optional && !cell.quoted && cell.text.is_empty() {
-            return Value::Null;
+            return Literal::Null;
         }
-        let text = || Value::from(cell.text.as_str());
+        let text = || Literal::from(cell.text.as_str());
         if self.text {
             return text();
         }
         // a number, a bool, a list or a map is its JSON, and what is not is a type written as text, such as a date
-        match serde_json::from_str::<Value>(&cell.text) {
-            Ok(value) if !value.is_null() && self.validator.is_none_or(|judge| judge(&value).is_ok()) => value,
+        match read_json(&cell.text) {
+            Ok(value) if value != Literal::Null && self.validator.is_none_or(|judge| judge(&value).is_ok()) => value,
             _ => text(),
         }
     }
@@ -329,13 +328,13 @@ impl Source {
             .iter()
             .map(|column| {
                 let validator = S::table_field_validator(&import.table, column.name);
-                let takes = |value: Value| validator.is_some_and(|judge| judge(&value).is_ok());
+                let takes = |value: Literal| validator.is_some_and(|judge| judge(&value).is_ok());
                 Field {
                     name: column.name,
                     optional: column.optional,
                     keyed: column.has_role(ColumnRole::Partition) || column.has_role(ColumnRole::Sort),
                     // a type that takes a list too is one of any value, whose text may be of any kind
-                    text: takes(Value::from("")) && !takes(Value::Array(Vec::new())),
+                    text: takes(Literal::from("")) && !takes(Literal::List(Vec::new())),
                     validator,
                 }
             })
@@ -403,7 +402,7 @@ impl Source {
                 self.judge(held.iter().map(|(name, _)| name.as_str()))
                     .map_err(|why| placed(&self.import.path, &Broken { line: row.line, why }))?;
                 let field = |(name, value): &(String, Box<RawValue>)| {
-                    let read = serde_json::from_str::<Value>(value.get());
+                    let read = read_json(value.get());
                     read.map(|value| WriteField::new(name.as_str(), value)).map_err(|error| format!("field '{name}': {error}"))
                 };
                 held.iter().filter(|(name, _)| *name != self.refusal).map(field).collect::<Result<Vec<_>, _>>()
@@ -430,7 +429,7 @@ impl Source {
                 Some(number) => (number + 0.0).to_bits().hash(&mut hasher),
                 None => field
                     .value
-                    .to_string()
+                    .to_json()
                     .chars()
                     .filter(|c| c.is_alphanumeric())
                     .flat_map(char::to_lowercase)

@@ -33,7 +33,7 @@ value      := string | float | integer | boolean | null
 string     := "'" { any character except "'" | "''" } "'"
 float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
 exponent   := ("e"|"E") ["-"|"+"] digits
-integer    := ["-"|"+"] digits
+integer    := ["-"|"+"] digits        (what an i128 or a u128 holds)
 boolean    := "true" | "false"        (case-insensitive)
 null       := "null"                  (case-insensitive)
 identifier := xid_start { xid_continue }
@@ -49,6 +49,9 @@ the bucket's and reached through it alone, and completion never offers one
 A string literal writes a quote inside it twice, as SQL does: `'it''s'` is the value `it's`,
 and `''''` is a single quote ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). A
 backslash is an ordinary character.
+
+An integer is any an `i128` or a `u128` holds since [F183](../features/shql-wide-integers.md). One past what its field holds is refused naming the field's type, and
+one past every type as `it is larger than any integer type holds`.
 
 Identifiers follow the same rules Rust does, which is to say
 [UAX #31](https://www.unicode.org/reports/tr31/): an `XID_Start` character or an underscore,
@@ -381,11 +384,11 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
 ### Stage 1: parse
 
 `ParsedSelect::new` (`parser.rs`) is table-agnostic. It produces field names and
-`serde_json::Value` literals, tracking each value's byte offsets for error reporting:
+[`Literal`](code:shoal-proto/src/shared/queries/parser/literal.rs::Literal)s, tracking each value's byte offsets for error reporting:
 
 ```rust
 pub struct WhereValue {
-    pub value: Value,
+    pub value: Literal,
     pub start: usize,
     pub end: usize,
 }
@@ -439,7 +442,8 @@ refuses rather than a case that falls through. `WhereClause::values()` walks the
 either arm, since type checking and error rendering care about the literals and not about what
 they mean.
 
-`serde_json::Value` is the intermediate type because validation is done by round-tripping
+~~`serde_json::Value` is the intermediate type because validation is done by round-tripping
+through serde, below.~~ `Literal` is SHQL's own type since [F183](../features/shql-wide-integers.md), since a JSON number stops at 64 bits. It is still read
 through serde, below.
 
 The parser is scannerless — there is no separate lexer, and whitespace is handled explicitly per
@@ -474,12 +478,13 @@ for found in &condition.values {
 The check runs per value, so one bad literal in an `IN` list is underlined on its own rather
 than taking the whole list with it.
 
-Validators are generated closures over `serde_json::from_value::<T>`:
+Validators are generated closures over `Literal::read::<T>`:
 
 ```rust
 pub fn make_validator<T: serde::de::DeserializeOwned + 'static>() -> TypeValidator {
-    |value: &Value| {
-        serde_json::from_value::<T>(value.clone())
+    |value: &Literal| {
+        value
+            .read::<T>()
             .map(|_| any::type_name::<T>().to_string())
             .map_err(|e| format!("Cannot deserialize to {}: {}", any::type_name::<T>(), e))
     }
@@ -676,10 +681,11 @@ A `SCAN` is offered only if the schema's own binder takes the rewritten text, so
 binding and type checking are generated per table. The parser knows nothing about schemas and
 the schema code knows nothing about syntax.
 
-**`serde_json::Value` as the bridge.** Literals need a dynamic representation between the two
+**~~`serde_json::Value`~~ `Literal` as the bridge** (since [F183](../features/shql-wide-integers.md)). Literals need a dynamic representation between the two
 stages, and going through serde means type validation is free for any `DeserializeOwned`
-type — no per-type parsing code. The cost is a `serde` dependency on every queryable table and
-a `Value` clone per validation.
+type — no per-type parsing code. The cost is a `serde` dependency on every queryable table ~~and
+a `Value` clone per validation~~. A literal is read
+where it is, and in the words serde_json would refuse it by.
 
 **Positions tracked from the start.** Carrying byte offsets through both stages means a type
 error can underline the literal, which is the difference between a usable REPL and a

@@ -68,7 +68,8 @@ The item said `5.` failed with `Expected a value`. Run, it was trailing input as
 
 - A whole number's field refuses `1e9` as a type mismatch, on all of `1e9`. It says what the type is and does not offer `1000000000`.
 - The fix of `5.` is `5.0` whatever its field, since the parser knows no types, so a whole number's field then refuses that by its type.
-- An integer past a `u64` is still refused as `Expected a value`, with nothing said of its size.
+- ~~An integer past a `u64` is still refused as `Expected a value`, with nothing said of its size.~~ One is read since [F183](../../features/shql-wide-integers.md), and one past a `u128` is refused as larger
+  than any integer type holds.
 
 ## Tests
 

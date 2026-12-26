@@ -23,14 +23,14 @@
 //! `value` is a read's literal. A key names every partition field, and in a sorted table every sort field,
 //! which is the binder's to check since only it knows them. An `IF` names filter fields, which is its to check too.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
 use winnow::prelude::*;
 
 use super::{
-    ColumnInfo, ColumnRole, RefusedNumber, field_roles, identifier, is_ident_continue, rename, starts_with_in,
+    ColumnInfo, ColumnRole, Literal, RefusedNumber, field_roles, identifier, is_ident_continue, rename, starts_with_in,
     string_literal, value, ws,
 };
 use crate::client::{ShqlFix, ShqlParseError};
@@ -125,7 +125,7 @@ pub struct WriteField {
     /// The name of the field
     pub name: String,
     /// The value it is given
-    pub value: Value,
+    pub value: Literal,
     /// Where the name was written, if this came from text
     pub name_span: Option<Span>,
     /// Where the value was written, if this came from text
@@ -139,7 +139,7 @@ impl WriteField {
     ///
     /// * `name` - The name of the field
     /// * `value` - The value it is given
-    pub fn new<N: Into<String>, V: Into<Value>>(name: N, value: V) -> Self {
+    pub fn new<N: Into<String>, V: Into<Literal>>(name: N, value: V) -> Self {
         WriteField {
             name: name.into(),
             value: value.into(),
@@ -453,7 +453,7 @@ impl<'a> Reader<'a> {
     ///
     /// * `what` - What the literal is for, named in any error
     /// * `depth` - How many lists and maps this one is inside
-    fn literal(&mut self, what: &str, depth: usize) -> Result<Value, ShqlParseError> {
+    fn literal(&mut self, what: &str, depth: usize) -> Result<Literal, ShqlParseError> {
         self.skip();
         // a list or a map may be nested only so deep, checked before it is read
         if self.input.starts_with(['[', '{']) && depth >= LITERAL_NESTING_CAP {
@@ -490,18 +490,18 @@ impl<'a> Reader<'a> {
     ///
     /// * `what` - What the literal is for, named in any error
     /// * `depth` - How many lists and maps this one is inside
-    fn list(&mut self, what: &str, depth: usize) -> Result<Value, ShqlParseError> {
+    fn list(&mut self, what: &str, depth: usize) -> Result<Literal, ShqlParseError> {
         // step into the list, which may hold nothing
         self.take('[');
         let mut items = Vec::new();
         if self.take(']') {
-            return Ok(Value::Array(items));
+            return Ok(Literal::List(items));
         }
         loop {
             // a comma has to be followed by another value
             items.push(self.literal(what, depth + 1)?);
             if self.take(']') {
-                return Ok(Value::Array(items));
+                return Ok(Literal::List(items));
             }
             if !self.take(',') {
                 return Err(self.error(format!("Expected ',' or ']' in the list for {what}")));
@@ -515,18 +515,18 @@ impl<'a> Reader<'a> {
     ///
     /// * `what` - What the literal is for, named in any error
     /// * `depth` - How many lists and maps this one is inside
-    fn map(&mut self, what: &str, depth: usize) -> Result<Value, ShqlParseError> {
+    fn map(&mut self, what: &str, depth: usize) -> Result<Literal, ShqlParseError> {
         // step into the map, which may hold nothing
         self.take('{');
-        let mut entries = Map::new();
+        let mut entries = BTreeMap::new();
         if self.take('}') {
-            return Ok(Value::Object(entries));
+            return Ok(Literal::Map(entries));
         }
         loop {
             // every entry is keyed by a quoted string
             self.skip();
             let start = self.at();
-            let Ok(Value::String(key)) = string_literal.parse_next(&mut self.input) else {
+            let Ok(Literal::String(key)) = string_literal.parse_next(&mut self.input) else {
                 self.input = &self.original[start..];
                 return Err(self.error(format!("Expected a quoted key in the map for {what}")));
             };
@@ -544,7 +544,7 @@ impl<'a> Reader<'a> {
             }
             entries.insert(key, self.literal(what, depth + 1)?);
             if self.take('}') {
-                return Ok(Value::Object(entries));
+                return Ok(Literal::Map(entries));
             }
             if !self.take(',') {
                 return Err(self.error(format!("Expected ',' or '}}' in the map for {what}")));
@@ -699,7 +699,7 @@ impl<'a> Reader<'a> {
                 .map_err(|error| error.into_parse_error(self.original))?;
             names.push(WriteField {
                 name,
-                value: Value::Null,
+                value: Literal::Null,
                 name_span: Some(span),
                 value_span: None,
             });
@@ -869,7 +869,7 @@ impl ParsedWrite {
 /// # Errors
 ///
 /// Text that is no literal, or that goes on past one, pointing at where it went wrong.
-pub fn parse_literal(text: &str) -> Result<Value, ShqlParseError> {
+pub fn parse_literal(text: &str) -> Result<Literal, ShqlParseError> {
     let mut reader = Reader {
         original: text,
         input: text,
@@ -890,14 +890,14 @@ pub fn parse_literal(text: &str) -> Result<Value, ShqlParseError> {
 ///
 /// * `value` - The value to print
 #[must_use]
-pub fn literal(value: &Value) -> String {
-    Literal(value).to_string()
+pub fn literal(value: &Literal) -> String {
+    Printed(value).to_string()
 }
 
 /// A value printed as a literal
-struct Literal<'a>(&'a Value);
+struct Printed<'a>(&'a Literal);
 
-impl fmt::Display for Literal<'_> {
+impl fmt::Display for Printed<'_> {
     /// Write the value as a literal
     ///
     /// # Arguments
@@ -914,20 +914,21 @@ impl fmt::Display for Literal<'_> {
 ///
 /// * `value` - The value to write
 /// * `f` - The formatter to write to
-fn write_literal(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn write_literal(value: &Literal, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match value {
-        Value::Null => f.write_str("null"),
-        Value::Bool(flag) => write!(f, "{flag}"),
+        Literal::Null => f.write_str("null"),
+        Literal::Bool(flag) => write!(f, "{flag}"),
         // a float is written with a point, which is what parses it back as a float, and never with the
-        // exponent serde_json would give it, though SHQL reads one
-        Value::Number(number) if number.is_f64() => {
-            let digits = number.as_f64().unwrap_or_default().to_string();
+        // exponent JSON would give it, though SHQL reads one
+        Literal::Float(float) => {
+            let digits = float.to_string();
             let point = if digits.contains('.') { "" } else { ".0" };
             write!(f, "{digits}{point}")
         }
-        Value::Number(number) => write!(f, "{number}"),
-        Value::String(text) => write_string(text, f),
-        Value::Array(items) => {
+        Literal::Int(int) => write!(f, "{int}"),
+        Literal::Uint(int) => write!(f, "{int}"),
+        Literal::String(text) => write_string(text, f),
+        Literal::List(items) => {
             f.write_str("[")?;
             for (at, item) in items.iter().enumerate() {
                 // every value but the first follows a comma
@@ -938,7 +939,7 @@ fn write_literal(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             f.write_str("]")
         }
-        Value::Object(entries) => {
+        Literal::Map(entries) => {
             f.write_str("{")?;
             for (at, (key, item)) in entries.iter().enumerate() {
                 // every entry but the first follows a comma
@@ -1049,11 +1050,11 @@ impl fmt::Display for ParsedWrite {
 ///
 /// * `value` - The value to look into
 /// * `depth` - How many lists and maps it is inside
-fn nests_too_deep(value: &Value, depth: usize) -> bool {
+fn nests_too_deep(value: &Literal, depth: usize) -> bool {
     match value {
-        Value::Array(_) | Value::Object(_) if depth >= LITERAL_NESTING_CAP => true,
-        Value::Array(items) => items.iter().any(|item| nests_too_deep(item, depth + 1)),
-        Value::Object(entries) => entries.values().any(|item| nests_too_deep(item, depth + 1)),
+        Literal::List(_) | Literal::Map(_) if depth >= LITERAL_NESTING_CAP => true,
+        Literal::List(items) => items.iter().any(|item| nests_too_deep(item, depth + 1)),
+        Literal::Map(entries) => entries.values().any(|item| nests_too_deep(item, depth + 1)),
         _ => false,
     }
 }
@@ -1332,7 +1333,7 @@ pub fn check_delete<T: TableSchemaSupport>(delete: &ParsedDelete) -> Result<(), 
 ///
 /// * `field` - The field and its value
 fn read_value<F: DeserializeOwned>(field: &WriteField) -> Result<F, WriteError> {
-    serde_json::from_value(field.value.clone()).map_err(|error| {
+    field.value.read().map_err(|error| {
         let message = format!("Type mismatch for field '{}': {error}", field.name);
         WriteError::new(message, field.value_span)
     })
@@ -1354,7 +1355,8 @@ fn read_value<F: DeserializeOwned>(field: &WriteField) -> Result<F, WriteError> 
 pub fn read_field<F: DeserializeOwned>(fields: &[WriteField], name: &str) -> Result<F, WriteError> {
     match fields.iter().find(|field| field.name == name) {
         Some(field) => read_value(field),
-        None => serde_json::from_value(Value::Null)
+        None => Literal::Null
+            .read()
             .map_err(|_| WriteError::new(format!("This statement lacks '{name}'"), None)),
     }
 }

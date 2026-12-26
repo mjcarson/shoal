@@ -14,6 +14,8 @@
 //!    `QuerySupport` impl for the tables and fields it knows about. It is only available with
 //!    the `shql-complete` feature since it fuzzy matches with `nucleo-matcher`.
 
+#[cfg(feature = "shql-complete")]
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::{is_ident_continue, is_ident_start};
@@ -23,10 +25,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 #[cfg(feature = "shql-complete")]
 use nucleo_matcher::{Config, Matcher};
 #[cfg(feature = "shql-complete")]
-use serde_json::Value;
-
-#[cfg(feature = "shql-complete")]
-use super::{ColumnInfo, ColumnRole, FieldRole, TypeValidator};
+use super::{ColumnInfo, ColumnRole, FieldRole, Literal, TypeValidator};
 #[cfg(feature = "shql-complete")]
 use crate::shared::traits::QuerySupport;
 
@@ -923,10 +922,10 @@ pub(super) fn short_type_name(name: &str) -> String {
 fn probe_type_name(validator: TypeValidator) -> Option<String> {
     // try one literal of each shape until one of them deserializes
     [
-        Value::Bool(true),
-        Value::Number(0.into()),
-        Value::String(String::new()),
-        Value::Null,
+        Literal::Bool(true),
+        Literal::Int(0),
+        Literal::String(String::new()),
+        Literal::Null,
     ]
     .iter()
     .find_map(|value| validator(value).ok())
@@ -943,7 +942,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
     // build the literals this field accepts
     let mut suggestions = Vec::new();
     // booleans are the only values we can offer in full
-    if let Ok(name) = validator(&Value::Bool(true)) {
+    if let Ok(name) = validator(&Literal::Bool(true)) {
         let detail = short_type_name(&name);
         suggestions.push(Suggestion::new(
             "true",
@@ -953,7 +952,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
         suggestions.push(Suggestion::new("false", SuggestionKind::Value, detail));
     }
     // a nullable field can be matched against null
-    if let Ok(name) = validator(&Value::Null) {
+    if let Ok(name) = validator(&Literal::Null) {
         suggestions.push(Suggestion::new(
             "null",
             SuggestionKind::Value,
@@ -961,7 +960,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
         ));
     }
     // a string field at least gets its opening quote
-    if let Ok(name) = validator(&Value::String(String::new())) {
+    if let Ok(name) = validator(&Literal::String(String::new())) {
         suggestions.push(Suggestion::new(
             "'",
             SuggestionKind::Value,
@@ -1148,7 +1147,7 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
                 return Vec::new();
             };
             let mut values = value_suggestions(validator);
-            for (opening, empty) in [("[", Value::Array(Vec::new())), ("{", Value::Object(serde_json::Map::new()))] {
+            for (opening, empty) in [("[", Literal::List(Vec::new())), ("{", Literal::Map(BTreeMap::new()))] {
                 if let Ok(name) = validator(&empty) {
                     values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
                 }

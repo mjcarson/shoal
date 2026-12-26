@@ -1551,7 +1551,7 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 
 A row's key and filter fields are read back out of the text the grid shows
 ([`read_debug`](code:shoalctl/src/components/tab/edits.rs::read_debug)). A row with one that cannot be read, such as a struct, is refused by the field's
-name rather than guessed at. A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
+name rather than guessed at. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md). A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
 and nanoseconds. `shoalctl/src/components/tab/edits.rs`
 
 ### Inserting and deleting rows
@@ -1698,12 +1698,13 @@ key, so it will tell you which fields can be paged.
 | `IN needs at least one value for field 'x'` | An empty `IN ()` list |
 | `Trailing comma in the IN list for field 'x'` | A comma with no value after it |
 | `Expected ',' or ')' in the IN list for field 'x'` | The list was never closed |
-| `Expected a value for field 'x'` | The literal is malformed — an unterminated string, or a number too large for its type |
+| `Expected a value for field 'x'` | The literal is malformed — an unterminated string~~, or a number too large for its type~~ |
+| `it is larger than any integer type holds` | An integer past a `u128`, or below an `i128` ([F183](../features/shql-wide-integers.md)) |
 | `Unexpected trailing input` | Something follows the query, including a dangling `AND` or `OR` |
 | `Unknown table 'x'` | No table in the schema has that struct name |
 | `Unknown field 'x'` | The table has no field by that name |
 | `'x' is an update field of T, which this WHERE cannot name` | The field is marked neither partition, sort, nor filter, so it is refused by the roles it has |
-| `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type |
+| `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type, such as an integer past what it holds |
 | `Missing partition key in WHERE clause` | The query parsed but constrains no partition key |
 | `'x' is a filter field of T, and SET names update fields alone` | A `SET` named a field that is not marked `#[shoal(update)]`; the message lists those that are |
 | `A write names one row of T by its whole key, and this WHERE lacks 'x'` | An `UPDATE` or a `DELETE` named part of the key |
@@ -2017,6 +2018,8 @@ What a CSV value is read as:
 | `""` | An empty string |
 | Anything, for a string | Its text as it is, `1917` and `[Rec]` too |
 | Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
+
+An integer keeps every digit, in CSV and JSON and inside a list or a map, up to what a `u128` holds ([F183](../features/shql-wide-integers.md)).
 
 **Rows are sent in bundles of 100**, one ending at 1 MiB of the file too. ~~32 are in flight~~ Since 2026-12-25 how many rows are in flight follows
 what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):

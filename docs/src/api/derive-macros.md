@@ -524,7 +524,7 @@ pub trait TableSchemaSupport {
 
 Reflection for SHQL: given a field name from a `WHERE` clause, is it a partition key, a sort
 key, or a filter, and does the supplied literal deserialize into its type? Validators are
-built with `make_validator::<T>()`, which closes over `serde_json::from_value::<T>`
+built with `make_validator::<T>()`, which closes over ~~`serde_json::from_value::<T>`~~ `Literal::read::<T>` since [F183](../features/shql-wide-integers.md)
 (`shoal-core/src/shared/queries/parser.rs:154-160`). This is why table field types must
 implement `serde::DeserializeOwned` for SHQL to work on them.
 

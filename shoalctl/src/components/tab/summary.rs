@@ -3,7 +3,7 @@
 //!
 //! It is folded from the rows a grid holds and reads nothing, so it is of those rows alone, and says so.
 
-use shoal::shared::queries::parser::ColumnInfo;
+use shoal::shared::queries::parser::{ColumnInfo, Literal};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -148,7 +148,7 @@ pub(super) fn unescaped(text: &str, quoted: bool) -> Cow<'_, str> {
     // an escape does not sort as what it stands for, and most strings have none
     match quoted && text.contains('\\') {
         true => match read_debug(&format!("\"{text}\"")) {
-            Some(shoal::serde_json::Value::String(value)) => Cow::Owned(value),
+            Some(Literal::String(value)) => Cow::Owned(value),
             _ => Cow::Borrowed(text),
         },
         false => Cow::Borrowed(text),

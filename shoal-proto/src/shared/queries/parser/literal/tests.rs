@@ -1,0 +1,227 @@
+//! Tests for the value of a SHQL literal, and for what each type makes of one
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::Literal;
+
+/// A struct of one unnamed field
+#[derive(Debug, PartialEq, Deserialize)]
+struct Meters(u64);
+
+/// A struct of two unnamed fields
+#[derive(Debug, PartialEq, Deserialize)]
+struct Pair(u8, String);
+
+/// A struct of nothing
+#[derive(Debug, PartialEq, Deserialize)]
+struct Nothing;
+
+/// A struct of named fields, one of which may be left out
+#[derive(Debug, PartialEq, Deserialize)]
+struct Place {
+    /// A field that has to be there
+    name: String,
+    /// One that does not
+    height: Option<f32>,
+}
+
+/// A struct that takes no field but its own
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Strict {
+    /// Its only field
+    name: String,
+}
+
+/// An enum with a variant of each kind
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+enum Shape {
+    /// One of nothing
+    Point,
+    /// One of a value
+    Circle(u32),
+    /// One of a tuple
+    Box(u32, u32),
+    /// One of named fields
+    Named {
+        /// Its only field
+        side: u32,
+    },
+}
+
+/// An enum told by what it holds alone
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum Either {
+    /// A number
+    Number(u64),
+    /// A string
+    Text(String),
+}
+
+/// Every kind of value JSON can hold, each at the edges where a type stops taking it
+fn every_json() -> Vec<Value> {
+    vec![
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(7),
+        json!(-7),
+        json!(255),
+        json!(256),
+        json!(-129),
+        json!(i64::MIN),
+        json!(i64::MAX),
+        json!(u64::MAX),
+        json!(0.5),
+        json!(-0.0),
+        json!(2.0),
+        json!(1e300),
+        json!(""),
+        json!("a"),
+        json!("it's"),
+        json!("Point"),
+        json!("Circle"),
+        json!("Box"),
+        json!("Named"),
+        json!("Oval"),
+        json!("67e55044-10b1-426f-9247-bb680e5fe0c8"),
+        json!([]),
+        json!([1]),
+        json!([1, "a"]),
+        json!([1, "a", 2]),
+        json!([[1], [2, 3]]),
+        json!(["a", 0.5]),
+        json!([null, 1]),
+        json!({}),
+        json!({ "name": "Ararat" }),
+        json!({ "name": "Ararat", "height": 5137 }),
+        json!({ "name": "Ararat", "height": null, "odd": [1] }),
+        json!({ "name": 1 }),
+        json!({ "Point": null }),
+        json!({ "Point": 1 }),
+        json!({ "Circle": 3 }),
+        json!({ "Circle": "3" }),
+        json!({ "Box": [1, 2] }),
+        json!({ "Box": [] }),
+        json!({ "Box": [1, 2, 3] }),
+        json!({ "Box": 1 }),
+        json!({ "Named": { "side": 4 } }),
+        json!({ "Named": [4] }),
+        json!({ "Point": null, "Circle": 3 }),
+        json!({ "1": 1, "2": 2 }),
+        json!({ "-1": 1 }),
+        json!({ "1.5": 1 }),
+        json!({ " 1": 1 }),
+        json!({ "1 ": 1 }),
+        json!({ "1x": 1 }),
+        json!({ "": 1 }),
+        json!({ "true": 1 }),
+        json!({ "300": 1 }),
+    ]
+}
+
+/// Hold what a type makes of every JSON value to what it makes of the same literal, refusals and their words included
+fn reads_as_json_does<T: DeserializeOwned + Debug>() {
+    for value in every_json() {
+        let of = std::any::type_name::<T>();
+        let read = Literal::from(value.clone()).read::<T>();
+        // the values are compared as they print, since not every type here compares
+        let said = |read: Result<T, serde_json::Error>| format!("{:?}", read.map_err(|error| error.to_string()));
+        assert_eq!(said(read), said(serde_json::from_value::<T>(value.clone())), "{value} as {of}");
+    }
+}
+
+/// A literal JSON can hold is read as every type exactly as its JSON is
+#[test]
+fn a_literal_is_read_as_its_json_is() {
+    // every number
+    reads_as_json_does::<u8>();
+    reads_as_json_does::<u16>();
+    reads_as_json_does::<u32>();
+    reads_as_json_does::<u64>();
+    reads_as_json_does::<u128>();
+    reads_as_json_does::<i8>();
+    reads_as_json_does::<i16>();
+    reads_as_json_does::<i32>();
+    reads_as_json_does::<i64>();
+    reads_as_json_does::<i128>();
+    reads_as_json_does::<f32>();
+    reads_as_json_does::<f64>();
+    // every other scalar
+    reads_as_json_does::<bool>();
+    reads_as_json_does::<char>();
+    reads_as_json_does::<String>();
+    reads_as_json_does::<()>();
+    reads_as_json_does::<uuid::Uuid>();
+    // what holds others
+    reads_as_json_does::<Option<u8>>();
+    reads_as_json_does::<Option<Option<String>>>();
+    reads_as_json_does::<Vec<u8>>();
+    reads_as_json_does::<Vec<Option<u32>>>();
+    reads_as_json_does::<Vec<Vec<u8>>>();
+    reads_as_json_does::<(u8, String)>();
+    reads_as_json_does::<[u8; 1]>();
+    reads_as_json_does::<Value>();
+    // a map's keys are strings, whatever type they are read as
+    reads_as_json_does::<BTreeMap<String, u8>>();
+    reads_as_json_does::<BTreeMap<u8, u8>>();
+    reads_as_json_does::<BTreeMap<i64, u8>>();
+    reads_as_json_does::<BTreeMap<u128, u8>>();
+    reads_as_json_does::<BTreeMap<bool, u8>>();
+    reads_as_json_does::<BTreeMap<Option<u8>, u8>>();
+    reads_as_json_does::<BTreeMap<char, u8>>();
+    reads_as_json_does::<BTreeMap<Shape, u32>>();
+    // and what a program declares
+    reads_as_json_does::<Meters>();
+    reads_as_json_does::<Pair>();
+    reads_as_json_does::<Nothing>();
+    reads_as_json_does::<Place>();
+    reads_as_json_does::<Strict>();
+    reads_as_json_does::<Shape>();
+    reads_as_json_does::<Either>();
+}
+
+/// An integer past 64 bits is read by every type that holds it, wherever it is
+#[test]
+fn a_wide_integer_is_read_where_it_fits() {
+    // the edges of both types, each held one way however it was made
+    assert_eq!(Literal::from(u128::MAX).read::<u128>().unwrap(), u128::MAX);
+    assert_eq!(Literal::from(i128::MIN).read::<i128>().unwrap(), i128::MIN);
+    assert_eq!(Literal::from(i128::MAX.unsigned_abs()), Literal::from(i128::MAX));
+    let wide = u128::from(u64::MAX) + 1;
+    assert_eq!(Literal::from(wide).read::<u128>().unwrap(), wide);
+    assert_eq!(Literal::from(wide).read::<i128>().unwrap().unsigned_abs(), wide);
+    // inside an option, a list and a map, and as a map's key
+    assert_eq!(Literal::from(wide).read::<Option<u128>>().unwrap(), Some(wide));
+    let list = Literal::List(vec![Literal::from(1u8), Literal::from(wide)]);
+    assert_eq!(list.read::<Vec<u128>>().unwrap(), [1, wide]);
+    let map = Literal::Map(BTreeMap::from([(wide.to_string(), Literal::from(wide))]));
+    assert_eq!(map.read::<HashMap<u128, u128>>().unwrap(), HashMap::from([(wide, wide)]));
+    // a float takes any whole number, as the nearest one to it
+    assert_eq!(Literal::from(wide).read::<f64>().unwrap(), 18_446_744_073_709_551_616.0);
+    assert_eq!(Literal::from(-i128::from(u64::MAX) - 1).read::<Option<f32>>().unwrap(), Some(-18_446_744_073_709_551_616.0));
+    // and what does not hold it says which integer it was
+    for (error, says) in [
+        (Literal::from(wide).read::<u64>().unwrap_err(), "integer `18446744073709551616` as u128, expected u64"),
+        (Literal::from(wide).read::<String>().unwrap_err(), "integer `18446744073709551616` as u128, expected a string"),
+        (Literal::from(i128::MIN).read::<bool>().unwrap_err(), "as i128, expected a boolean"),
+    ] {
+        assert!(error.to_string().contains(says), "{error}");
+    }
+}
+
+/// A literal is written as the JSON it is, every digit of an integer kept
+#[test]
+fn a_literal_is_written_as_json() {
+    for value in every_json() {
+        assert_eq!(Literal::from(value.clone()).to_json(), value.to_string());
+    }
+    let wide = Literal::List(vec![Literal::from(u128::MAX), Literal::from(i128::MIN)]);
+    assert_eq!(wide.to_json(), format!("[{},{}]", u128::MAX, i128::MIN));
+}

@@ -7,8 +7,7 @@
 //!
 //! **A statement is bound to the schema before it is handed out**, so none is ever run that SHQL would refuse.
 
-use shoal::serde_json::Value;
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, Literal};
 use shoal::traits::QuerySupport;
 
 use super::edits::read_debug;
@@ -302,7 +301,7 @@ fn shown_literal<S: QuerySupport>(grid: &Grid, number: u64, table: &str, name: &
     match value {
         None => Err(format!("'{name}' holds a value that cannot be written as SHQL")),
         // a write has a literal of these, and a WHERE does not
-        Some(Value::Array(_) | Value::Object(_)) => {
+        Some(Literal::List(_) | Literal::Map(_)) => {
             Err(format!("'{name}' holds a list or a map, which a WHERE cannot name"))
         }
         Some(value) => Ok(parser::literal(&value)),

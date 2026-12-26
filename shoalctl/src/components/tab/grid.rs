@@ -21,9 +21,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::serde_json::Value;
 use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan, ShqlShow};
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, FieldInfo, FieldRole};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, FieldInfo, FieldRole, Literal};
 use shoal::traits::QuerySupport;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -2406,11 +2405,11 @@ pub(super) fn delete_style(style: Style, delete: Option<&DeleteState>, theme: &T
 /// # Arguments
 ///
 /// * `value` - The value
-pub(super) fn value_text(value: &Value) -> (CellKind, String) {
+pub(super) fn value_text(value: &Literal) -> (CellKind, String) {
     match value {
-        Value::Null => (CellKind::Null, "NULL".to_owned()),
-        Value::String(text) => (CellKind::Text, text.clone()),
-        Value::Number(_) => (CellKind::Number, parser::literal(value)),
+        Literal::Null => (CellKind::Null, "NULL".to_owned()),
+        Literal::String(text) => (CellKind::Text, text.clone()),
+        number if number.is_number() => (CellKind::Number, parser::literal(number)),
         other => (CellKind::Text, parser::literal(other)),
     }
 }

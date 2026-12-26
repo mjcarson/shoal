@@ -2475,6 +2475,12 @@ cargo test -p tmdb-dataset --test shoalctl_writes
 cargo test -p shoalctl --test edits
 cargo test -p shoalctl --test rows
 cargo test -p tmdb-dataset --test shoalctl_edits
+# integers past 64 bits in SHQL (F183): a literal read as its JSON is and past it, bound with no engine, an import's digits, and a
+# row keyed by one imported, edited and deleted from the grid on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib literal
+cargo test -p shoal-client-check --test wide_integers
+cargo test -p shoalctl --lib a_wide_integer
+cargo test -p tmdb-dataset --test shoalctl_wide_integers
 # a bucket browsed as a tree of its paths (2026-12-23): the tree, its orders and its keys over posted pages; 10,000 objects in
 # 100 directories walked on a standalone node; and the UI opened by hand on such a node, gone with it
 cargo test -p shoalctl --test buckets

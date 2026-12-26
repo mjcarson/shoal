@@ -152,7 +152,7 @@
 //! # Two stages
 //!
 //! [`ParsedSelect::new`] handles syntax only and knows nothing about any schema — it produces
-//! field names paired with [`serde_json::Value`] literals. Binding those to a concrete table
+//! field names paired with [`Literal`]s. Binding those to a concrete table
 //! (checking the field exists, that the literal fits the field's type, and sorting conditions
 //! into partition keys, sort keys, and filters) happens in the `QuerySupport::parse` impl
 //! generated per database by `shoal-derive`.
@@ -186,7 +186,6 @@
 //! - A string literal's only escape is a quote written twice.
 //! - A float needs digits on both sides of its point: `.5` and `5.` are refused, each with the float it is offered instead.
 
-use serde_json::Value;
 use std::any;
 use winnow::ascii::{digit1, multispace0, multispace1};
 use winnow::combinator::{alt, opt};
@@ -201,6 +200,7 @@ mod complete;
 mod fix;
 #[cfg(feature = "shql-complete")]
 mod hint;
+mod literal;
 #[cfg(feature = "shql-complete")]
 mod paint;
 mod show;
@@ -213,6 +213,7 @@ pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, Expecti
 pub use fix::{
     aggregated_field, nearest, offer_scan, refused_projection, refused_scan_table, rename, rename_column, rename_field, rename_table,
 };
+pub use literal::Literal;
 pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
@@ -233,7 +234,7 @@ pub use paint::{paint, Paint, Painted, KEYWORDS};
 #[derive(Debug, Clone)]
 pub struct WhereValue {
     /// The value to check against when performing this query
-    pub value: Value,
+    pub value: Literal,
     /// The start position of this value in the original query string
     pub start: usize,
     /// The end position of this value in the original query string
@@ -353,7 +354,7 @@ impl WhereClause {
     /// # Panics
     ///
     /// For a null test, which names no value.
-    pub fn first(&self) -> &Value {
+    pub fn first(&self) -> &Literal {
         &self
             .values()
             .next()
@@ -579,11 +580,11 @@ impl std::fmt::Display for InvalidNumber {
 impl std::error::Error for InvalidNumber {}
 
 /// Type validator for a field
-pub type TypeValidator = fn(&Value) -> Result<String, String>;
+pub type TypeValidator = fn(&Literal) -> Result<String, String>;
 
 /// Create a type validator for any type that implements serde::DeserializeOwned
 ///
-/// This function returns a closure that can validate whether a Value can be
+/// This function returns a closure that can validate whether a Literal can be
 /// deserialized into the specified type T.
 ///
 /// # Type Parameters
@@ -592,11 +593,12 @@ pub type TypeValidator = fn(&Value) -> Result<String, String>;
 ///
 /// # Returns
 ///
-/// A TypeValidator function that takes a Value and returns Ok with the type name
+/// A TypeValidator function that takes a Literal and returns Ok with the type name
 /// if validation succeeds, or Err with an error message if validation fails
 pub fn make_validator<T: serde::de::DeserializeOwned + 'static>() -> TypeValidator {
-    |value: &Value| {
-        serde_json::from_value::<T>(value.clone())
+    |value: &Literal| {
+        value
+            .read::<T>()
             .map(|_| any::type_name::<T>().to_string())
             .map_err(|e| format!("Cannot deserialize to {}: {}", any::type_name::<T>(), e))
     }
@@ -781,7 +783,7 @@ pub fn composite_key_points<T: serde::de::DeserializeOwned>(
     // convert each literal into this field's type
     let mut points = Vec::with_capacity(values.len());
     for found in values {
-        let point = serde_json::from_value::<T>(found.value.clone()).map_err(|error| {
+        let point = found.value.read::<T>().map_err(|error| {
             ShqlParseError::new(
                 format!(
                     "Failed to deserialize {} field '{}': {error}",
@@ -959,8 +961,8 @@ fn string_run<'s>(input: &mut &'s str) -> winnow::Result<&'s str> {
 ///
 /// # Returns
 ///
-/// A Value::String containing the parsed string on success, or a parse error
-fn string_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::String containing the parsed string on success, or a parse error
+fn string_literal(input: &mut &str) -> winnow::Result<Literal> {
     // consume the opening quote and the first run, up to and including the quote after it
     let first = ("'", string_run)
         .map(|(_, run): (&str, &str)| run)
@@ -968,7 +970,7 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
     // a quote that is not followed by another closes the literal, which is the common case and
     // costs the one copy it always did
     if !input.starts_with('\'') {
-        return Ok(Value::String(first.to_string()));
+        return Ok(Literal::String(first.to_string()));
     }
     // this literal holds a doubled quote, so its value has to be built rather than sliced
     let mut decoded = String::with_capacity(first.len() + 1);
@@ -982,7 +984,7 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
         let run = string_run.parse_next(input)?;
         decoded.push_str(run);
     }
-    Ok(Value::String(decoded))
+    Ok(Literal::String(decoded))
 }
 
 /// Parse a boolean literal
@@ -995,11 +997,11 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Bool on success, or a parse error
-fn boolean_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::Bool on success, or a parse error
+fn boolean_literal(input: &mut &str) -> winnow::Result<Literal> {
     alt((
-        winnow::ascii::Caseless("true").map(|_| Value::Bool(true)),
-        winnow::ascii::Caseless("false").map(|_| Value::Bool(false)),
+        winnow::ascii::Caseless("true").map(|_| Literal::Bool(true)),
+        winnow::ascii::Caseless("false").map(|_| Literal::Bool(false)),
     ))
     .parse_next(input)
 }
@@ -1014,10 +1016,10 @@ fn boolean_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Null on success, or a parse error
-fn null_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::Null on success, or a parse error
+fn null_literal(input: &mut &str) -> winnow::Result<Literal> {
     winnow::ascii::Caseless("null")
-        .map(|_| Value::Null)
+        .map(|_| Literal::Null)
         .parse_next(input)
 }
 
@@ -1041,8 +1043,8 @@ fn exponent(input: &mut &str) -> winnow::Result<()> {
 ///
 /// # Returns
 ///
-/// A Value::Number containing the parsed float on success, or a parse error
-fn float_number(input: &mut &str) -> winnow::Result<Value> {
+/// A number Literal containing the parsed float on success, or a parse error
+fn float_number(input: &mut &str) -> winnow::Result<Literal> {
     // a point with digits after it and maybe an exponent, or an exponent alone
     let fraction = alt(((".", digit1, opt(exponent)).void(), exponent));
     (opt(alt(("-", "+"))), digit1, fraction)
@@ -1051,14 +1053,16 @@ fn float_number(input: &mut &str) -> winnow::Result<Value> {
         .try_map(|literal: &str| {
             // parse the literal, failing this branch if it does not fit in an f64
             let value: f64 = literal.parse().map_err(|_| InvalidNumber)?;
-            // json has no representation for infinity or NaN so reject those too
-            let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
-            Ok::<Value, InvalidNumber>(Value::Number(number))
+            // one past the largest float is refused rather than taken for infinity
+            match value.is_finite() {
+                true => Ok(Literal::Float(value)),
+                false => Err(InvalidNumber),
+            }
         })
         .parse_next(input)
 }
 
-/// Why a number that was meant as a float is not one
+/// Why a number is not one, though it is written much as one is
 struct RefusedNumber {
     /// How long the number is as it was written, in bytes
     len: usize,
@@ -1069,7 +1073,7 @@ struct RefusedNumber {
 }
 
 impl RefusedNumber {
-    /// Read the number some input begins with, if it is written as a float and is none
+    /// Read the number some input begins with, if it is written as a float and is none, or is too large an integer
     ///
     /// [`value`] reads as much of such a number as is an integer, and what is left is then blamed as though it had
     /// nothing to do with the number, so this is asked first
@@ -1128,6 +1132,11 @@ impl RefusedNumber {
         if float && input[..len].parse::<f64>().is_ok_and(f64::is_infinite) {
             return Some(RefusedNumber { len, why: "it is larger than a float can hold", meant: None });
         }
+        // as an integer may be past what the widest types hold
+        let number = &input[..len];
+        if !float && number.parse::<i128>().is_err() && number.parse::<u128>().is_err() {
+            return Some(RefusedNumber { len, why: "it is larger than any integer type holds", meant: None });
+        }
         None
     }
 
@@ -1147,8 +1156,8 @@ impl RefusedNumber {
 
 /// Parse an integer number
 ///
-/// Parses a whole number with optional sign (e.g., 42, -17, +100). A literal that does not fit
-/// in an `i64` is a parse error rather than a panic.
+/// Parses a whole number with optional sign (e.g., 42, -17, +100). A literal that fits neither an
+/// `i128` nor a `u128` is a parse error rather than a panic.
 ///
 /// # Arguments
 ///
@@ -1156,19 +1165,18 @@ impl RefusedNumber {
 ///
 /// # Returns
 ///
-/// A Value::Number containing the parsed integer on success, or a parse error
-fn integer_number(input: &mut &str) -> winnow::Result<Value> {
+/// A number Literal containing the parsed integer on success, or a parse error
+fn integer_number(input: &mut &str) -> winnow::Result<Literal> {
     (opt(alt(("-", "+"))), digit1)
         .try_map(|(sign, digits): (Option<&str>, &str)| {
             // rebuild the literal with its sign so we can parse it as one integer
             let int_str = format!("{}{}", sign.unwrap_or(""), digits);
-            // parse the literal as an i64, or past it as a u64, so a u64 field takes every value it holds,
-            // failing this branch only if it fits neither ([Resolved #440](../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
-            let number = match int_str.parse::<i64>() {
-                Ok(value) => serde_json::Number::from(value),
-                Err(_) => serde_json::Number::from(int_str.parse::<u64>().map_err(|_| InvalidNumber)?),
-            };
-            Ok::<Value, InvalidNumber>(Value::Number(number))
+            // parse the literal as an i128, or past it as a u128, so a field of either takes every value it holds,
+            // failing this branch only if it fits neither ([F183](../../../../docs/src/features/shql-wide-integers.md))
+            match int_str.parse::<i128>() {
+                Ok(value) => Ok(Literal::from(value)),
+                Err(_) => int_str.parse::<u128>().map(Literal::from).map_err(|_| InvalidNumber),
+            }
         })
         .parse_next(input)
 }
@@ -1183,8 +1191,8 @@ fn integer_number(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Number on success, or a parse error
-fn number(input: &mut &str) -> winnow::Result<Value> {
+/// A number Literal on success, or a parse error
+fn number(input: &mut &str) -> winnow::Result<Literal> {
     alt((float_number, integer_number)).parse_next(input)
 }
 
@@ -1198,8 +1206,8 @@ fn number(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value on success, or a parse error
-fn value(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal on success, or a parse error
+fn value(input: &mut &str) -> winnow::Result<Literal> {
     alt((string_literal, number, boolean_literal, null_literal)).parse_next(input)
 }
 
@@ -1677,7 +1685,7 @@ fn dedup_values(condition: &mut WhereClause) {
         return;
     };
     // remember every literal we have kept so far
-    let mut seen: Vec<Value> = Vec::with_capacity(values.len());
+    let mut seen: Vec<Literal> = Vec::with_capacity(values.len());
     // keep the first write of each value and drop the rest
     values.retain(|found| {
         // a value we have already kept adds nothing to this query
@@ -2277,7 +2285,7 @@ impl ParsedOrdered {
         };
         // every clause holds exactly one value, which its parse held
         let found = &clause.as_values().expect("an ordered clause holds one value")[0];
-        serde_json::from_value::<T>(found.value.clone()).map(Some).map_err(|error| {
+        found.value.read::<T>().map(Some).map_err(|error| {
             ShqlParseError::new(
                 format!("'{field}' cannot hold this value: {error}"),
                 found.start,

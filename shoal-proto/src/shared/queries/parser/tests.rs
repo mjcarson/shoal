@@ -73,7 +73,7 @@ fn parses_a_complete_query() {
     // the single where condition is kept
     assert_eq!(parsed.conditions.len(), 1);
     assert_eq!(parsed.conditions[0].field, "id");
-    assert_eq!(*parsed.conditions[0].first(), Value::Number(550.into()));
+    assert_eq!(*parsed.conditions[0].first(), Literal::Int(550));
     // and the limit is picked up
     assert_eq!(parsed.limit, Some(10));
 }
@@ -239,15 +239,15 @@ fn rejects_identifiers_starting_with_a_digit() {
 fn parses_string_literals() {
     // a normal string literal keeps its contents without the quotes
     let condition = parse_one("SELECT * FROM Movie WHERE title = 'Alien'");
-    assert_eq!(*condition.first(), Value::String("Alien".to_string()));
+    assert_eq!(*condition.first(), Literal::String("Alien".to_string()));
     // an empty string literal is allowed
     let empty = parse_one("SELECT * FROM Movie WHERE title = ''");
-    assert_eq!(*empty.first(), Value::String(String::new()));
+    assert_eq!(*empty.first(), Literal::String(String::new()));
     // strings may contain spaces and punctuation
     let spaced = parse_one("SELECT * FROM Movie WHERE title = 'A Space Odyssey: 2001'");
     assert_eq!(
         *spaced.first(),
-        Value::String("A Space Odyssey: 2001".to_string())
+        Literal::String("A Space Odyssey: 2001".to_string())
     );
 }
 
@@ -294,16 +294,16 @@ fn parses_floats_with_an_exponent() {
         let query = format!("SELECT * FROM Movie WHERE rating = {typed} LIMIT 1");
         let condition = parse_one(&query);
         // it is a float even where it is whole, and is where it was written
-        assert_eq!(condition.first(), &Value::from(float), "{typed}");
+        assert_eq!(condition.first(), &Literal::from(float), "{typed}");
         let found = &values_of(&condition)[0];
         assert_eq!(&query[found.start..found.end], typed);
     }
     // in a list and at the end of a range
     let list = parse_one("SELECT * FROM Movie WHERE rating IN (1e1, 2, 3.5e0)");
-    let values: Vec<&Value> = list.values().map(|found| &found.value).collect();
-    assert_eq!(values, [&Value::from(10.0), &Value::from(2), &Value::from(3.5)]);
+    let values: Vec<&Literal> = list.values().map(|found| &found.value).collect();
+    assert_eq!(values, [&Literal::from(10.0), &Literal::from(2), &Literal::from(3.5)]);
     let range = parse_one("SELECT * FROM Movie WHERE rating > 1e-1");
-    assert_eq!(range_of(&range).lower.as_ref().expect("a lower bound").value.value, Value::from(0.1));
+    assert_eq!(range_of(&range).lower.as_ref().expect("a lower bound").value.value, Literal::from(0.1));
 }
 
 #[test]
@@ -358,20 +358,20 @@ fn parses_boolean_and_null_literals() {
     // booleans in either case
     assert_eq!(
         *parse_one("SELECT * FROM Movie WHERE watched = true").first(),
-        Value::Bool(true)
+        Literal::Bool(true)
     );
     assert_eq!(
         *parse_one("SELECT * FROM Movie WHERE watched = FALSE").first(),
-        Value::Bool(false)
+        Literal::Bool(false)
     );
     // and null in either case
     assert_eq!(
         *parse_one("SELECT * FROM Movie WHERE note = null").first(),
-        Value::Null
+        Literal::Null
     );
     assert_eq!(
         *parse_one("SELECT * FROM Movie WHERE note = NULL").first(),
-        Value::Null
+        Literal::Null
     );
 }
 
@@ -537,7 +537,7 @@ fn parses_each_range_operator() {
     let greater = parse_one("SELECT * FROM Movie WHERE title > 'a'");
     let lower = range_of(&greater).lower.as_ref().expect("a lower bound");
     assert!(!lower.inclusive);
-    assert_eq!(lower.value.value, Value::String("a".to_string()));
+    assert_eq!(lower.value.value, Literal::String("a".to_string()));
     assert!(range_of(&greater).upper.is_none());
     let at_least = parse_one("SELECT * FROM Movie WHERE title >= 'a'");
     assert!(
@@ -551,7 +551,7 @@ fn parses_each_range_operator() {
     let less = parse_one("SELECT * FROM Movie WHERE title < 'z'");
     let upper = range_of(&less).upper.as_ref().expect("an upper bound");
     assert!(!upper.inclusive);
-    assert_eq!(upper.value.value, Value::String("z".to_string()));
+    assert_eq!(upper.value.value, Literal::String("z".to_string()));
     assert!(range_of(&less).lower.is_none());
     let at_most = parse_one("SELECT * FROM Movie WHERE title <= 'z'");
     assert!(
@@ -602,11 +602,11 @@ fn bounds_fold_in_either_order() {
     // each end still landed on its own side
     assert_eq!(
         range.lower.as_ref().expect("a lower bound").value.value,
-        Value::String("a".to_string())
+        Literal::String("a".to_string())
     );
     assert_eq!(
         range.upper.as_ref().expect("an upper bound").value.value,
-        Value::String("m".to_string())
+        Literal::String("m".to_string())
     );
 }
 
@@ -698,16 +698,16 @@ fn tracks_the_positions_of_range_values() {
 fn parses_doubled_quotes_in_string_literals() {
     // a doubled quote in the middle of a literal is one quote in its value
     let middle = parse_one("SELECT * FROM Movie WHERE title = 'it''s'");
-    assert_eq!(*middle.first(), Value::String("it's".to_string()));
+    assert_eq!(*middle.first(), Literal::String("it's".to_string()));
     // a literal that is nothing but a doubled quote is a single quote
     let alone = parse_one("SELECT * FROM Movie WHERE title = ''''");
-    assert_eq!(*alone.first(), Value::String("'".to_string()));
+    assert_eq!(*alone.first(), Literal::String("'".to_string()));
     // doubled quotes at either end and back to back each stand for one quote
     let edges = parse_one("SELECT * FROM Movie WHERE title = '''a'''''");
-    assert_eq!(*edges.first(), Value::String("'a''".to_string()));
+    assert_eq!(*edges.first(), Literal::String("'a''".to_string()));
     // two quotes with nothing between them are still the empty string
     let empty = parse_one("SELECT * FROM Movie WHERE title = ''");
-    assert_eq!(*empty.first(), Value::String(String::new()));
+    assert_eq!(*empty.first(), Literal::String(String::new()));
     // an escaped literal works inside an IN list too
     let listed = parse_one("SELECT * FROM Movie WHERE title IN ('it''s', 'Alien')");
     assert_eq!(
@@ -716,8 +716,8 @@ fn parses_doubled_quotes_in_string_literals() {
             .map(|found| found.value.clone())
             .collect::<Vec<_>>(),
         vec![
-            Value::String("it's".to_string()),
-            Value::String("Alien".to_string())
+            Literal::String("it's".to_string()),
+            Literal::String("Alien".to_string())
         ]
     );
 }
@@ -783,15 +783,17 @@ fn rejects_trailing_input() {
 }
 
 #[test]
-/// An integer too large for an i64 is an error rather than a panic
+/// An integer too large for any type is an error rather than a panic
 fn rejects_an_out_of_range_integer() {
-    // this literal is well past i64::MAX
-    let message = parse_err("SELECT * FROM Movie WHERE id = 99999999999999999999999");
-    assert!(
-        message.contains("Expected a value for field 'id'"),
-        "unexpected message: {}",
-        message
-    );
+    // one past what a u128 holds, and one below what an i128 does
+    for digits in ["340282366920938463463374607431768211456", "-170141183460469231731687303715884105729"] {
+        let message = parse_err(&format!("SELECT * FROM Movie WHERE id = {digits}"));
+        assert!(
+            message.contains("Expected a value for field 'id'") && message.contains("larger than any integer type holds"),
+            "unexpected message: {}",
+            message
+        );
+    }
 }
 
 #[test]
@@ -914,10 +916,10 @@ fn parses_mixed_literals_in_an_in_list() {
     assert_eq!(values_of(&condition).len(), 4);
     assert_eq!(
         values_of(&condition)[0].value,
-        Value::String("a".to_string())
+        Literal::String("a".to_string())
     );
-    assert_eq!(values_of(&condition)[2].value, Value::Bool(true));
-    assert_eq!(values_of(&condition)[3].value, Value::Null);
+    assert_eq!(values_of(&condition)[2].value, Literal::Bool(true));
+    assert_eq!(values_of(&condition)[3].value, Literal::Null);
 }
 
 #[test]
@@ -938,7 +940,7 @@ fn or_and_in_parse_the_same() {
     let with_or = parse_one("SELECT * FROM Movie WHERE id = 1 OR id = 2 OR id = 3");
     let with_in = parse_one("SELECT * FROM Movie WHERE id IN (1, 2, 3)");
     // pull the literals out of each so they can be compared
-    let values = |condition: &WhereClause| -> Vec<Value> {
+    let values = |condition: &WhereClause| -> Vec<Literal> {
         condition
             .as_values()
             .expect("this field was matched rather than bounded")
@@ -1429,7 +1431,7 @@ fn an_ordered_scans_keyword_after_unicode_whitespace_never_panics() {
 }
 
 /// An integer past an i64 that a u64 holds is a value, so a u64 placement or order field takes every value it
-/// holds; one past a u64 is still refused ([Resolved #440](../../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
+/// holds, and one past a u64 is one too, which the field's type refuses ([Resolved #440](../../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
 #[test]
 fn an_integer_past_an_i64_is_a_u64() {
     let parsed = ParsedScan::new("SCAN T UNDER a = 18446744073709551615 FROM b = 9223372036854775808").expect("it parses");
@@ -1441,7 +1443,13 @@ fn an_integer_past_an_i64_is_a_u64() {
     // and a negative one is still an i64
     let parsed = ParsedScan::new("SCAN T UNDER a = -9223372036854775808").expect("it parses");
     assert_eq!(parsed.ordered.expect("ordered").under[0].as_values().expect("a value")[0].value.as_i64(), Some(i64::MIN));
-    assert!(ParsedScan::new("SCAN T UNDER a = 18446744073709551616").is_err());
+    // one past a u64 is a value, and no u64
+    let query = "SCAN T UNDER a = 18446744073709551616";
+    let ordered = ParsedScan::new(query).expect("it parses").ordered.expect("ordered");
+    assert_eq!(ParsedOrdered::value_of::<u128>(&ordered.under, "a", query).expect("a u128"), Some(1 << 64));
+    let error = ParsedOrdered::value_of::<u64>(&ordered.under, "a", query).expect_err("no u64");
+    assert!(error.message.contains("expected u64"), "{error}");
+    assert!(ParsedScan::new("SCAN T UNDER a = 340282366920938463463374607431768211456").is_err());
 }
 
 /// The nearest name is the one a slip away, in any case, and none where two are as near or none is near

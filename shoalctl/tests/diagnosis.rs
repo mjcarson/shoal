@@ -158,6 +158,8 @@ const GOOD: &[&str] = &[
     "UPDATE Film SET title = 'a', overview = 'b' WHERE id = 1 IF watched = true AND score = 2.5",
     "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -2.5e-3 AND watched = true",
     "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1E+9)",
+    // a whole number is a float's too, however large
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -170141183460469231731687303715884105728",
     "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a' AND number = 3 IF taken_by = null",
     "LIST Posters",
     "LIST Posters LIMIT 100",
@@ -246,6 +248,9 @@ fn a_mistake_is_marked_where_it_is() {
         ("SCAN PostersObjectMeta", "PostersObjectMeta"),
         // a field the table has not, or whose role the clause does not take
         ("SELECT * FROM Film WHERE bogus = 1", "bogus"),
+        // an integer past its field's type, and one past every type's, each marked whole
+        ("SELECT * FROM Film WHERE id = 18446744073709551616", "18446744073709551616"),
+        ("SELECT * FROM Film WHERE id = 340282366920938463463374607431768211456", "340282366920938463463374607431768211456"),
         ("SELECT * FROM Film WHERE id = 1 AND overview = 'a'", "overview"),
         ("SELECT * FROM Seat WHERE cinema = 1 AND bogus = 2", "bogus"),
         // a value its field cannot hold, and a comparison there is none of
