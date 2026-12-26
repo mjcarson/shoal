@@ -812,7 +812,9 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
             if let Some(node) = router.node_for(table, key, leader_bound) {
                 let pool = &client.pool;
                 if let Some(conn) =
-                    node_conn(router, node, true, pool, client.bulk_pool.as_ref()).await
+                    // an object operation always goes on a connection set apart for long streams, whatever its level
+                    // (F174)
+                    node_conn(router, node, true, false, pool, client.bulk_pool.as_ref(), None).await
                 {
                     return Ok(conn);
                 }

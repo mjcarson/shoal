@@ -58,6 +58,7 @@ use crate::server::stage_profile::StageDurability;
 #[cfg(feature = "stage-profile")]
 use crate::server::stage_profile::StageStamps;
 use crate::server::{Conf, ServerError, ShoalError};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
 use crate::storage::{ArchiveMapKinds, FilteredFullArchiveMap, FullArchiveMap, LoaderMsg, Loaders};
 use crate::tables::partitions::{
@@ -1353,10 +1354,11 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // build a new filesystem loader
         let loader =
             FsLoader::new(&self.medium_priority, filtered, &loader_rx, shard_local_tx).await;
-        // spawn our loader onto our medium priority task queue
-        let task =
-            glommio::spawn_local_into(async move { loader.start().await }, self.medium_priority)
-                .unwrap();
+        // spawn our loader onto Critical's task queue, where the shard named one: it only takes each request in turn
+        // and spawns its read into its level's queue, so a Critical read is never asked behind a burst of Standard
+        // ones waiting for the medium queue's turn (F174)
+        let queue = crate::server::level_queues::queue_for(LatencyLevel::Critical, self.medium_priority);
+        let task = glommio::spawn_local_into(async move { loader.start().await }, queue).unwrap();
         // add this task to our task queue
         self.tasks.push(task);
         Ok(())
@@ -1372,6 +1374,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         partition_id: u64,
         span: &Span,
         merge: bool,
+        latency: LatencyLevel,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // ask the archive map what it can say without a read: a partition it rules out hasn't been
@@ -1390,6 +1393,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                         span: span.clone(),
                         // a merge's pieces are decoded by the loader, a step each (O201)
                         merge,
+                        // and the read runs in its level's queue (F174)
+                        latency,
                     })
                     .await?;
                 // return true to let our caller know we are loading this

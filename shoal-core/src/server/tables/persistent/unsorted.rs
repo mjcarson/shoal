@@ -50,6 +50,7 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::{KeyEncodings, KeyNamesSupport};
+use crate::shared::levels::LatencyLevel;
 use crate::server::tables::walk::spec::HeldSpec;
 use crate::shared::queries::{
     ArchivedUnsortedWrite, ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery,
@@ -870,7 +871,8 @@ where
             if self
                 .storage
                 // an unsorted partition is one row, never in pieces, so no read of one is a merge (O201)
-                .load_partition(self.table_name, partition_id, &read_span, false, &self.loader_tx)
+                // at the level of the read it replaces (F174)
+                .load_partition(self.table_name, partition_id, &read_span, false, loaded.latency, &self.loader_tx)
                 .await?
             {
                 self.loading.insert(partition_id);
@@ -1123,6 +1125,8 @@ where
                 &meta.span,
                 // one row, never in pieces, so never a merge's (O201)
                 false,
+                // and the read runs in the task queue of the query's level (F174)
+                meta.latency,
                 &self.loader_tx,
             )
             .await
@@ -2710,7 +2714,8 @@ where
         let will_load = self
             .storage
             // one row, never in pieces, so never a merge's (O201)
-            .load_partition(self.table_name, partition_key, span, false, &self.loader_tx)
+            // an apply's, at Standard (F174)
+            .load_partition(self.table_name, partition_key, span, false, LatencyLevel::Standard, &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);

@@ -14,6 +14,7 @@ use crate::server::database::ShoalDatabase;
 use crate::server::messages::{LoadedPartition, LoadedPartitionKinds, ServerMsg};
 use crate::server::tables::partitions::{CheckRefused, CheckedRecord, DecodedPieces, PartitionRead};
 use crate::server::{ServerError, ShoalError};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::ResponseError;
 use crate::storage::fs::{ArchiveMap, CheckFn, FragmentFoldFn, Loadable};
@@ -379,6 +380,7 @@ async fn fold_fragments(
 /// * `table_map` - The archive map for that table
 /// * `span` - The span of the query that asked for this read
 /// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
+/// * `latency` - The level of the query that asked for it, which its outcome waits in the shard's inbox at (F174)
 /// * `shard_local_tx` - The channel to send this reads outcome on
 #[instrument(name = "loader::read_partition", parent = &span, skip_all)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -388,6 +390,7 @@ async fn read_partition<D: ShoalDatabase>(
     table_map: Arc<ArchiveMap>,
     span: Span,
     merge: bool,
+    latency: LatencyLevel,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) -> AsyncSender<ServerMsg<D>> {
     // a foreground read of the table's archives, counted in flight on their device until it is
@@ -416,6 +419,8 @@ async fn read_partition<D: ShoalDatabase>(
                 // the shard side of this read links the queries it releases to it, so the
                 // read has to travel with its own span rather than only be covered by one
                 span: Span::current(),
+                // and its level, which it waits in the shard's inbox at (F174)
+                latency,
             },
         }),
         // this read failed, so tell our shard to release the queries waiting on it
@@ -445,6 +450,8 @@ async fn read_partition<D: ShoalDatabase>(
                 error: client_error(&error, &table, partition_id),
                 table,
                 partition_id,
+                // at the level of the read that gave up (F174)
+                latency,
             }
         }
     };
@@ -527,6 +534,8 @@ async fn decode_partition<D: ShoalDatabase>(
             partition_id,
             data,
             span: Span::current(),
+            // a write's decode, at a write's default level (F174)
+            latency: LatencyLevel::Standard,
         },
     });
     // tell our shard how this decode went, which can only fail if our shard is already gone
@@ -543,8 +552,10 @@ async fn decode_partition<D: ShoalDatabase>(
     shard_local_tx
 }
 
+/// A shard's partition loader: it takes the tables' read requests in the order they came and spawns each read into its
+/// level's task queue ([F174](../../../../../../docs/src/features/latency-levels-in-the-shard.md))
 pub struct FsLoader<D: ShoalDatabase> {
-    /// A task queue to schedule on
+    /// Standard's task queue, which a Standard read and every decode is spawned into
     medium_priority: TaskQueueHandle,
     /// A map of the archives for this shard
     table_map: FilteredFullArchiveMap<D::TableNames, ArchiveMap>,
@@ -563,6 +574,13 @@ pub struct FsLoader<D: ShoalDatabase> {
 
 impl<D: ShoalDatabase> FsLoader<D> {
     /// Create a new Filesystem Loader
+    ///
+    /// # Arguments
+    ///
+    /// * `medium_priority` - Standard's task queue, which a Standard read and every decode is spawned into
+    /// * `table_map` - The archives of the shard's tables on a filesystem
+    /// * `loader_rx` - The channel the tables' requests come on
+    /// * `shard_local_tx` - The shard's channel, each read's outcome sent on
     pub async fn new(
         medium_priority: &TaskQueueHandle,
         table_map: FilteredFullArchiveMap<D::TableNames, ArchiveMap>,
@@ -591,6 +609,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query that asked for this read
     /// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
+    /// * `latency` - The level of the query that asked for it, whose task queue the read runs in (F174)
     #[instrument(name = "Fsloader::spawn_task", parent = &span, skip_all, err(Debug))]
     async fn spawn_task(
         &mut self,
@@ -598,6 +617,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
         partition_id: u64,
         span: Span,
         merge: bool,
+        latency: LatencyLevel,
     ) -> Result<(), ServerError> {
         // get the archive map for this table, cloned so the task can own it and this
         // borrow can be dropped before anything is awaited
@@ -627,11 +647,13 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     table_map,
                     read_span,
                     merge,
+                    latency,
                     shard_local_tx,
                 )
                 .await
             },
-            self.medium_priority,
+            // in its level's queue: Critical's, Standard's (this loader's own), or Bulk's (F174)
+            crate::server::level_queues::queue_for(latency, self.medium_priority),
         )?;
         // add this task to our task set
         self.tasks.push(task);
@@ -695,12 +717,14 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `partition_id` - The partition that could not be read
     /// * `span` - The span of the query that asked for the read that never started
     /// * `error` - What the queries parked on that partition should answer with
+    /// * `latency` - The level of the read, which this waits in the shard's inbox at (F174)
     async fn report_failure(
         &self,
         table: D::TableNames,
         partition_id: u64,
         span: Span,
         error: Option<ResponseError>,
+        latency: LatencyLevel,
     ) {
         // build the failure message for this partition
         let msg = ServerMsg::PartitionLoadFailed {
@@ -708,6 +732,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
             table,
             partition_id,
             error,
+            latency,
         };
         // tell our shard, which can only fail if our shard is already gone
         if let Err(error) = self.shard_local_tx.send(msg).await {
@@ -734,10 +759,11 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     partition_id,
                     span,
                     merge,
+                    latency,
                 } => {
                     // try to spawn this task, under the span of the query that asked for it
                     if let Err(error) = self
-                        .spawn_task(table_name, partition_id, span.clone(), merge)
+                        .spawn_task(table_name, partition_id, span.clone(), merge, latency)
                         .await
                     {
                         // this read never started, so nothing else is going to tell our shard
@@ -753,7 +779,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
                         // a read that never started is not a partition that is missing, so
                         // this is always a failure the client hears about
                         let failure = client_error(&error, &table_name, partition_id);
-                        self.report_failure(table_name, partition_id, span, failure)
+                        self.report_failure(table_name, partition_id, span, failure, latency)
                             .await;
                     }
                 }
@@ -777,9 +803,9 @@ impl<D: ShoalDatabase> FsLoader<D> {
                             partition_id,
                             error = ?error,
                         );
-                        // release the writes waiting on this partition, telling them why
+                        // release the writes waiting on this partition, telling them why, at a write's level
                         let failure = client_error(&error, &table_name, partition_id);
-                        self.report_failure(table_name, partition_id, span, failure)
+                        self.report_failure(table_name, partition_id, span, failure, LatencyLevel::Standard)
                             .await;
                     }
                 }

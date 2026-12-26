@@ -84,7 +84,11 @@ auth:
   `[all, critical]`. A request at Critical without it is refused `Unauthorized` by name (*owner may not read Ledger at
   critical: it holds all on it*), never lowered; Standard and Bulk need nothing. A cluster commits no grant naming it
   before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
-  the activation.
+  the activation. Since [F174](latency-levels-in-the-shard.md) it also decides a connection's place at its shard: a
+  principal holding `critical` on any table or bucket, an admin, or anyone on a node that asks no authentication *may
+  name Critical*, and only such a principal's Critical bundles wait as Critical in a shard's inbox or have a Critical
+  connection's relays in Critical's queue (`Access::names_critical`). It is judged once, when the connection is
+  accepted.
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
   principal holds on a table is its grant on that name and its grant on `*` together. Since

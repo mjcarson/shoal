@@ -297,7 +297,11 @@ Since [F173](../features/latency-levels-on-the-wire.md) `SendOptions::latency(La
 every node reads it and a node built before levels keeps it and serves the bundle at its default, Standard.
 `client.at(LatencyLevel::Critical)` is a borrowing handle that sends at a level with the client's own options. A level
 past what the principal holds is refused by name: Critical needs the `critical` privilege on every table the bundle
-names. No node honours a level yet; it is carried and judged.
+names. ~~No node honours a level yet; it is carried and judged.~~ Since [F174](../features/latency-levels-in-the-shard.md) a node's shard takes a
+Critical bundle ahead of its Standard and Bulk work, and a Bulk one within a bound behind it. A Critical bundle goes
+on connections of its own, `StreamConfig::critical_connections` of them to each node (two unless set, opened when
+first needed, zero for none), which a node reads and writes in its shard's Critical queue for a principal that may
+name Critical; `Shoal::critical_connections()` counts what is open.
 
 Since [F42](../features/primary-failover.md) `SendOptions` also names an **identity** and a
 **retry**, neither of which rides the wire. `identity(uuid)` pins the bundle id, which is the

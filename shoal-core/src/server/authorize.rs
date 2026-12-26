@@ -127,6 +127,21 @@ impl Access {
     pub const fn is_everything(&self) -> bool {
         matches!(self, Access::Everything)
     }
+
+    /// Whether this access holds `critical` on any table or bucket, an admin's always: what lets a connection opened
+    /// for Critical bundles be read and written in Critical's queue
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    #[must_use]
+    pub fn names_critical(&self) -> bool {
+        match self {
+            Access::Everything => true,
+            // a grant of it anywhere: each request is still judged on its own table or bucket
+            Access::Granted { tables, buckets } => tables
+                .iter()
+                .chain(buckets.iter())
+                .any(|held| held.contains(Privileges::CRITICAL)),
+        }
+    }
 }
 
 /// The tables and buckets of a schema, in the order their positions index
@@ -314,6 +329,30 @@ mod tests {
         }
         // and an admin holds every bucket
         assert!(authorizer.access("admin").allows_bucket(1, Privileges::ALL));
+    }
+
+    /// A principal names Critical where it holds `critical` on any table or bucket, and an admin always, while `all`
+    /// alone and a principal named nowhere never do (F174)
+    #[test]
+    fn critical_on_any_table_or_bucket_names_critical() {
+        use crate::shared::grants::{GrantOn, EVERY_TABLE};
+        let tables = ["Movie", "Review"];
+        let buckets = ["Posters"];
+        let positions = Positions {
+            tables: &tables,
+            generated: &[],
+            buckets: &buckets,
+        };
+        let mut grants = Grants::default();
+        grants.grant("reader", EVERY_TABLE, Privileges::ALL);
+        grants.grant("pager", "Review", Privileges::READ.union(Privileges::CRITICAL));
+        grants.grant_on("viewer", GrantOn::Bucket, "Posters", Privileges::READ.union(Privileges::CRITICAL));
+        let authorizer = Authorizer::compile(&grants, &["admin".to_string()], positions);
+        assert!(!authorizer.access("reader").names_critical(), "all never holds critical");
+        assert!(authorizer.access("pager").names_critical());
+        assert!(authorizer.access("viewer").names_critical());
+        assert!(authorizer.access("admin").names_critical());
+        assert!(!authorizer.access("stranger").names_critical());
     }
 
     /// An admin refusal is `Unauthorized` and names who asked and what it may not do, an

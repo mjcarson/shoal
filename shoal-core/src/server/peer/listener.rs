@@ -498,6 +498,9 @@ async fn serve_data<S: ShoalDatabase>(
             // a peer is not held to the grants: the coordinator that forwarded to it already
             // held its client to them ([F77](../../../../docs/src/features/authorization.md))
             principal: None,
+            // and a forward is ordered by the level its client named, which its coordinator judged, never by its
+            // lane's principal ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
+            critical: false,
         })
         .await
     {
@@ -533,7 +536,12 @@ async fn serve_data<S: ShoalDatabase>(
     }
     // stop answering a peer that is gone, and tell every shard the client is gone with it
     tx_task.cancel().await;
-    if let Err(error) = ctx.comms.broadcast(&ServerMsg::ClientGone(conn)).await {
+    // fenced behind every level, since a lane carries forwards of every level (F174)
+    let gone = ServerMsg::ClientGone {
+        client: conn,
+        behind: crate::shared::levels::LatencyLevel::Bulk,
+    };
+    if let Err(error) = ctx.comms.broadcast(&gone).await {
         event!(Level::ERROR, msg = "failed to retire a peer lane", %origin, ?error);
     }
 }
@@ -590,6 +598,8 @@ async fn peer_rx_relay<S: ShoalDatabase>(
                 client: conn,
                 bundle: Uuid::from_bytes(body.bundle),
                 before: Some(body.before),
+                // its bound is the attempts it names, so where it waits covers nothing more (F174)
+                behind: None,
             };
             if ctx.node_local_tx.send(msg).await.is_err() {
                 return Ok(());

@@ -84,6 +84,8 @@ queue's steps while no message waits in the main inbox:
   last such step, nor than fifty times that step's hold, so forced steps take at most a fiftieth of
   a loop that is never idle. One forced step, then the message it ran ahead of.
 - **A shard that is stopping refuses what waits** (`Unavailable`), never capturing a page.
+- **Since [F174](latency-levels-in-the-shard.md) the main inbox is two places**: the channel, and the inbox by level
+  the loop drains it into. A step waits while either holds a message, and is due ahead of a message of any level.
 
 ### A scan page captured from it
 

@@ -793,6 +793,18 @@ impl Flags {
     /// writes none on its ack, so a node that sets it back is one that reads a level wherever a request names one.
     pub const READS_LATENCY_LEVELS: Flags = Flags(1 << 9);
 
+    /// On a `Hello`, the client opens this connection for its Critical bundles alone; on a `HelloAck`, the node
+    /// reads that, and reads and writes the connection in its shard's Critical task queue once its principal is
+    /// judged one that may name Critical ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    ///
+    /// Meaningful on a hello and its ack alone, as [`Flags::READS_LATENCY_LEVELS`] is, so it shares bit 10 with
+    /// [`Flags::LATENCY_LEVEL`]. The ack goes before the client proves who it is, so it says only that the node
+    /// reads the flag: whether the connection is taken as Critical is judged after the proof, by whether its
+    /// principal holds `critical` on any table or bucket, or is an admin, or the node asks no authentication. A
+    /// build before it reads a hello's header without judging its flags and sets none back, so it answers such a
+    /// connection as any other.
+    pub const CRITICAL_CONNECTION: Flags = Flags(1 << 10);
+
     /// Build a flag set from its raw bits
     ///
     /// Unknown bits are kept as they are, since a bit this build does not know about is a bit a

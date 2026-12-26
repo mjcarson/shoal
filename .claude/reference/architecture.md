@@ -861,8 +861,28 @@ go through `shoal`.**
   `Privileges::CRITICAL`, granted by name alone and never in `ALL`; `Privileges::admits` judges it beside the work's
   privilege in `authorize`, `judge_scan`, `judge_ordered`, `judge_listing` and `handle_object`, refused `Unauthorized`
   by name, never lowered. **No grant naming `critical` commits below wire 30** (`LEVELS_WIRE_VERSION`): not at the
-  proposer, not at apply, and not in `seeded_grants` (`Privileges::held_below`). Nothing honours a level yet (M40's
-  later steps). No frame moved. Wire 30
+  proposer, not at apply, and not in `seeded_grants` (`Privileges::held_below`). ~~Nothing honours a level yet (M40's
+  later steps).~~ A shard's loop and its tasks honour it since F174. No frame moved. Wire 30
+- Since [F174](docs/src/features/latency-levels-in-the-shard.md) a shard's loop drains its one kanal channel at each
+  turn (`Shard::next_message`) into `LeveledInbox` (`shard/inbox.rs`): System, Critical, Standard and Bulk, the
+  highest level's head taken first, a lower level's once its head has waited `FORCED_EVERY` since first passed over
+  and `FORCED_DUTY` times its last forced hold, a clock a level. A message that came alone with nothing held is
+  handled as it came and reads no clock. `ServerMsg::placement` says where each waits. **No client message is
+  System**: `Subscribe` and `Admin` are Standard. **A connection's opening (`NewClient`) is never held**, handled as
+  it is drained, or a forced lower turn could take its first bundle before it, judged by no grant. **A client's
+  `Cancel` and its `ClientGone` are fences** behind the lowest level the connection used: every message a client
+  connection's read relay sends goes through its `RelayTx`, which keeps it; a peer lane's `ClientGone` waits behind
+  Bulk, and a peer's `Cancel` (`behind: None`) is System. A client's message waits as Critical only for a principal
+  that may name Critical (`NewClient::critical`, judged at the handshake by `CriticalGate::admits`: no principal, an
+  admin, or `critical` on any table or bucket). A routed query's steps take `QueryMetadata::latency`, which the
+  coordinator resolves (`or_default`), and a partition read's answer carries it back (`LoadedPartition::latency`).
+  **`Comms::queued` counts what the inbox holds** (`Comms::held`), and the loop's idle and flush checks ask the inbox
+  beside the channel. `CriticalPriority` (2,000 shares, 50 µs) runs a Critical request's tasks (`Shard::spawn_at`),
+  and the scan queue a Bulk one's; the one `FsLoader` runs in Critical's queue and spawns each read by level through
+  `level_queues`, which **`Shard::new` installs before any storage spawns its loader**. A connection whose hello set
+  `CRITICAL_CONNECTION` (bit 10, on `Hello` and `HelloAck` alone, echoed before the proof) and whose principal may
+  name Critical has both relays spawned into `CriticalPriority` for its life. The client sets
+  `StreamConfig::critical_connections` (two) apart for its Critical bundles. No frame moved, no wire version
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

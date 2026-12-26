@@ -385,6 +385,10 @@ connection routes that client's queries to their owning shards. Any shard can be
 coordinator; there is no coordinator process, despite CPU 0 being reserved and called "the
 coordinator cpu".
 
+**Critical connection** — A connection a client sets apart for its Critical bundles and flags on its hello
+(`CRITICAL_CONNECTION`), whose relays a node runs in its shard's Critical task queue for a principal that may name
+Critical ([F174](../features/latency-levels-in-the-shard.md)).
+
 **Ephemeral table** — A table that keeps everything in memory and writes nothing to disk.
 `EphemeralSortedTable` and `EphemeralUnsortedTable` are aliases for the persistent tables with a
 `NoStorage` engine underneath, so they are the same tables rather than a separate implementation.
@@ -458,14 +462,22 @@ for a whole scan, a listing and an aggregate. Critical needs the `critical` **pr
 `SendOptions::latency`, `client.at(..)`, a builder's `.latency(..)` or SHQL's `AT <level>`; a scan page or an object
 operation carries one only to a node whose hello ack set `READS_LATENCY_LEVELS`
 ([F173](../features/latency-levels-on-the-wire.md)). Distinct from a read's **level** (`ReadLevel`), which says what state
-a read is served from. Carried and judged since F173; honoured by M40's later steps
+a read is served from. Carried and judged since F173; ~~honoured by M40's later steps~~ honoured on a shard's loop and
+its task queues since [F174](../features/latency-levels-in-the-shard.md), and on devices, links and admission by M40's later steps
 ([W43](../future-work/scans/latency-levels.md)).
+
+**Leveled inbox** — A shard's messages drained from its channel at each turn into a queue a level, System, Critical,
+Standard and Bulk, the highest level's head taken first and a lower level's within its bound, 10 ms and fifty holds
+(`LeveledInbox`, [F174](../features/latency-levels-in-the-shard.md)). A client's cancel and its connection's end are **fences** in it, behind every
+message the connection sent before them.
 
 **Loaded** — A partition state: fully deserialized in memory, tagged with the generation it
 was last modified in.
 
 **Loader** — `FsLoader`, the per-shard background task that reads partitions from archives and
-posts them back as `ServerMsg::Partition`. Must only ever hold its own shard's channel — see
+posts them back as `ServerMsg::Partition`. Since [F174](../features/latency-levels-in-the-shard.md) it runs in the
+shard's Critical queue and spawns each read in its request's level's queue (`level_queues::queue_for`): Critical's,
+the medium queue for Standard, and the scan queue for Bulk. Must only ever hold its own shard's channel — see
 *unsafe Send invariant*.
 
 **MaybeLoaded** — The enum wrapping every resident partition: either `Loaded` or `Accessible`.

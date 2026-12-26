@@ -2969,6 +2969,24 @@ taskset -c 8 <that binary> --ignored --nocapture --exact shared::filters::tests:
 sh shoal-spike-scan/results/o234/build-a.sh; sh shoal-spike-scan/results/o234/build-b.sh   # one after the other
 bash shoal-spike-scan/results/o234/run-inproc.sh > target/lab/o234-ab/inproc.log 2>&1
 python3 -I shoal-spike-scan/results/o234/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o234/inproc-cgu1
+# m40-shard (F174, 2026-12-26): a shard's inbox by level, a request's reads in its level's queue and a Critical
+# connection's relays in Critical's queue. The inbox's order, bounds, fences and held count, the level's queues, who may
+# name Critical and the hello's bit; then three rows against a node in process, each failing on d9fc9184: a Critical get
+# ahead of a held shard's queue, a Bulk get within its bound under a steady Standard level, and a principal without
+# `critical` waiting its turn and refused. Each rank is read on one connection (note answer-order-across-connections)
+reef test -p shoal-core --lib -- inbox level_queues authorize
+reef test -p shoal-proto --lib -- protocol::tests
+reef test -p shoal --test levels
+# a node before levels serves a flagged Critical connection as any other: the fixture's row against a build at 22eb36f6
+SHOAL_PREVIOUS_TEST_BINARY=<cluster_fixture built at 22eb36f6> <this build's cluster_fixture> a_node_before_levels_runs_a_named_one_at_its_default
+# its third criterion on europa (X43's leg 1 ported): release, one shard on cpu 8, the client on 12 to 14, storage on the
+# Optane, the governor at performance and the tmdb node held, each put back after; LEVELS_ORDER, LEVELS_SECS,
+# LEVELS_RATE and LEVELS_LOADS move it. The record is shoal-spike-scan/results/m40/levels-report.md, F174's Performance
+CARGO_TARGET_DIR=/optane/shoal-target cargo test --release -p shoal --test levels --no-run
+SHOAL_TEST_EXCLUDE_CORES=0-7 SHOAL_LEVELS_DIR=/optane/shoal-target/m40/levels \
+    LEVELS_OUT=../shoal-benchmarks/shoal-spike-scan/results/m40/levels.jsonl \
+    taskset -c 12-14 <that binary> levels_timing --ignored --nocapture --test-threads 1
+python3 -I shoal-spike-scan/results/m40/levels-report.py > shoal-spike-scan/results/m40/levels-report.md
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

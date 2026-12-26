@@ -238,6 +238,7 @@
   - [F171. A get pass through each member, and a repeated scan event](features/bench-get-pass-and-event-repeat.md)
   - [F172. A scrub's figures say what its passes passed over](features/scrub-shortfall.md)
   - [F173. A request's latency level on the wire and in the client](features/latency-levels-on-the-wire.md)
+  - [F174. A shard's loop and its tasks by level](features/latency-levels-in-the-shard.md)
 
 # Direction
 

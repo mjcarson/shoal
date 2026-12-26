@@ -641,6 +641,10 @@ pub(crate) struct ShoalConnectionManager {
     /// node's own pool's do not, since the frame would be the same on every one of them
     /// ([F74](../../../docs/src/features/client-routing.md)).
     subscribe: bool,
+    /// Whether each connection is opened for Critical bundles alone, said on its hello, which a node reads and
+    /// writes in its shard's Critical task queue for a principal that may name Critical
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    critical: bool,
     /// The node this manager opens connections to, if it opens them to one node
     node: Option<NodeId>,
     /// The id to give the next connection this manager opens
@@ -804,6 +808,8 @@ impl ShoalConnectionManager {
             handshake_timeout,
             proxy_tx,
             subscribe: true,
+            // every connection is opened for any bundle unless set apart for Critical's
+            critical: false,
             node: None,
             // start at one so that zero is never a connection, and a default can never name one
             next_conn_id: Arc::new(AtomicU64::new(1)),
@@ -849,6 +855,19 @@ impl ShoalConnectionManager {
         }
     }
 
+    /// A manager for connections opened for Critical bundles alone, sharing everything but what their hello says
+    ///
+    /// They do not subscribe to the topology, which the shared pools' connections already hear, and a node runs
+    /// each in its shard's Critical task queue for a principal that may name Critical
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
+    pub(crate) fn critical(&self) -> Self {
+        ShoalConnectionManager {
+            subscribe: false,
+            critical: true,
+            ..self.clone()
+        }
+    }
+
     /// Shake hands with the server over a connection that has not been split yet
     ///
     /// # Invariants
@@ -878,8 +897,15 @@ impl ShoalConnectionManager {
         // for it; only a server that says so in its ack's header is sent a level on a scan's page or an
         // object's operation, whose heads a build before levels refuses a flag on
         // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+        // and a connection set apart for Critical bundles says so beside it, which a node runs in its shard's Critical
+        // queue for a principal that may name Critical (F174)
+        let flags = if self.critical {
+            Flags::READS_LATENCY_LEVELS.union(Flags::CRITICAL_CONNECTION)
+        } else {
+            Flags::READS_LATENCY_LEVELS
+        };
         stream
-            .write_all(&hello.frame_flagged(Flags::READS_LATENCY_LEVELS, protocol::DEFAULT_MAX_FRAME_BYTES)?)
+            .write_all(&hello.frame_flagged(flags, protocol::DEFAULT_MAX_FRAME_BYTES)?)
             .await?;
         stream.flush().await?;
         // read the header of whatever the server answered with
@@ -1311,6 +1337,10 @@ pub struct Shoal<S: QuerySupport> {
     /// object's answer is never on a connection its node paces to a scan's share of its link
     /// ([F147](../../../docs/src/features/scan-link-pace.md)), up to `scan_connections` of them
     scan_pool: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// The connections a Critical bundle goes on, opened for Critical bundles alone and up to
+    /// `critical_connections` of them, which a node reads and writes in its shard's Critical queue
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    critical_pool: Option<bb8::Pool<ShoalConnectionManager>>,
     /// Where this client's scan pages find a place on a connection, never past what its node
     /// serves a connection ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
     scan_places: scans::ScanPlaces,
@@ -1692,6 +1722,17 @@ impl<S: QuerySupport> Shoal<S> {
         // of the link they leave by, so no object's answer shares one (F147), as many as hold a
         // scan's pages at its node's eight a connection (item 386)
         let scan_pool = set_apart(streams.scan_connections);
+        // and connections of their own for Critical bundles, which a node reads and writes in its shard's Critical
+        // queue, so no other connection's frames are ahead of theirs on either end (F174)
+        let critical_pool = (streams.critical_connections > 0).then(|| {
+            bb8::Pool::builder()
+                .min_idle(0)
+                .max_size(streams.critical_connections)
+                .connection_timeout(pool_config.connection_timeout)
+                .idle_timeout(pool_config.idle_timeout)
+                .max_lifetime(pool_config.max_lifetime)
+                .build_unchecked(manager.critical())
+        });
         // the template every node's pool is made from, before the endpoint pool takes the manager
         let template = manager.clone();
         // build our connection pool
@@ -1724,6 +1765,7 @@ impl<S: QuerySupport> Shoal<S> {
                 node_pool,
                 streams.dedicated_connections,
                 streams.scan_connections,
+                streams.critical_connections,
                 &seeds,
                 suspects.clone(),
                 hints.clone(),
@@ -1749,6 +1791,7 @@ impl<S: QuerySupport> Shoal<S> {
             pool,
             bulk_pool,
             scan_pool,
+            critical_pool,
             // a place a page on every connection its scans may open, eight a connection (item 386)
             scan_places: scans::ScanPlaces::new(streams.scan_connections, pool_config.max_size),
             channel_map,
@@ -1812,6 +1855,13 @@ impl<S: QuerySupport> Shoal<S> {
     #[must_use]
     pub fn scan_connections(&self) -> u32 {
         self.scan_pool.as_ref().map_or(0, |pool| pool.state().connections)
+    }
+
+    /// How many connections this client holds open for its Critical bundles, apart from every other connection
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    #[must_use]
+    pub fn critical_connections(&self) -> u32 {
+        self.critical_pool.as_ref().map_or(0, |pool| pool.state().connections)
     }
 
     /// How many of this client's scan pages are asked and not yet answered, each holding a place
@@ -2257,9 +2307,12 @@ impl<S: QuerySupport> Shoal<S> {
             let (targets, conns) = checkout(
                 &self.pool,
                 self.bulk_pool.as_ref(),
+                self.critical_pool.as_ref(),
                 self.router.as_deref(),
                 &wanted,
                 options.bulk,
+                // a Critical bundle on the connections set apart for Critical's (F174)
+                options.latency == Some(LatencyLevel::Critical),
             )
             .await?;
             Ok::<_, Errors>((trace, framed, targets, conns))
@@ -2921,6 +2974,7 @@ impl<S: QuerySupport> Shoal<S> {
             peer_max_body: self.peer_max_body.clone(),
             request_frame_bytes: self.streams.request_frame_bytes,
             bulk_pool: self.bulk_pool.clone(),
+            critical_pool: self.critical_pool.clone(),
             dead_conns: self.dead_conns.clone(),
             open,
             options,
@@ -2984,6 +3038,7 @@ impl<S: QuerySupport> Shoal<S> {
             peer_max_body: self.peer_max_body.clone(),
             request_frame_bytes: self.streams.request_frame_bytes,
             bulk_pool: self.bulk_pool.clone(),
+            critical_pool: self.critical_pool.clone(),
             dead_conns: self.dead_conns.clone(),
             open,
             options,
@@ -3302,24 +3357,35 @@ type Checked = bb8::PooledConnection<'static, ShoalConnectionManager>;
 /// * `router` - The router holding the node's pools
 /// * `node` - The node
 /// * `apart` - Whether the connection is one set apart for long streams
+/// * `critical` - Whether the bundle is Critical, for the connections set apart for Critical's (F174)
 /// * `pool` - The client's endpoint pool
 /// * `bulk_pool` - The client's endpoint connections set apart for long streams
+/// * `critical_pool` - The client's endpoint connections set apart for Critical bundles
 async fn node_conn(
     router: &Router,
     node: NodeId,
     apart: bool,
+    critical: bool,
     pool: &bb8::Pool<ShoalConnectionManager>,
     bulk_pool: Option<&bb8::Pool<ShoalConnectionManager>>,
+    critical_pool: Option<&bb8::Pool<ShoalConnectionManager>>,
 ) -> Option<Checked> {
     let pools = router.pools(node).await?;
-    // the pool this run is taken from: set apart for a stream, shared otherwise
+    // the pool this run is taken from: set apart for a stream, then for a Critical bundle, shared otherwise
     let chosen = match &pools {
-        NodePools::Endpoints => match bulk_pool {
-            Some(bulk) if apart => bulk,
+        NodePools::Endpoints => match (bulk_pool, critical_pool) {
+            (Some(bulk), _) if apart => bulk,
+            (_, Some(critical_pool)) if critical => critical_pool,
             _ => pool,
         },
-        NodePools::Own { pool, bulk, .. } => match bulk {
-            Some(bulk) if apart => bulk,
+        NodePools::Own {
+            pool,
+            bulk,
+            critical: critical_pool,
+            ..
+        } => match (bulk, critical_pool) {
+            (Some(bulk), _) if apart => bulk,
+            (_, Some(critical_pool)) if critical => critical_pool,
             _ => pool,
         },
     };
@@ -3347,15 +3413,21 @@ async fn node_conn(
 ///
 /// * `pool` - The client's endpoint pool
 /// * `bulk_pool` - The client's endpoint connections set apart for long streams
+/// * `critical_pool` - The client's endpoint connections set apart for Critical bundles (F174)
 /// * `router` - The router, if the client routes by topology
 /// * `wanted` - Each run's target and whether it is a stream
 /// * `bulk` - Whether the caller marked the bundle bulk
+/// * `critical` - Whether the bundle is Critical, whose runs go on connections set apart for Critical's where no
+///   stream wants one set apart for long streams (F174)
+#[allow(clippy::too_many_arguments)]
 async fn checkout(
     pool: &bb8::Pool<ShoalConnectionManager>,
     bulk_pool: Option<&bb8::Pool<ShoalConnectionManager>>,
+    critical_pool: Option<&bb8::Pool<ShoalConnectionManager>>,
     router: Option<&Router>,
     wanted: &[(Option<NodeId>, bool)],
     bulk: bool,
+    critical: bool,
 ) -> Result<(Vec<Option<NodeId>>, Vec<(Option<NodeId>, Checked)>), Errors> {
     let mut targets: Vec<Option<NodeId>> = wanted.iter().map(|(target, _)| *target).collect();
     let mut conns: Vec<(Option<NodeId>, Checked)> = Vec::with_capacity(1);
@@ -3376,7 +3448,7 @@ async fn checkout(
         }
         let set_apart = apart(&targets, Some(node));
         let conn = match router {
-            Some(router) => node_conn(router, node, set_apart, pool, bulk_pool).await,
+            Some(router) => node_conn(router, node, set_apart, critical, pool, bulk_pool, critical_pool).await,
             None => None,
         };
         match conn {
@@ -3393,8 +3465,9 @@ async fn checkout(
     }
     // then the endpoints, if any run goes through them
     if targets.iter().any(Option::is_none) {
-        let chosen = match bulk_pool {
-            Some(bulk) if apart(&targets, None) => bulk,
+        let chosen = match (bulk_pool, critical_pool) {
+            (Some(bulk), _) if apart(&targets, None) => bulk,
+            (_, Some(critical_pool)) if critical => critical_pool,
             _ => pool,
         };
         let conn = chosen.get_owned().await.map_err(routing::pool_failed)?;
@@ -5488,6 +5561,8 @@ pub struct ShoalQueryStream<Q: QuerySupport> {
     request_frame_bytes: u32,
     /// The connections set apart for long streams, if any are
     bulk_pool: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// The connections set apart for Critical bundles, if any are (F174)
+    critical_pool: Option<bb8::Pool<ShoalConnectionManager>>,
     /// How every bundle on this stream says its reads are served
     options: SendOptions,
     /// Where read loops record that their connection has stopped, checked after each write
@@ -5580,9 +5655,12 @@ impl<Q: QuerySupport> ShoalQueryStream<Q> {
         let (targets, mut conns) = checkout(
             &self.pool,
             self.bulk_pool.as_ref(),
+            self.critical_pool.as_ref(),
             self.router.as_deref(),
             &wanted,
             self.options.bulk,
+            // a Critical bundle on the connections set apart for Critical's (F174)
+            self.options.latency == Some(LatencyLevel::Critical),
         )
         .await?;
         // record what waiting on the connection pool cost

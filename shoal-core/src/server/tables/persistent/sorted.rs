@@ -54,6 +54,7 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::KeyEncodings;
+use crate::shared::levels::LatencyLevel;
 use crate::shared::queries::{
     SortSelect, SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
 };
@@ -1465,7 +1466,8 @@ where
             let merge = self.merges_on_load(partition_id) || held;
             if self
                 .storage
-                .load_partition(self.table_name, partition_id, &read_span, merge, &self.loader_tx)
+                // at the level of the read it replaces (F174)
+                .load_partition(self.table_name, partition_id, &read_span, merge, loaded.latency, &self.loader_tx)
                 .await?
             {
                 self.loading.insert(partition_id);
@@ -1921,6 +1923,8 @@ where
                 // a merge under rows held over the archive has its pieces decoded by the loader (O201), and so
                 // does a write's read (O227)
                 self.merges_on_load(partition_key) || decode,
+                // and the read runs in the task queue of the query's level (F174)
+                meta.latency,
                 &self.loader_tx,
             )
             .await
@@ -4012,7 +4016,8 @@ where
         // (O201, O227)
         let will_load = self
             .storage
-            .load_partition(self.table_name, partition_key, span, true, &self.loader_tx)
+            // an apply's, at Standard (F174)
+            .load_partition(self.table_name, partition_key, span, true, LatencyLevel::Standard, &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);

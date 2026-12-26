@@ -295,6 +295,8 @@ fn flag_bits_are_stable() {
     // a request's latency level in bits 9 and 10, and a hello's ask on bit 9 (F173)
     assert_eq!(Flags::LATENCY_LEVEL.bits(), 512 | 1024);
     assert_eq!(Flags::READS_LATENCY_LEVELS.bits(), 512);
+    // and a hello's Critical connection on bit 10 (F174)
+    assert_eq!(Flags::CRITICAL_CONNECTION.bits(), 1024);
 }
 
 /// A bundle's latency level round trips through a peer that does not know its bits (F173)
@@ -392,6 +394,44 @@ fn a_hello_asks_for_levels_in_its_header_and_an_ack_answers() {
     .frame_flagged(Flags::READS_LATENCY_LEVELS, ROOMY)
     .unwrap();
     raw.copy_from_slice(&refused[..HEADER_LEN]);
+    assert_eq!(RawHeader::decode(&raw).flags, Flags::REFUSED);
+}
+
+/// A hello opens a Critical connection in its header, beside its ask for levels, an acceptance takes it in its own,
+/// and a refusal never does (F174)
+#[test]
+fn a_hello_opens_a_critical_connection_in_its_header() {
+    let hello = Hello {
+        schema_fingerprint: 7,
+        max_frame_bytes: ROOMY,
+        mechanisms: AuthMechanisms::NONE,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    // both asks ride the header together, and the body is the body a hello always was
+    let both = Flags::READS_LATENCY_LEVELS.union(Flags::CRITICAL_CONNECTION);
+    let asked = hello.frame_flagged(both, ROOMY).unwrap();
+    assert_eq!(asked[HEADER_LEN..], hello.frame(ROOMY).unwrap()[HEADER_LEN..]);
+    let mut raw = [0u8; HEADER_LEN];
+    raw.copy_from_slice(&asked[..HEADER_LEN]);
+    let flags = RawHeader::decode(&raw).flags;
+    assert!(flags.contains(Flags::CRITICAL_CONNECTION) && flags.contains(Flags::READS_LATENCY_LEVELS));
+    // an acceptance takes it in its header, and a refusal says refused alone
+    let ack = HelloAck {
+        schema_fingerprint: 7,
+        max_frame_bytes: ROOMY,
+        reason: RefusalReason::Accepted,
+        mechanism: None,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    raw.copy_from_slice(&ack.frame_flagged(both, ROOMY).unwrap()[..HEADER_LEN]);
+    assert!(RawHeader::decode(&raw).flags.contains(Flags::CRITICAL_CONNECTION));
+    let refused = HelloAck {
+        reason: RefusalReason::SchemaMismatch,
+        ..ack
+    };
+    raw.copy_from_slice(&refused.frame_flagged(both, ROOMY).unwrap()[..HEADER_LEN]);
     assert_eq!(RawHeader::decode(&raw).flags, Flags::REFUSED);
 }
 

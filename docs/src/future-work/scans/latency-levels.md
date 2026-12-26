@@ -139,18 +139,26 @@ node that asks no authentication, is held to nothing.
 - **The loop**: a message carries its level. At each turn the loop moves what its inbox holds into a queue a level, all
   on its own thread, and handles the highest level that has one. A lower level is guaranteed a message after a bounded
   run of higher ones or a bounded time, as the second inbox is today (once every 10 ms and fifty holds). The
-  inbox-to-inbox channels stay one a pair of shards, so nothing in the shards' channel layout changes.
+  inbox-to-inbox channels stay one a pair of shards, so nothing in the shards' channel layout changes. As built
+  ([F174](../../features/latency-levels-in-the-shard.md)), a message's level is read from what it already carries (`ServerMsg::placement`, a routed query's
+  `QueryMetadata::latency`), a client's cancel and its connection's end are fences behind the lowest level the
+  connection used, and a connection's opening is handled as it is drained, never held.
 - **The tasks a request spawns** (a gather's waits, a read barrier, a page's task, a partition's load, an object
   operation) are spawned into its level's queue: Critical's new queue above today's, Standard's today's loop and medium
   queues, Bulk's today's scan queue. A queue costs a few hundred bytes and a heap entry; a request costs nothing more
-  than a spawn into another handle.
+  than a spawn into another handle. As built ([F174](../../features/latency-levels-in-the-shard.md)), a read barrier and a partition's read are spawned so,
+  the reads by one loader in Critical's queue rather than a loader a level; ~~a page's task~~ a scan's steps stay in the
+  scan queue, which their yield needs, and an object operation's task is m40-objects'.
 - **What a step yields to is unchanged**: Bulk's steps yield where scan steps yield now, on `need_preempt`, which a
   higher level's work coming in raises through the latency ring.
 - **A Critical request's way in is Critical's too.** [X43](latency-levels-priced.md#leg-1-the-cpu-a-critical-get-by-its-queue-and-its-ring)
   found a Critical inbox and task queue alone took a Critical get's p99 beside Standard gets at saturation to 0.84 of
   the same get sent with no level, and the latency ring to 0.60. The rest was the bundle's way in: the connection's
   reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read
-  and relayed in Critical's queue as well.
+  and relayed in Critical's queue as well. As built ([F174](../../features/latency-levels-in-the-shard.md)), decided with the user, a client sets
+  connections apart for its Critical bundles and flags them on the hello (`CRITICAL_CONNECTION`), and a node runs
+  such a connection's relays in Critical's queue for its whole life for a principal that may name Critical: a relay is
+  one task, which cannot move between queues frame by frame.
 - **A table's compaction and an order index's merges stay where they are.** Their debt is the writes': a compactor
   held behind a steady foreground holds a node past its memory
   ([item 216](../../appendix/known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget)),

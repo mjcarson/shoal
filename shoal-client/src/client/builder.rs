@@ -201,6 +201,14 @@ pub struct StreamConfig {
     /// are opened when first needed. Eight hold the 64 pages a scan has in flight at most; zero
     /// sends a scan's pages on the shared pool, eight a connection all the same.
     pub scan_connections: u32,
+    /// The most connections to each node a Critical bundle goes on, apart from every other connection
+    ///
+    /// Each opens saying it is for Critical bundles alone, and a node reads and writes it in its shard's Critical
+    /// task queue for a principal that may name Critical, so a Critical bundle's way in waits behind no other
+    /// connection's frames, nor its answer's way out
+    /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)). These are opened when first
+    /// needed; zero sends a Critical bundle on the shared pool, read in the queue every other connection is.
+    pub critical_connections: u32,
 }
 
 impl Default for StreamConfig {
@@ -213,6 +221,7 @@ impl Default for StreamConfig {
             request_frame_bytes: 1 << 20,
             dedicated_connections: 2,
             scan_connections: 8,
+            critical_connections: 2,
         }
     }
 }

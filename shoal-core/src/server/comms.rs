@@ -1,5 +1,6 @@
 //! Handles communication between shoal shards and nodes
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use kanal::{AsyncReceiver, AsyncSender};
@@ -15,6 +16,9 @@ use crate::server::ServerError;
 pub(super) struct Comms<S: ShoalDatabase> {
     /// A vec of channels to each shard
     shards: Vec<(AsyncSender<ServerMsg<S>>, AsyncReceiver<ServerMsg<S>>)>,
+    /// How many messages each shard's loop has drained from its channel into its inbox and not yet handled, which
+    /// its queue's length counts beside its channel's ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    held: Vec<Arc<AtomicUsize>>,
     /// The bundles this node's clients cancelled, which every shard reads rather than is told
     /// ([F75](../../../docs/src/features/client-cancel.md))
     cancels: Arc<CancelBoard>,
@@ -38,9 +42,11 @@ impl<S: ShoalDatabase> Comms<S> {
     pub fn with_capacity(shard_count: usize) -> Self {
         // create all of the channels for the shards on this nodes
         let shards = (0..shard_count).map(|_| kanal::unbounded_async()).collect();
+        // and what each shard's loop holds of them, none yet
+        let held = (0..shard_count).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         // and the one board of cancels they all read
         let cancels = Arc::new(CancelBoard::default());
-        Comms { shards, cancels }
+        Comms { shards, held, cancels }
     }
 
     /// The bundles this node's clients cancelled, shared by every shard of the node
@@ -91,14 +97,36 @@ impl<S: ShoalDatabase> Comms<S> {
     ///
     /// What the admission bound is judged against
     /// ([Resolved #15](../../../docs/src/appendix/resolved/shard-mesh-admission.md)); zero for
-    /// a shard this mesh does not know.
+    /// a shard this mesh does not know. A shard's loop drains its channel into its inbox by level at each turn, so
+    /// what waits is what its channel holds and what its inbox holds together
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
     ///
     /// # Arguments
     ///
     /// * `shard` - The shard
     #[must_use]
     pub fn queued(&self, shard: usize) -> usize {
-        self.shards.get(shard).map_or(0, |(sender, _)| sender.len())
+        // the channel's length, and what the loop drained from it and has not yet handled
+        let channel = self.shards.get(shard).map_or(0, |(sender, _)| sender.len());
+        let held = self.held.get(shard).map_or(0, |held| held.load(Ordering::Relaxed));
+        channel + held
+    }
+
+    /// The count a shard's inbox keeps of what it holds, which [`Comms::queued`] reads beside its channel's length
+    ///
+    /// # Arguments
+    ///
+    /// * `shard` - The shard
+    ///
+    /// # Errors
+    ///
+    /// A shard this mesh does not know.
+    pub fn held(&self, shard: usize) -> Result<Arc<AtomicUsize>, ServerError> {
+        // the shard's own count
+        match self.held.get(shard) {
+            Some(held) => Ok(held.clone()),
+            None => Err(ServerError::Shoal(ShoalError::UnknownShard { shard })),
+        }
     }
 
     /// Get a shards channels
@@ -143,6 +171,7 @@ impl<S: ShoalDatabase> Clone for Comms<S> {
     fn clone(&self) -> Self {
         Comms {
             shards: self.shards.clone(),
+            held: self.held.clone(),
             cancels: self.cancels.clone(),
         }
     }

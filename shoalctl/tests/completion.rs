@@ -349,10 +349,10 @@ fn typing_opens_the_menu() {
 #[test]
 /// The menu opens with nothing typed wherever the grammar leaves a known set of options
 fn opens_when_the_options_are_known() {
-    // an empty query box already knows the only word a query can start with
+    // an empty query box already knows the words a query can start with, since F173 the AT that names a level too
     let mut tab = Tab::<TestDbClient>::new("test");
     tab.refresh_completions(false);
-    assert_eq!(offered(&tab), vec!["SELECT"]);
+    assert_eq!(offered(&tab), vec!["SELECT", "AT"]);
     // and after FROM it knows every table it could read
     let tab = typed("SELECT * FROM ");
     assert!(tab.completion.is_open());

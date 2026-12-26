@@ -337,7 +337,10 @@ into a new directory. The refusals say so now rather than naming a milestone.
   every replica from committed state alone, and in a bootstrap's seeded grants (`Privileges::held_below`), since a build
   before it refuses a privilege's name it does not know and could not read the cluster's state. **A client names a scan page's or an object operation's level
   only down a connection whose ack set `READS_LATENCY_LEVELS`**, since a build before it ends the connection on any flag
-  there ([F173](latency-levels-on-the-wire.md)).
+  there ([F173](latency-levels-on-the-wire.md)). **A client's Critical connection asks for itself in a hello flag
+  (`CRITICAL_CONNECTION`, bit 10)**, which a build before levels keeps and ignores, as it does every hello flag it
+  does not know: such a node serves the connection as any other, its Critical bundles at their default, and echoes no
+  bit ([F174](latency-levels-in-the-shard.md), held by `a_node_before_levels_runs_a_named_one_at_its_default`).
 - **No scrub driver proposes a step of tag 9 before wire 29 is activated** (`SCRUB_SHORTFALL_WIRE_VERSION`, read at
   each step), since a build before it refuses a placement command it cannot decode while every other copy applies it.
   The cursor's serde never writes its shortfall: the sidecar's trailer and a snapshot's section 2 carry it, so every

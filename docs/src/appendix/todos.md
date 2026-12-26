@@ -4333,6 +4333,24 @@ found learned forty times too high, was in no record. It took a lab branch count
   devices is a new shape for it, the stats TUI and the bench's reports. Nothing judged by a node's own figures waits
   on it.
 
+## A shard's remaining messages by level
+
+Left by [F174](../features/latency-levels-in-the-shard.md) (2026-12-25). A shard's loop and its tasks honour a
+request's level, but some of a request's steps still wait or run where they did:
+
+- **A scan's calls between shards** (`Scan`, `Scanned`, `ScanServed`, a scan's `Walk`, `Walked` and
+  `EncodeStep`) wait as Standard; only the page's `ScanFrame` takes its level. Each would carry the page's level, as
+  `QueryMetadata` carries a query's.
+- **A large partition's decode** (the loader's `Decode`) runs at Standard whatever its read's level.
+- **A get parked on a load already in flight** waits at the level the load began at; a Critical get behind a Bulk
+  load would want the load raised.
+- **A Critical write's replication and apply** run in their groups' tasks, at System, as every write's do.
+- **A forward's answers** come back to its origin as peer frames, at System.
+- **A revoked `critical` grant** leaves an open connection's relays in Critical's queue until it closes.
+
+None was measured to matter: X43's leg 1 is a get of a resident or a small archived row. Each is worth its change once
+a lab A/B shows a Critical request waiting on it.
+
 ## `At::exists` at a latency level
 
 Left by [F173](../features/latency-levels-on-the-wire.md) (2026-12-25). `client.at(level)` borrows the client and sends
@@ -4340,5 +4358,6 @@ at a level through `send`, `exec`, `send_one` and `stream`, but has no `exists`,
 `SendOptions` to carry one.
 
 - **What it would be.** An `exists_with(key, &options)` on the client, and `At::exists` through it.
-- **Why not yet.** `at(level).send_one(..)` of the table's `Exists` query reads the same, and nothing honours a level
-  until M40's later steps; an `exists` at Critical is worth its own entry point once one does.
+- **Why not yet.** `at(level).send_one(..)` of the table's `Exists` query reads the same, and ~~nothing honours a
+  level until M40's later steps~~ since [F174](../features/latency-levels-in-the-shard.md) a shard honours it, so an
+  `exists` at Critical is worth its own entry point now.

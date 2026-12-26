@@ -83,13 +83,24 @@ cost. The shard borrows it directly (`*self.memory_usage.borrow()`,
 `shoal-core/src/server/shard.rs:661`) with no synchronisation because there is no other
 thread to synchronise with.
 
+## The loop's inbox by level
+
+Since [F174](../features/latency-levels-in-the-shard.md) a shard's loop drains its one kanal channel at each turn into an inbox of four levels, System,
+Critical, Standard and Bulk (`shard/inbox.rs`), and handles the head of the highest level that holds a message. A lower
+level's head passed over by a higher one is taken ahead of it once it has waited 10 ms, and no sooner than fifty times
+its last forced message's hold, a clock a level. A message that came alone while nothing is held is handled as it came.
+A connection's opening is handled as it is drained, never held, and a client's cancel and its connection's end wait
+behind the lowest level the connection used. The admission bound counts what the inbox holds beside the channel's
+length.
+
 ## Task queues
 
-~~Each shard creates two glommio task queues with different scheduling characteristics:~~ Each
-shard creates four glommio task queues: the two below,
-[F117](../features/scan-class.md)'s scan queue, and since
+~~Each shard creates two glommio task queues with different scheduling characteristics:~~ ~~Each
+shard creates four glommio task queues~~ Each shard creates five glommio task queues: the two below,
+[F117](../features/scan-class.md)'s scan queue, since
 [O192](../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
-a merge queue its tables' compactors run in:
+a merge queue its tables' compactors run in, and since [F174](../features/latency-levels-in-the-shard.md) a Critical queue a Critical request's tasks
+run in:
 
 ```rust
 let high_priority = executor.create_task_queue(
@@ -111,7 +122,8 @@ let medium_priority = executor.create_task_queue(
 | high | 1000 | 500 µs | The TCP acceptor (`shard.rs:360`) |
 | medium | 500 | 100 ms | ~~Compactor (`fs.rs:130`),~~ loader (`fs.rs:482`), shutdown watcher (`shard.rs:403`), a driver's walk page's reads (F129) |
 | merge (O192) | 500 | 500 µs (`steps::MERGE_GOAL`) | Every table's compactor (`FileSystem::spawn_intent_compactor`), and the order index's merges it spawns |
-| scan (F117) | 100 | 100 µs | A scan's page's reads, in steps of 64 KiB |
+| scan (F117) | 100 | 100 µs | A scan's page's reads, in steps of 64 KiB; since F174 a Bulk request's partition reads and read barriers |
+| critical (F174) | 2000 | 50 µs | A Critical request's partition reads and read barriers, the loader, and a Critical connection's read and write relays for its whole life |
 
 Glommio uses the shares ratio for proportional CPU time and the latency target to decide how
 often to preempt. The intent is clear: accepting connections and serving queries must not be
@@ -297,5 +309,6 @@ process runs out of memory.
   table's intent log no longer does: the table answers the writes it cannot vouch for, refuses
   later ones and keeps serving reads until a restart
   ([Resolved #122](../appendix/resolved/intent-log-failure.md)).
-- Per-client relay tasks run on the default task queue rather than a prioritised one
-  (`shard.rs:132`, marked TODO).
+- ~~Per-client relay tasks run on the default task queue rather than a prioritised one
+  (`shard.rs:132`, marked TODO).~~ A connection's relays run in the acceptor's queue, and since
+  [F174](../features/latency-levels-in-the-shard.md) a Critical connection's in the Critical queue.

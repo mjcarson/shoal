@@ -388,6 +388,7 @@ impl<D: ShoalDatabase> StorageSupport for NoStorage<D> {
     /// * `partition_id` - The partition to load
     /// * `span` - The span of the query asking for this read
     /// * `merge` - Whether the read is for a merge under resident rows, which nothing here ever is
+    /// * `latency` - The level of the query asking, which reads nothing here
     /// * `loader_tx` - The channel to send load requests on
     async fn load_partition<N: TableNameSupport>(
         &self,
@@ -395,6 +396,7 @@ impl<D: ShoalDatabase> StorageSupport for NoStorage<D> {
         _partition_id: u64,
         _span: &Span,
         _merge: bool,
+        _latency: crate::shared::levels::LatencyLevel,
         _loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // no partition is ever on disk, so a get that misses in memory has genuinely missed

@@ -28,6 +28,7 @@ use crate::server::messages::{QueryMetadata, ServerMsg};
 use crate::server::replication::{ArchivedCut, IntegrityStats};
 use crate::server::stage_profile::{StageDurability, StageStamps};
 use crate::server::{Conf, ServerError};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
 use crate::tables::partitions::{CheckedRecord, MaybeLoaded, PartitionSupport};
@@ -1124,6 +1125,9 @@ pub enum LoaderMsg<N: TableNameSupport> {
         /// in place
         /// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
         merge: bool,
+        /// The level of the query that asked for the read, whose task queue the read runs in and whose inbox level
+        /// its outcome waits at ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+        latency: LatencyLevel,
     },
     /// A request to decode a partition its table holds in place in pieces, a step each, for a write that would
     /// otherwise deserialize every piece in one call on the shard's loop: the pieces are the table's own buffers,
@@ -1403,6 +1407,8 @@ pub trait StorageSupport: Sized {
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query asking for this read, which the read hangs off
     /// * `merge` - Whether the read is for a merge under rows the table holds over the archive (O201)
+    /// * `latency` - The level of the query asking for this read, whose task queue the read runs in
+    ///   ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
     /// * `loader_tx` - The channel to send load requests on
     #[allow(async_fn_in_trait)]
     async fn load_partition<N: TableNameSupport>(
@@ -1411,6 +1417,7 @@ pub trait StorageSupport: Sized {
         partition_id: u64,
         span: &Span,
         merge: bool,
+        latency: LatencyLevel,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError>;
 
@@ -1670,6 +1677,8 @@ mod tests {
                 failed: None,
                 // and a write waits on nothing a read does
                 read: crate::server::messages::ReadPlan::one(Stamp::now()),
+                // a bundle's default level, which nothing here orders by
+                latency: crate::shared::levels::LatencyLevel::Standard,
                 from_peer: false,
                 // built by hand for a write that already ran, so nothing judges its arrival
                 received_ms: 0,
@@ -1854,6 +1863,8 @@ mod tests {
                 failed: None,
                 // and a write waits on nothing a read does
                 read: crate::server::messages::ReadPlan::one(Stamp::now()),
+                // a bundle's default level, which nothing here orders by
+                latency: crate::shared::levels::LatencyLevel::Standard,
                 from_peer: false,
                 // built by hand for a write that already ran, so nothing judges its arrival
                 received_ms: 0,

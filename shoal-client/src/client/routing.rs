@@ -466,6 +466,9 @@ pub(crate) enum NodePools {
         bulk: Option<bb8::Pool<ShoalConnectionManager>>,
         /// The connections set apart for a scan's pages, if any are, as the endpoints' are (F147)
         scan: Option<bb8::Pool<ShoalConnectionManager>>,
+        /// The connections set apart for Critical bundles, if any are, as the endpoints' are
+        /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
+        critical: Option<bb8::Pool<ShoalConnectionManager>>,
         /// Where a scan's pages find a place on the node's connections, eight a connection
         /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md),
         /// [F153](../../../../docs/src/features/cluster-scan-driver.md))
@@ -536,6 +539,8 @@ pub(crate) struct Router {
     dedicated: u32,
     /// How many connections to each node are set apart for a scan's pages (F153)
     scan_connections: u32,
+    /// How many connections to each node are set apart for Critical bundles (F174)
+    critical_connections: u32,
     /// The one endpoint the client was given, whose node shares the endpoint pools
     seed: Option<SocketAddr>,
     /// Every endpoint the client was given, whose members a read at `One` prefers
@@ -698,6 +703,7 @@ impl Router {
     /// * `node_pool` - How each node's pool is sized and aged
     /// * `dedicated` - How many connections to each node are set apart for long streams
     /// * `scan_connections` - How many connections to each node are set apart for a scan's pages
+    /// * `critical_connections` - How many connections to each node are set apart for Critical bundles (F174)
     /// * `endpoints` - The endpoints the client was given
     /// * `suspects` - The nodes nothing is routed to for a moment, which the readers mark
     /// * `hints` - The leaders the client's writes were told of, which the readers fill
@@ -708,6 +714,7 @@ impl Router {
         node_pool: PoolConfig,
         dedicated: u32,
         scan_connections: u32,
+        critical_connections: u32,
         endpoints: &[SocketAddr],
         suspects: Arc<Suspects>,
         hints: Arc<LeaderHints>,
@@ -718,6 +725,7 @@ impl Router {
             node_pool,
             dedicated,
             scan_connections,
+            critical_connections,
             // a node is only folded into the endpoint pools when the client has one endpoint
             seed: (endpoints.len() == 1).then(|| endpoints[0]),
             seeds: endpoints.to_vec(),
@@ -1138,6 +1146,16 @@ impl Router {
         };
         let bulk = apart(self.dedicated);
         let scan = apart(self.scan_connections);
+        // and those set apart for Critical bundles, opened for Critical's alone, each only when one is needed (F174)
+        let critical = (self.critical_connections > 0).then(|| {
+            bb8::Pool::builder()
+                .min_idle(0)
+                .max_size(self.critical_connections)
+                .connection_timeout(self.node_pool.connection_timeout)
+                .idle_timeout(self.node_pool.idle_timeout)
+                .max_lifetime(self.node_pool.max_lifetime)
+                .build_unchecked(manager.critical())
+        });
         // a place a page on every connection a scan may open to the node, eight a connection (F153)
         let places = super::scans::ScanPlaces::new(self.scan_connections, self.node_pool.max_size);
         event!(Level::DEBUG, msg = "opened a pool to a member", %node, %resolved);
@@ -1145,6 +1163,7 @@ impl Router {
             pool,
             bulk,
             scan,
+            critical,
             places,
         })
     }
@@ -1566,6 +1585,7 @@ mod tests {
             PoolConfig::per_node(),
             2,
             2,
+            2,
             &[endpoint],
             Arc::new(Suspects::default()),
             Arc::new(super::LeaderHints::default()),
@@ -1640,6 +1660,7 @@ mod tests {
             topology,
             manager,
             node_pool,
+            0,
             0,
             0,
             endpoints,

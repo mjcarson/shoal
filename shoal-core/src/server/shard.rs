@@ -5,6 +5,7 @@ mod gather;
 mod groups;
 mod handoff;
 mod idle;
+pub(crate) mod inbox;
 pub use groups::membership_as_of;
 pub mod meter;
 pub mod migrate;
@@ -555,6 +556,36 @@ struct StreamSettings {
     stall_after: Duration,
     /// Where this shard counts the connections it ended for it
     stalls: Rc<Cell<u64>>,
+    /// What a connection opened for Critical bundles is judged and run by (F174)
+    critical: CriticalGate,
+}
+
+/// What a shard's client listener judges a connection opened for Critical bundles by, and runs one in
+/// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+#[derive(Clone)]
+struct CriticalGate {
+    /// The shard's compiled grants, which its loop recompiles with every map and this only reads, never across an
+    /// await
+    authorizer: Rc<RefCell<Authorizer>>,
+    /// Critical's task queue, which a Critical connection's relays run in for its whole life
+    queue: TaskQueueHandle,
+}
+
+impl CriticalGate {
+    /// Whether a connection's principal may name Critical at all: no principal, on a node that asks no
+    /// authentication and holds nobody to its grants; an admin; or one granted `critical` on any table or bucket
+    ///
+    /// # Arguments
+    ///
+    /// * `principal` - Who the connection authenticated as, if it did
+    fn admits(&self, principal: Option<&str>) -> bool {
+        // a connection with no principal is held to nothing
+        let Some(principal) = principal else {
+            return true;
+        };
+        // what its grants hold, read and let go of at once
+        self.authorizer.borrow().access(principal).names_critical()
+    }
 }
 
 /// A future that resolves once a client connection owes fewer answers than its bound
@@ -608,7 +639,8 @@ impl Future for ReplyRoom<'_> {
 ///
 /// * `peer` - The client this relay is reading from
 /// * `tcp_rx` - The read half of that client's connection
-/// * `kanal_tx` - The channel to forward bundles into this node on
+/// * `kanal_tx` - The channel to forward bundles into this node on, which keeps the lowest level they wait at, for
+///   the connection's cancels and its end to wait behind (F174)
 /// * `max_frame_bytes` - The largest frame this server will accept
 /// * `principal` - Who this connection authenticated as, if it did, for its admin requests
 /// * `backlog` - What this connection's write relay has taken and not yet written
@@ -627,7 +659,7 @@ impl Future for ReplyRoom<'_> {
 async fn client_rx_relay<S: ShoalDatabase>(
     peer: Uuid,
     mut tcp_rx: ReadHalf<TcpStream>,
-    kanal_tx: AsyncSender<ServerMsg<S>>,
+    kanal_tx: &inbox::RelayTx<S>,
     max_frame_bytes: u32,
     principal: Option<String>,
     backlog: &ReplyBacklog,
@@ -678,7 +710,8 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 event!(Level::ERROR, msg = "a cancel on a connection not granted cancels", %peer);
                 break;
             }
-            match read_cancel_frame::<S>(&mut tcp_rx, &header, peer).await {
+            // fenced behind every message this connection sent before it, at the lowest level they wait at (F174)
+            match read_cancel_frame::<S>(&mut tcp_rx, &header, peer, kanal_tx.behind()).await {
                 Ok(msg) => {
                     // the write relay cuts a stream of the bundle it has begun before its next
                     // frame, rather than once the shard gets to the cancel: a connection granted
@@ -935,6 +968,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
 /// * `tcp_rx` - The connection, positioned after the frame's header
 /// * `header` - The frame's header
 /// * `client` - The connection
+/// * `behind` - The lowest level a message the connection sent before it waits at, which it is fenced behind (F174)
 ///
 /// # Errors
 ///
@@ -943,6 +977,7 @@ async fn read_cancel_frame<S: ShoalDatabase>(
     tcp_rx: &mut ReadHalf<TcpStream>,
     header: &Header,
     client: Uuid,
+    behind: LatencyLevel,
 ) -> Result<ServerMsg<S>, ServerError> {
     // a flag or a length this build does not read is never guessed at
     cancel::check_cancel(header)?;
@@ -953,6 +988,7 @@ async fn read_cancel_frame<S: ShoalDatabase>(
         client,
         bundle: cancel::decode_cancel(&body),
         before: None,
+        behind: Some(behind),
     })
 }
 
@@ -1302,7 +1338,7 @@ async fn read_object_frame<S: ShoalDatabase>(
     gate: &ObjectGate,
     lane: &StreamLane,
     inbound: &mut Inbound<Assembling>,
-    kanal_tx: &AsyncSender<ServerMsg<S>>,
+    kanal_tx: &inbox::RelayTx<S>,
 ) -> Result<bool, ServerError> {
     // a body no operation can be is refused before anything is allocated for it
     let body_len = header.body_len();
@@ -1453,7 +1489,7 @@ async fn refuse_object(lane: &StreamLane, op: &ObjectOp, outcome: ObjectOutcome,
 async fn route_assembled<S: ShoalDatabase>(
     peer: Uuid,
     pending: Assembling,
-    kanal_tx: &AsyncSender<ServerMsg<S>>,
+    kanal_tx: &inbox::RelayTx<S>,
     meter: &QueryMeter,
 ) -> bool {
     let Assembling {
@@ -2790,7 +2826,7 @@ async fn server_handshake<S: ShoalDatabase>(
     max_body: u64,
     store: &CredentialStore,
     scans: ScanAnswers,
-) -> Result<(handshake::Hello, Option<AuthMechanism>), ServerError> {
+) -> Result<(handshake::Hello, Option<AuthMechanism>, bool), ServerError> {
     // the fingerprint of the schema this server was built from
     let ours = <S::ClientType as QuerySupport>::SCHEMA_FINGERPRINT;
     // build the ack we will send if everything about this client checks out
@@ -2903,6 +2939,14 @@ async fn server_handshake<S: ShoalDatabase>(
     } else {
         Flags::NONE
     };
+    // and a client that opened this connection for its Critical bundles is told this build reads that, its relays
+    // run in Critical's queue once its principal is judged one that may name Critical, after its proof (F174)
+    let wants_critical = raw.flags.contains(Flags::CRITICAL_CONNECTION);
+    let levels = if wants_critical {
+        levels.union(Flags::CRITICAL_CONNECTION)
+    } else {
+        levels
+    };
     let accept = handshake::HelloAck {
         mechanism,
         caps: granted_caps(hello.caps, scans),
@@ -2917,7 +2961,7 @@ async fn server_handshake<S: ShoalDatabase>(
     };
     stream.write_all(&accept.frame_flagged(levels, max_frame_bytes)?).await?;
     stream.flush().await?;
-    Ok((hello, mechanism))
+    Ok((hello, mechanism, wants_critical))
 }
 
 /// Read one `Auth` frame from a client
@@ -3211,7 +3255,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                     None => None,
                 };
                 // shake hands next, which is what decides whether there is anything to prove
-                let (hello, mechanism) = match server_handshake::<S>(
+                let (hello, mechanism, wants_critical) = match server_handshake::<S>(
                     &mut stream,
                     max_frame_bytes,
                     streams.bound,
@@ -3235,10 +3279,10 @@ async fn client_acceptor<S: ShoalDatabase>(
                     }
                     None => None,
                 };
-                Ok(Ok((hello, principal)))
+                Ok(Ok((hello, principal, wants_critical)))
             })
             .await;
-            let (hello, principal) = match handshake {
+            let (hello, principal, wants_critical) = match handshake {
                 Ok(Ok(accepted)) => accepted,
                 Ok(Err(error)) => {
                     event!(Level::WARN, msg = "refused a client", %client, ?error);
@@ -3272,6 +3316,15 @@ async fn client_acceptor<S: ShoalDatabase>(
                 fd,
                 watched: granted_caps(hello.caps, scans) & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
             };
+            // whether its principal may name Critical at all, judged once here: only then does a message it names
+            // Critical wait in a shard's inbox as Critical, whichever connection of its client it came on
+            // ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+            let may_critical = streams
+                .critical
+                .admits(principal.as_ref().map(|principal| principal.name.as_str()));
+            // and a connection its client opened for Critical bundles, by such a principal, is read and written in
+            // Critical's queue for its whole life; any other in the acceptor's queue
+            let critical = wants_critical && may_critical;
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();
             // create a channel for all of our shards to give data to send back to clients
@@ -3299,69 +3352,101 @@ async fn client_acceptor<S: ShoalDatabase>(
             //
             // its principal rides along, so the shard coordinating it holds every bundle it sends
             // to the grants in force from the first one on
+            //
+            // and whether it may name Critical, which every shard orders the Critical messages it sends by (F174)
             let msg = ServerMsg::NewClient {
                 client,
                 client_tx,
                 principal: principal.as_ref().map(|principal| principal.name.clone()),
+                critical: may_critical,
             };
             if let Err(error) = comms.broadcast(&msg).await {
                 event!(Level::ERROR, msg = "failed to announce a client", %client, ?error);
                 return;
             }
-            // start writing responses back to this client, bounded by what it said it accepts
-            // and carrying the sections it asked for
-            //
-            // the read relay keeps a handle on the channel only to see how many answers wait on
-            // it, and both relays share what the write relay has taken and not yet written
-            let backlog = Rc::new(ReplyBacklog::default());
-            let owed = client_rx.clone();
-            let tx_task = glommio::spawn_local(client_tx_relay::<S>(
-                client_rx,
-                tcp_tx,
-                hello.max_frame_bytes,
-                caps & (CLIENT_CAP_READ_OPTIONS | read::CLIENT_CAP_LEADER_HINTS),
-                stream_out,
-                backlog.clone(),
-                client,
-                meter.clone(),
-                comms.cancels().clone(),
-                pace,
-                scan_stalls,
-            ));
-            // read this clients bundles until it goes away, sends something we refuse, or can no
-            // longer be written to; its principal rides along, since an admin request on this
-            // connection is judged by it
+            // the read relay's way into this shard, which keeps the lowest level what it sends waits at, for the
+            // connection's cancels and its end to wait behind (F174)
+            let relay_tx = inbox::RelayTx::new(node_local_tx, may_critical);
+            // what the two relays need of this shard, the rest moved into their life whole
+            let life_meter = meter.clone();
+            let cancels = comms.cancels().clone();
+            // a connection granted objects judges a put by this shard's map (F80)
+            let objects = (caps & object::CLIENT_CAP_OBJECTS != 0).then(|| streams.objects.clone());
+            // its principal rides along, since an admin request on this connection is judged by it
             let principal = principal.map(|principal| principal.name);
-            client_rx_relay(
-                client,
-                tcp_rx,
-                node_local_tx,
-                max_frame_bytes,
-                principal,
-                &backlog,
-                &owed,
-                max_queued_replies,
-                &meter,
-                lane,
-                caps & cancel::CLIENT_CAP_CANCEL != 0,
-                // a connection granted objects judges a put by this shard's map (F80)
-                (caps & object::CLIENT_CAP_OBJECTS != 0).then(|| streams.objects.clone()),
-                caps & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
-                caps & (crate::shared::protocol::scan::CLIENT_CAP_SCAN_AGGREGATES
-                    | crate::shared::protocol::scan::CLIENT_CAP_ORDERED_SCANS),
-                rto,
-                congestion,
-            )
-            .await;
-            // stop writing to a client that is not reading, which drops the last half of the
-            // stream and closes the socket
-            tx_task.cancel().await;
+            // the connection's life from here: its two relays, in whichever queue its task runs in
+            let life = async move {
+                // start writing responses back to this client, bounded by what it said it accepts
+                // and carrying the sections it asked for
+                //
+                // the read relay keeps a handle on the channel only to see how many answers wait on
+                // it, and both relays share what the write relay has taken and not yet written; spawned
+                // into the queue this life runs in, Critical's for a Critical connection
+                let backlog = Rc::new(ReplyBacklog::default());
+                let owed = client_rx.clone();
+                let tx_task = glommio::spawn_local(client_tx_relay::<S>(
+                    client_rx,
+                    tcp_tx,
+                    hello.max_frame_bytes,
+                    caps & (CLIENT_CAP_READ_OPTIONS | read::CLIENT_CAP_LEADER_HINTS),
+                    stream_out,
+                    backlog.clone(),
+                    client,
+                    life_meter.clone(),
+                    cancels,
+                    pace,
+                    scan_stalls,
+                ));
+                // read this clients bundles until it goes away, sends something we refuse, or can no
+                // longer be written to
+                client_rx_relay(
+                    client,
+                    tcp_rx,
+                    &relay_tx,
+                    max_frame_bytes,
+                    principal,
+                    &backlog,
+                    &owed,
+                    max_queued_replies,
+                    &life_meter,
+                    lane,
+                    caps & cancel::CLIENT_CAP_CANCEL != 0,
+                    objects,
+                    caps & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
+                    caps & (crate::shared::protocol::scan::CLIENT_CAP_SCAN_AGGREGATES
+                        | crate::shared::protocol::scan::CLIENT_CAP_ORDERED_SCANS),
+                    rto,
+                    congestion,
+                )
+                .await;
+                // stop writing to a client that is not reading, which drops the last half of the
+                // stream and closes the socket
+                tx_task.cancel().await;
+                // and the lowest level anything it sent waits at, which its end is fenced behind
+                relay_tx.behind()
+            };
+            // a Critical connection's life runs in Critical's queue, so its bundles' way in waits behind no other
+            // connection's; any other runs on in the acceptor's
+            let behind = if critical {
+                match glommio::spawn_local_into(life, streams.critical.queue) {
+                    Ok(task) => task.await,
+                    // a queue this shard made at its start is never gone, so this is never reached; the connection
+                    // is dropped unread and retired as one that sent nothing
+                    Err(error) => {
+                        event!(Level::ERROR, msg = "failed to run a Critical connection", %client, ?error);
+                        LatencyLevel::Critical
+                    }
+                }
+            } else {
+                life.await
+            };
             // the answers this client is still owed will never be written, so their clocks go
             meter.forget(client);
             // then tell every shard this client is gone, the way a peer lane's end is told:
             // every shard was told of it, so every shard holds its channel until told otherwise
-            // ([Resolved #32](../../../docs/src/appendix/resolved/client-gone-broadcast.md))
-            if let Err(error) = comms.broadcast(&ServerMsg::ClientGone(client)).await {
+            // ([Resolved #32](../../../docs/src/appendix/resolved/client-gone-broadcast.md)); fenced behind
+            // everything the connection sent, so no bundle of it is handled once its principal is forgotten (F174)
+            if let Err(error) = comms.broadcast(&ServerMsg::ClientGone { client, behind }).await {
                 event!(Level::ERROR, msg = "failed to retire a client", %client, ?error);
             }
         })
@@ -3549,7 +3634,7 @@ pub(super) struct Shard<D: ShoalDatabase> {
     ///
     /// A standalone node's from its `auth.grants`; a cluster node's from the map, rebuilt with
     /// every map it installs.
-    authorizer: Authorizer,
+    authorizer: Rc<RefCell<Authorizer>>,
     /// Which of this build's tables, by position, the cluster has not committed to its schema
     ///
     /// Empty on a standalone node and on a cluster whose committed schema is this build's whole:
@@ -3587,6 +3672,12 @@ pub(super) struct Shard<D: ShoalDatabase> {
     shard_local_tx: AsyncSender<ServerMsg<D>>,
     /// The channel to Receive shard local messages on
     shard_local_rx: AsyncReceiver<ServerMsg<D>>,
+    /// What the loop drained from its channel and has not yet handled, a queue a level
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    inbox: inbox::LeveledInbox<ServerMsg<D>>,
+    /// The connections whose principal may name Critical, judged at each one's handshake: only a message one of these
+    /// names Critical waits in the inbox as Critical (F174)
+    critical_clients: HashSet<Uuid>,
     /// A map of storage systems and their loader channel
     loader_channels: HashMap<
         Loaders,
@@ -3618,6 +3709,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     flush_interval: Duration,
     /// When this shard last wrote out every table's staged writes
     last_flush: std::time::Instant,
+    /// Critical's task queue, above every other: a Critical connection's relays, and a Critical request's partition
+    /// reads and read barriers ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    critical_priority: TaskQueueHandle,
     /// The latency sensitive task queue
     high_priority: TaskQueueHandle,
     /// The medium priority task queue, where a payment of what a purge budget left owed on this shard's thread
@@ -3834,6 +3928,20 @@ where
             Latency::Matters(Duration::from_micros(100)),
             &format!("ScanPriority:{}", info.name),
         );
+        // and Critical's queue above them all, for a Critical connection's relays and a Critical request's reads:
+        // twice the high queue's shares and a tenth of its goal, X43's figures
+        // ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+        let critical_priority = executor.create_task_queue(
+            Shares::Static(2000),
+            Latency::Matters(Duration::from_micros(50)),
+            &format!("CriticalPriority:{}", info.name),
+        );
+        // named on this thread before any table is built, so each table's loader spawns a read into its level's
+        // queue: Critical's here, Bulk's the scan queue, Standard's the loader's own (F174)
+        crate::server::level_queues::install(crate::server::level_queues::LevelQueues {
+            critical: critical_priority,
+            bulk: scan_priority,
+        });
         // build an archive map across all tables
         let table_map = FullArchiveMap::default();
         // start with an empty loader channel map
@@ -3844,6 +3952,8 @@ where
         let lru = Arc::new(RefCell::new(crate::server::memory::EvictionList::unbounded()));
         // get the channels for this shards channel on this node
         let (shard_local_tx, shard_local_rx) = comms.get_shards_channels(shard_id)?;
+        // and the count every shard reads of what this shard's loop drained from it and holds (F174)
+        let held = comms.held(shard_id)?;
         // a cluster node's map, made before its tables, so every table's merges are gated by the map
         // the node holds from its start, and one at the start is gated as every later one is: a
         // standalone node's write fields records always, a cluster node's once the fields wire is
@@ -3968,7 +4078,7 @@ where
             refused_forwards: (None, 0),
             #[cfg(feature = "loop-profile")]
             loop_profile: crate::server::loop_profile::LoopProfile::default(),
-            authorizer,
+            authorizer: Rc::new(RefCell::new(authorizer)),
             uncommitted,
             gathering: gather::Gathers::default(),
             next_attempt: 1,
@@ -3978,11 +4088,14 @@ where
             held: None,
             shard_local_tx,
             shard_local_rx,
+            inbox: inbox::LeveledInbox::new(held),
+            critical_clients: HashSet::new(),
             loader_channels,
             flushed: Vec::with_capacity(1000),
             data_flushed: false,
             flush_interval: conf.storage.flush_interval.duration(),
             last_flush: std::time::Instant::now(),
+            critical_priority,
             high_priority,
             medium_priority,
             scan_priority,
@@ -4103,7 +4216,7 @@ where
         self.placed = map.places(setup.local.node);
         // and every client is held to the grants this map carries from the next bundle it sends
         // ([F77](../../../docs/src/features/authorization.md))
-        self.authorizer = Authorizer::compile(
+        *self.authorizer.borrow_mut() = Authorizer::compile(
             &map.grants,
             &map.admins,
             Positions::of::<D::ClientType>(),
@@ -4581,6 +4694,12 @@ where
                     // and a connection whose client takes none of a scan's answer for long is ended
                     stall_after: self.conf.scans.stall_after.duration(),
                     stalls: self.scan_stalls.clone(),
+                    // and a connection opened for Critical bundles judged by this shard's grants, and run in
+                    // Critical's queue (F174)
+                    critical: CriticalGate {
+                        authorizer: self.authorizer.clone(),
+                        queue: self.critical_priority,
+                    },
                 },
             ),
             self.high_priority,
@@ -4682,7 +4801,7 @@ where
         }
         // a connection that did not authenticate, or one whose principal holds everything
         let principal = self.principals.get(&client)?;
-        let access = self.authorizer.access(principal);
+        let access = self.authorizer.borrow().access(principal);
         (!access.is_everything()).then_some(access)
     }
 
@@ -5284,6 +5403,8 @@ where
                             slot,
                             ..plan.clone()
                         };
+                        // at the level its bundle named, which `authorize` admitted, or a bundle's default (F174)
+                        meta.latency = LatencyLevel::or_default(latency, RequestKind::Queries);
                         let msg = ServerMsg::Query {
                             meta,
                             body: body.clone(),
@@ -6953,6 +7074,8 @@ where
                 stamps,
             );
             meta.from_peer = true;
+            // at the level its client named, which its coordinator admitted, or a bundle's default (F174)
+            meta.latency = LatencyLevel::or_default(preamble.level, RequestKind::Queries);
             // the plan the coordinator resolved, or a `One` read with nothing to wait on for
             // an entry that carries none
             meta.read = match entry.read {
@@ -7996,6 +8119,132 @@ where
         Ok(())
     }
 
+    /// Spawn a request's task into its latency level's queue: Critical's, the loop's own for Standard as every such task
+    /// was before levels, or the scan queue for Bulk ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level of the request the task serves
+    /// * `future` - The task
+    ///
+    /// # Errors
+    ///
+    /// A queue this shard made at its start is gone, which never happens.
+    fn spawn_at<T: 'static>(
+        &self,
+        level: LatencyLevel,
+        future: impl Future<Output = T> + 'static,
+    ) -> Result<Task<T>, ServerError> {
+        // the queue of its level, Standard's being the loop's own
+        let queue = match level {
+            LatencyLevel::Critical => self.critical_priority,
+            LatencyLevel::Bulk => self.scan_priority,
+            LatencyLevel::Standard => return Ok(glommio::spawn_local(future)),
+        };
+        glommio::spawn_local_into(future, queue)
+            .map_err(|error| ServerError::GlommioGeneric(format!("a level's task queue is gone: {error}")))
+    }
+
+    /// Add a new client to this shard's client map, with who it is and whether it may name Critical
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `client_tx` - The channel its answers go to
+    /// * `principal` - Who it authenticated as, if it did
+    /// * `critical` - Whether its principal may name Critical, judged at its handshake (F174)
+    fn new_client(&mut self, client: Uuid, client_tx: AsyncSender<Reply>, principal: Option<String>, critical: bool) {
+        match self.client_map.entry(client) {
+            // add this client to our client map, and who it is if it said, and whether it may name Critical
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(client_tx);
+                if let Some(principal) = principal {
+                    self.principals.insert(client, principal);
+                }
+                if critical {
+                    self.critical_clients.insert(client);
+                }
+            }
+            // a v4 id minted twice names two connections, and a reply routed by it
+            // could reach the wrong one, so neither is answered - which every shard
+            // decides alike, since every shard is told of both - rather than this
+            // shard panicking ([Resolved #16](../../../docs/src/appendix/resolved/hot-path-panics.md))
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                occupied.remove();
+                self.principals.remove(&client);
+                self.critical_clients.remove(&client);
+                event!(
+                    Level::ERROR,
+                    msg = "a client id named two connections, and neither is answered",
+                    %client
+                );
+            }
+        }
+    }
+
+    /// Hold a message drained from this shard's mesh in its inbox at its level, or handle a connection's opening now
+    ///
+    /// A connection's opening is never held: a lower level's turn may come ahead of a higher level's message, and a
+    /// bundle handled before its connection's opening would be judged by no grant. Everything the connection sends
+    /// comes after its opening on the mesh, so nothing it sends is drained before it
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `msg` - The message
+    fn hold(&mut self, msg: ServerMsg<D>) {
+        // a connection's opening is handled as it is drained, ahead of anything its connection sends
+        if let ServerMsg::NewClient {
+            client,
+            client_tx,
+            principal,
+            critical,
+        } = msg
+        {
+            self.new_client(client, client_tx, principal, critical);
+            return;
+        }
+        // anything else waits at its level, Critical only from a connection whose principal may name it
+        let placement = msg.placement(|client| self.critical_clients.contains(client));
+        self.inbox.push(msg, placement);
+    }
+
+    /// This shard's next message, by level
+    ///
+    /// What the mesh holds is drained into the inbox, at most what it held as the drain began so a mesh filled as fast
+    /// as it is read never holds the loop here, and the head of the highest level holding one is taken, or a lower
+    /// level's once its bound is due. A message that came alone, with nothing held, is taken as it came and never
+    /// queued, so a loop that keeps up pays a length check a message
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
+    ///
+    /// # Errors
+    ///
+    /// This shard's mesh closed.
+    async fn next_message(&mut self) -> Result<(ServerMsg<D>, Option<inbox::Taken>), ServerError> {
+        loop {
+            // with nothing held, wait for a message, and take one that came alone as it came
+            if self.inbox.is_empty() {
+                let msg = self.shard_local_rx.recv().await?;
+                if self.shard_local_rx.is_empty() {
+                    return Ok((msg, None));
+                }
+                self.hold(msg);
+            }
+            // then what came behind it, as much as the mesh holds now and no more
+            for _ in 0..self.shard_local_rx.len() {
+                match self.shard_local_rx.try_recv()? {
+                    Some(msg) => self.hold(msg),
+                    None => break,
+                }
+            }
+            // the highest level's head, or a lower level's whose bound is due; nothing when all that was drained was a
+            // connection's opening, handled as it came, and the loop waits again
+            if let Some((msg, taken)) = self.inbox.pop(std::time::Instant::now) {
+                return Ok((msg, Some(taken)));
+            }
+        }
+    }
+
     /// Start handling queries from users
     ///
     /// # Arguments
@@ -8027,6 +8276,8 @@ where
             client: self.meta_client.id,
             client_tx: self.meta_client.tx.clone(),
             principal: None,
+            // the node's own lane names no level
+            critical: false,
         };
         self.comms.broadcast(&lane).await?;
         if let Some(rx) = self.meta_client_rx.take() {
@@ -8145,7 +8396,9 @@ where
             // the queue's length is read first, so an empty one costs one check a message
             while !self.idle.is_empty() && !crate::server::faults::idle_steps_held() {
                 // a test may have every step taken as a busy loop's, a message always waiting (O174)
-                let forced = !self.shard_local_rx.is_empty() || crate::server::faults::idle_steps_forced();
+                let forced = !self.shard_local_rx.is_empty()
+                    || !self.inbox.is_empty()
+                    || crate::server::faults::idle_steps_forced();
                 if forced && !self.idle.forced_due(std::time::Instant::now()) {
                     break;
                 }
@@ -8184,8 +8437,13 @@ where
             if !self.walks.place_queue.is_empty() {
                 self.place_next();
             }
-            // wait for a message on our mesh
-            let msg = self.shard_local_rx.recv().await?;
+            // the next message by level: what our mesh holds is drained into the inbox and the highest level's head
+            // taken, or a lower level's once its bound is due; one that came alone is taken as it came (F174)
+            let (msg, taken) = self.next_message().await?;
+            // a message taken ahead of a higher level is timed, which spaces its level's next one
+            let forced_at = taken
+                .filter(|taken| taken.forced)
+                .map(|taken| (taken, std::time::Instant::now()));
             // the wait for it is the loop's own idle time, and how long what it carries waited (O140)
             #[cfg(feature = "loop-profile")]
             let kind = {
@@ -8217,42 +8475,21 @@ where
                         self.shard_id
                     )));
                 }
-                // Add this new client to our client map
+                // Add this new client to our client map, taken as it came with nothing held (F174)
                 ServerMsg::NewClient {
                     client,
                     client_tx,
                     principal,
-                } => {
-                    match self.client_map.entry(client) {
-                        // add this client to our client map, and who it is if it said
-                        std::collections::hash_map::Entry::Vacant(vacant) => {
-                            vacant.insert(client_tx);
-                            if let Some(principal) = principal {
-                                self.principals.insert(client, principal);
-                            }
-                        }
-                        // a v4 id minted twice names two connections, and a reply routed by it
-                        // could reach the wrong one, so neither is answered - which every shard
-                        // decides alike, since every shard is told of both - rather than this
-                        // shard panicking ([Resolved #16](../../../docs/src/appendix/resolved/hot-path-panics.md))
-                        std::collections::hash_map::Entry::Occupied(occupied) => {
-                            occupied.remove();
-                            self.principals.remove(&client);
-                            event!(
-                                Level::ERROR,
-                                msg = "a client id named two connections, and neither is answered",
-                                %client
-                            );
-                        }
-                    }
-                }
+                    critical,
+                } => self.new_client(client, client_tx, principal, critical),
                 // a client has gone away, so drop the channel every shard was holding for it
                 //
                 // without this every shard kept every connection's channel until the process
                 // ended ([Resolved #32](../../../docs/src/appendix/resolved/disconnected-client-cleanup.md))
-                ServerMsg::ClientGone(client) => {
+                ServerMsg::ClientGone { client, .. } => {
                     self.client_map.remove(&client);
                     self.principals.remove(&client);
+                    self.critical_clients.remove(&client);
                     self.refused_clients.remove(&client);
                     self.subscribed.remove(&client);
                     // and the gathers it was waiting on, which nobody will read now
@@ -8267,6 +8504,7 @@ where
                     client,
                     bundle,
                     before,
+                    ..
                 } => self.handle_cancel(client, bundle, before).await,
                 // a client asked for the topology and every change to it
                 ServerMsg::Subscribe { client } => self.subscribe(client),
@@ -8357,6 +8595,7 @@ where
                     table,
                     partition_id,
                     error,
+                    ..
                 } => {
                     let failed = error.is_some();
                     // a record that failed its checksum quarantines the copy it belongs to,
@@ -8778,6 +9017,10 @@ where
                     break;
                 }
             }
+            // what a message taken ahead of a higher level held the loop for spaces its level's next one (F174)
+            if let Some((taken, at)) = forced_at {
+                self.inbox.ran(taken, at.elapsed());
+            }
             #[cfg(feature = "loop-profile")]
             self.loop_profile.mark(kind, &mut profiled);
             // the groups' cores probed on a task of their own, at most once a second: never after
@@ -8822,7 +9065,10 @@ where
             // writes that arrived together, or when a queue that never drains has kept them
             // waiting past their bound; the clock is only read while the queue is busy
             // ([Resolved #36](../../../docs/src/appendix/resolved/staged-tail-deadline.md))
-            if self.shard_local_rx.is_empty() || self.last_flush.elapsed() >= self.flush_interval {
+            // the queue is the mesh and what the loop drained from it alike (F174)
+            if (self.shard_local_rx.is_empty() && self.inbox.is_empty())
+                || self.last_flush.elapsed() >= self.flush_interval
+            {
                 self.tables.flush().await?;
                 self.last_flush = std::time::Instant::now();
             }

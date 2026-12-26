@@ -20,16 +20,29 @@ nodes:
       - unit: { text: "`all` is read, write and scan, never `critical`", test: "shoal-proto/src/shared/grants.rs::all_never_includes_critical", status: met }
   - id: "m40-shard"
     title: "A shard's loop and its tasks by level"
+    status: "done"
     needs: ["m40-wire"]
-    docs: ["../latency-levels.md#a-shards-cpu"]
+    docs: ["../latency-levels.md#a-shards-cpu", "../../../features/latency-levels-in-the-shard.md"]
     description:
       why: "A shard's loop takes its messages in the order they came and a request's tasks run in the queue its kind chose, so a Critical get waits behind a burst of Standard ones."
-      what: "The loop handles the highest level it holds a message of, a lower level guaranteed one within a bound, and a request's tasks run in its level's task queue, from the connection's reader and the relay to its reads."
-      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) gave only the shard's inbox and a partition read a Critical queue, and that took a Critical get's p99 beside Standard saturation to 0.84 of the same get sent with no level, the latency ring to 0.60: the rest was the connection's reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read and relayed in Critical's queue too."
+      what: "The loop takes the highest level it holds, a lower one within its bound; a request's partition read runs in its level's queue, and so do the relays of a connection set apart for Critical."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) gave only the shard's inbox and a partition read a Critical queue, and that took a Critical get's p99 beside Standard saturation to 0.84 of the same get sent with no level, the latency ring to 0.60: the rest was the connection's reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read and relayed in Critical's queue too. Built as F174 (2026-12-26): an inbox a level drained from the one kanal channel, F117's bound for each lower level, and its held count in the admission bound; a client's cancel and end are fences behind the lowest level its connection used; a bundle is ordered as Critical only for a principal that may name Critical, so one refused waits its turn; one loader in Critical's queue spawns each read in its level's queue; a client sets Critical connections apart (`critical_connections`, 2), flagged on the hello (bit 10, `CRITICAL_CONNECTION`), their reader and writer in Critical's queue for a principal that may. glommio's wake left as it is, as decided with the user: criterion 3 is unmet as measured, 0.766 [0.742, 0.797], and O253 is filed."
     acceptance:
-      - integration: "On a shard saturated by Standard gets, a Critical get is answered ahead of the queue"
-      - integration: "Under a steady higher level a Bulk message is handled within its bound"
-      - perf: "A Critical get's p99 beside Standard gets at saturation within half the same get's sent with no level"
+      - integration: { text: "On a shard saturated by Standard gets, a Critical get is answered ahead of the queue", test: "shoal/tests/levels.rs::a_critical_get_is_answered_ahead_of_a_saturated_shards_queue", status: met }
+      - integration: { text: "Under a steady higher level a Bulk message is handled within its bound", test: "shoal/tests/levels.rs::a_bulk_message_is_handled_within_its_bound", status: met }
+      - kind: performance
+        text: "A Critical get's p99 beside Standard gets at saturation within half the same get's sent with no level"
+        metric: "critical-get-p99-ratio"
+        at-most: 0.5
+    performance:
+      labels: ["No level", "Critical"]
+      note: "In process on europa (2026-12-26): `levels_timing` (`shoal/tests/levels.rs`, X43's leg 1 ported), release, one shard on cpu 8, the client on cpus 12 to 14, storage on the Optane, the performance governor; 200 gets a second of cold partitions for 20 s an arm beside each load, four runs ordered A B B A, medians over them with their ranges. Each side is the same get in the same runs, named at no level or at Critical; the ratio is paired by run, its first side the no-level get over itself. The record is `shoal-spike-scan/results/m40/levels-report.md`, the data in `../shoal-benchmarks`."
+      metrics:
+        - { name: "Critical get p99 over the no-level get's, beside Standard saturation", key: "critical-get-p99-ratio", better: lower, before: 1, after: [0.766, 0.742, 0.797] }
+        - { name: "get p99 beside Standard gets at saturation", key: "critical-get-p99-saturated", unit: "µs", better: lower, before: [1045, 1037, 1064], after: [800, 789, 827] }
+        - { name: "get p99 beside Standard gets and a Bulk scan", key: "critical-get-p99-both", unit: "µs", better: lower, before: [1300, 1128, 1400], after: [1102, 1007, 1127] }
+        - { name: "get p99 alone", key: "critical-get-p99-alone", unit: "µs", better: lower, before: [253, 246, 256], after: [245, 241, 253] }
+        - { name: "Standard gets a second beside it", key: "standard-gets-beside-critical", better: higher, before: [1272950, 1259444, 1285860], after: [1253069, 1237119, 1267874] }
   - id: "m40-latency-ring"
     title: "A Critical read's completion on the latency ring"
     needs: ["m40-shard"]

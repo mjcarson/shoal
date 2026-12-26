@@ -3683,6 +3683,18 @@ nodes:
       details: "Filed by Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) and in `docs/src/appendix/optimizations.md` as O252. X43's device leg (`docs/src/future-work/scans/latency-levels-priced.md`): 0.5 ms kept W7's budget on europa's Optane beside every stream and a 970 EVO needed 5 ms, every hold of 2 ms or less breaking it there; beside Standard reads at 1,000 a second with no WAL the Optane's Bulk read 952 MiB a second at 0.5 ms and depth 16, and 118 at 5 ms."
     acceptance:
       - performance: { text: "A learned hold keeps W7's budget on a 970 EVO, and on europa's Optane reads Bulk beside a light Standard stream faster than a 5 ms hold does, by disjoint ranges" }
+  - id: "O253"
+    title: "O253 A Critical request waits for the busy queue's poll at each wake"
+    optional: true
+    needs: ["m40-shard"]
+    helps: ["m40-exit"]
+    docs: ["../../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake"]
+    description:
+      why: "A Critical get beside Standard gets at saturation still waits for the busy queues' polls at each wake, so its p99 is 0.77 of the same get named at no level, not m40-shard's half."
+      what: "A Critical frame's arrival ends the running poll and Critical's queue runs at its next pick, so a Critical get waits for no busy queue's poll but its own read."
+      details: "Filed by F174 (`m40-shard`, 2026-12-26), whose third criterion it missed, as decided with the user before the runs: glommio's wake left as it is and measured first. In process on europa (`shoal-spike-scan/results/m40/levels-report.md`): beside Standard saturation a Critical get's p99 was 800 µs [789, 827] against 1,045 [1,037, 1,064] named at no level, 0.766 [0.742, 0.797] paired by run, disjoint; its p50 636 µs against 680, and 213 alone. By the glommio fork's code it waits three times: its frame's readiness is a `PollAdd` on the main ring, reaped only at the next io poll after the busy queue's preempt timer (500 µs while `HighPriority` is active); a woken queue is given the least vruntime plus one (`maybe_activate`), so each of its reader, read and writer waits one more busy poll (O242); and its read's completion lands on the main ring, which is m40-latency-ring's (X43: 0.60 of the control). Two changes, each narrowed to Critical's queue, whose use the `critical` grant bounds: a Critical connection's receive as a `SockRecv` on the latency ring (O224 rejected that for every connection), and a woken urgent queue given the least vruntime less one (O242 for one queue). How much of the 420 µs each takes is unmeasured; a decision with the user first."
+    acceptance:
+      - performance: { text: "Beside Standard gets at saturation a Critical get's p99 is at most half the same get's named at no level, with Standard's rate beside it within 2% of the control's (critical-get-p99-ratio)" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

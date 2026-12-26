@@ -316,7 +316,10 @@ where
         let level = meta.read.level;
         let session = !meta.read.tokens.is_empty();
         let deadline = meta.read.deadline;
-        glommio::spawn_local(async move {
+        // in the task queue of the read's latency level, so a Critical read's barrier is waited on and posted back
+        // ahead of the loop's own queue (F174)
+        let latency = meta.latency;
+        self.spawn_at(latency, async move {
             // every group in turn: no cross-tablet snapshot is promised, so nothing is gained
             // by joining them, and one task per read keeps the executor's queues short
             let mut waits = ReadWaits {
@@ -346,7 +349,7 @@ where
                     outcome: outcome.map(|()| waits),
                 })
                 .await;
-        })
+        })?
         .detach();
         Ok(())
     }

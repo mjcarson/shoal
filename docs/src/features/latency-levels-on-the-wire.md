@@ -109,10 +109,12 @@ Three things W43 had not seen changed its wire design, each decided with the use
 
 ## Limitations
 
-- **Nothing honours a level yet.** A Critical request is judged and carried, and served as a Standard one is. Each
-  resource is a later M40 step: m40-shard, m40-device, m40-ioprio, m40-link, m40-admission and m40-objects.
-- **Messages between one node's shards carry no level.** The coordinating shard knows it, and a shard it routes to does
-  not (m40-shard).
+- ~~**Nothing honours a level yet.** A Critical request is judged and carried, and served as a Standard one is.~~ Since
+  [F174](latency-levels-in-the-shard.md) a shard's loop and its task queues honour it. Each other resource is a later
+  M40 step: m40-device, m40-ioprio, m40-link, m40-admission and m40-objects.
+- ~~**Messages between one node's shards carry no level.** The coordinating shard knows it, and a shard it routes to does
+  not (m40-shard).~~ Since [F174](latency-levels-in-the-shard.md) a routed query carries the level its coordinator
+  resolved (`QueryMetadata::latency`), and a scan's calls between shards still carry none.
 - **A scan's page and an object's operation to a build before levels go at their defaults**, whatever was named. Such a
   node judges no Critical grant either.
 - **The level of a bundle the object layer builds on a shard is none**: an object's bundles to its generated tables take a

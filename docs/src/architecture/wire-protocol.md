@@ -85,8 +85,9 @@ id after its session token, to a client whose hello asked for `CLIENT_CAP_LEADER
 the capability byte); and since [F173](../features/latency-levels-on-the-wire.md) `LATENCY_LEVEL` (bits 9
 and 10, `0x600`): a request's latency level, `00` its kind's default, `01` Critical, `10` Standard and `11` Bulk, on a
 `Queries` frame or a stream's opener always, and on an `ObjectOp` or a `ScanPage` only down a connection whose node said
-it reads levels. On a `Hello` and a `HelloAck` alone bit 9 is `READS_LATENCY_LEVELS` instead, as `LAST` means
-something on a `Data` frame alone ([below](#the-handshake)). ~~Three are set today~~ All but `STALE_TOPOLOGY` are set today: `REFUSED`, on a
+it reads levels. On a `Hello` and a `HelloAck` alone bit 9 is `READS_LATENCY_LEVELS` instead, and since
+[F174](../features/latency-levels-in-the-shard.md) bit 10 `CRITICAL_CONNECTION`, as `LAST` means something on a `Data` frame alone
+([below](#the-handshake)). ~~Three are set today~~ All but `STALE_TOPOLOGY` are set today: `REFUSED`, on a
 `HelloAck` that turns a client away; `IS_ERROR`, on every `Error` frame; `TRACE_CONTEXT`, on a
 request frame from a client that is tracing ([F35](../features/wire-trace-context.md)) — the first
 of the free bits to be spent, and the demonstration that the mechanism below actually works;
@@ -234,6 +235,12 @@ since [F173](../features/latency-levels-on-the-wire.md) a client asks whether a 
 the hello's *header*, `READS_LATENCY_LEVELS` (bit 9), which a node that does sets on its ack and a refusal never sets.
 A build before it reads the hello with `RawHeader` and never judges its flags, and never sets the bit. The client keeps
 the answer per connection, and names a scan page's or an object operation's level only where it was set.
+
+Since [F174](../features/latency-levels-in-the-shard.md) a client opens the connections it sets apart for Critical bundles with `CRITICAL_CONNECTION`
+(bit 10) on the hello's header beside it. A node that reads the flag echoes it on its ack, which goes out before the
+proof, so the echo means only that the node reads it; after the proof the node runs the connection's relays in its
+shard's Critical queue if the principal may name Critical at all (no principal, an admin, or `critical` on any table
+or bucket). A refusal never echoes it, and a build before it keeps the flag and never judges it.
 
 The `mechanisms` and `mechanism` fields were cut out of the reserved tails by
 [F12](../features/authentication.md), not appended to the bodies — both are still 16 bytes and the
