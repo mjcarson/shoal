@@ -1414,25 +1414,28 @@ fn a_local_read_counts_in_its_queue_from_its_choice() {
 
 /// An object executor's Critical queue reads at Critical's I/O priority and its background queue at Bulk's, as a
 /// shard's do, and a job a store at a level runs runs in that level's queue with the store at that level in hand
-/// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+/// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md)); its Critical queue alone reads on
+/// glommio's latency ring ([F181](../../../../../docs/src/features/latency-levels-latency-ring.md))
 #[test]
 fn an_object_executors_critical_and_bulk_queues_carry_their_io_priority() {
     let root = dir();
     let store = store(root.path(), NodeId::mint(), SliceId::mint(), None);
     for level in LatencyLevel::ALL {
-        // a job at each level says the level its store asks at and the priority its queue reads at
+        // a job at each level says the level its store asks at, the priority its queue reads at, and its queue's ring
         let (seen, saw) = std::sync::mpsc::channel();
         store
             .at(level)
             .run(Box::new(move |store| {
                 Box::pin(async move {
-                    let _ = seen.send((store.level(), glommio::executor().io_priority().raw()));
+                    let executor = glommio::executor();
+                    let _ = seen.send((store.level(), executor.io_priority().raw(), executor.latency_reads()));
                 })
             }))
             .expect("an executor runs");
-        let (asked, priority) = saw.recv_timeout(Duration::from_secs(5)).expect("the job ran");
+        let (asked, priority, latency_reads) = saw.recv_timeout(Duration::from_secs(5)).expect("the job ran");
         assert_eq!(asked, level);
         assert_eq!(priority, io_priority(level).raw(), "{level:?}");
+        assert_eq!(latency_reads, level == LatencyLevel::Critical, "{level:?}'s reads on the latency ring");
     }
     store.stop();
 }

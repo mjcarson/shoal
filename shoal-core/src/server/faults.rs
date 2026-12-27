@@ -3282,6 +3282,30 @@ pub fn merge_goal() -> Option<std::time::Duration> {
     (micros > 0).then(|| std::time::Duration::from_micros(micros))
 }
 
+/// Whether a measurement keeps every Critical queue made after it reading on glommio's main ring (F181)
+static CRITICAL_READS_ON_MAIN_RING: AtomicBool = AtomicBool::new(false);
+
+/// Have every shard and object executor started after it leave its Critical queue's reads on their device's ring, or
+/// mark them for the latency ring again
+///
+/// For a measurement of what the latency ring buys a Critical read against the main ring in one build
+/// (`levels_timing`'s `main` side); an executor reads it once, as it names its level queues. Process wide: a test that
+/// sets it runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `kept` - Whether Critical's reads stay on their device's ring
+pub fn keep_critical_reads_on_main_ring(kept: bool) {
+    CRITICAL_READS_ON_MAIN_RING.store(kept, Ordering::Release);
+}
+
+/// Whether a measurement keeps Critical's reads off the latency ring
+#[must_use]
+pub fn critical_reads_kept_on_main_ring() -> bool {
+    // one load
+    CRITICAL_READS_ON_MAIN_RING.load(Ordering::Acquire)
+}
+
 /// Whether a measurement times every poll of every compaction job by its wall and its own cpu (O192)
 static MERGE_POLLS_TIMED: AtomicBool = AtomicBool::new(false);
 

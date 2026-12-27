@@ -10,6 +10,10 @@
 //! and walk, which run in the scan queue whatever their level, carry their page's
 //! ([F176](../../../docs/src/features/latency-levels-io-priority.md)).
 //!
+//! Critical's queue reads on glommio's latency ring, so a Critical read's completion ends the poll of whatever runs
+//! when it lands rather than waiting for that queue's preempt timer
+//! ([F181](../../../docs/src/features/latency-levels-latency-ring.md)).
+//!
 //! # Invariants
 //!
 //! **Named once a thread, before its tables are built**, since a table's loader is spawned as the table is.
@@ -17,6 +21,10 @@
 //! **Every level's priority is a level of best effort** (Q63): never real time, which the kernel refuses a node without
 //! `CAP_SYS_ADMIN` or `CAP_SYS_NICE` and which would put a Critical read ahead of System's WAL syncs, and idle on no
 //! device, which mq-deadline serves only while no best-effort request waits.
+//!
+//! **Only Critical's queue reads on the latency ring** (F181), kept rare by the `critical` grant: every completion there
+//! preempts, so a ring that completes many reads preempts at every one and stops meaning anything. A Critical scan's
+//! page and walk, which run in the scan queue, read on their device's ring.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -40,7 +48,8 @@ thread_local! {
     static QUEUES: Cell<Option<LevelQueues>> = const { Cell::new(None) };
 }
 
-/// Name this thread's shard's queues, which its partition loader spawns its reads into, each at its level's I/O priority
+/// Name this thread's shard's queues, which its partition loader spawns its reads into, each at its level's I/O priority,
+/// Critical's reads on the latency ring
 ///
 /// # Arguments
 ///
@@ -54,6 +63,9 @@ pub fn install(queues: LevelQueues) -> Result<(), GlommioError<()>> {
     let executor = glommio::executor();
     executor.set_io_priority(queues.critical, io_priority(LatencyLevel::Critical))?;
     executor.set_io_priority(queues.bulk, io_priority(LatencyLevel::Bulk))?;
+    // Critical's reads on the latency ring, so each one's completion preempts at once, unless a measurement keeps them
+    // on their device's ring (F181)
+    executor.set_latency_reads(queues.critical, !crate::server::faults::critical_reads_kept_on_main_ring())?;
     // then named, for the loader to spawn each level's reads into
     QUEUES.with(|cell| cell.set(Some(queues)));
     Ok(())
@@ -206,6 +218,68 @@ mod tests {
                 assert_eq!(io_priority(LatencyLevel::Critical).raw(), 2 << 13);
                 assert_eq!(io_priority(LatencyLevel::Standard), IoPriority::DEFAULT);
                 assert_eq!(io_priority(LatencyLevel::Bulk).raw(), (2 << 13) | 7);
+                Rc::try_unwrap(file)
+                    .expect("every read is done")
+                    .close()
+                    .await
+                    .expect("the file closes");
+            })
+            .expect("an executor for the test")
+            .join()
+            .expect("the test's executor ran");
+    }
+
+    /// Once a shard's queues are installed, a read in Critical's queue is submitted on glommio's latency ring, so its
+    /// completion preempts whatever runs when it lands, and a read in Standard's or Bulk's queue on its device's ring
+    /// ([F181](../../../docs/src/features/latency-levels-latency-ring.md))
+    #[test]
+    fn a_read_in_criticals_queue_is_submitted_on_the_latency_ring() {
+        // under target/, since /tmp may be a tmpfs, which takes no direct I/O
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target");
+        std::fs::create_dir_all(root).expect("the target directory");
+        let dir = tempfile::Builder::new()
+            .prefix("level-ring-")
+            .tempdir_in(root)
+            .expect("a temp dir");
+        let path = dir.path().join("file");
+        LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let executor = glommio::executor();
+                let queue = |name: &str| executor.create_task_queue(Shares::Static(100), Latency::NotImportant, name);
+                let (standard, critical, bulk) = (queue("standard"), queue("critical"), queue("bulk"));
+                install(LevelQueues { critical, bulk }).expect("this executor's queues");
+                let file = Rc::new(block_file(&path).await);
+                for level in LatencyLevel::ALL {
+                    // what the file's making completed is taken first, so only this level's read counts
+                    let _ = executor.io_stats();
+                    let file = file.clone();
+                    let marked = glommio::spawn_local_into(
+                        async move {
+                            // the mark the read takes, then the read, its bytes the block's
+                            let marked = glommio::executor().latency_reads();
+                            let read = file.read_at(0, 512).await.expect("the read is answered");
+                            assert!(read.iter().all(|byte| *byte == 7), "the read returns the block");
+                            marked
+                        },
+                        queue_for(level, standard),
+                    )
+                    .expect("a queue just made")
+                    .await;
+                    // the read counted on the latency ring, or on the main or poll ring, its device's
+                    let stats = executor.io_stats();
+                    let reads = |ring: &glommio::RingIoStats| ring.file_reads().0 + ring.file_buffered_reads().0;
+                    let rings = (
+                        reads(&stats.latency_ring),
+                        reads(&stats.main_ring) + reads(&stats.poll_ring),
+                    );
+                    let on_latency = level == LatencyLevel::Critical;
+                    assert_eq!(marked, on_latency, "{level:?}'s queue's mark");
+                    assert_eq!(
+                        rings,
+                        if on_latency { (1, 0) } else { (0, 1) },
+                        "{level:?}'s read on the latency ring, and on its device's"
+                    );
+                }
                 Rc::try_unwrap(file)
                     .expect("every read is done")
                     .close()

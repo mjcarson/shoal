@@ -11,6 +11,10 @@
 //! `levels_timing` is X43's leg 1 ported, a timing printed and judged by nobody, run on its own in release:
 //!
 //! `SHOAL_LEVELS_DIR=/optane/shoal-target/m40/levels LEVELS_OUT=<jsonl> reef test --release -p shoal --test levels -- levels_timing --ignored --nocapture`
+//!
+//! Its `main` side times a Critical get with its read kept on glommio's main ring (`faults::keep_critical_reads_on_main_ring`,
+//! process wide, so the timing runs alone), against the `critical` side's latency ring
+//! ([F181](../../docs/src/features/latency-levels-latency-ring.md)): `LEVELS_SIDES="control main critical"`.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -569,7 +573,8 @@ fn figures(latencies: &mut [u64]) -> serde_json::Value {
 /// # Arguments
 ///
 /// * `temp_dir` - The node's storage
-/// * `side` - `control`, the gets named at no level, or `critical`, the gets at Critical
+/// * `side` - `control`, the gets named at no level; `critical`, the gets at Critical, their reads on the latency ring;
+///   or `main`, the gets at Critical, their reads kept on the main ring (F181)
 /// * `load` - `alone`, `standard`, `bulk` or `both`
 /// * `first_key` - The first `Cold` key this arm reads
 /// * `secs` - How long its gets run
@@ -583,6 +588,8 @@ async fn arm(
     secs: u64,
     rate: f64,
 ) -> Result<serde_json::Value, TestError> {
+    // Critical's reads kept on their device's ring for the main side alone, read as the node names its queues (F181)
+    shoal::server::faults::keep_critical_reads_on_main_ring(side == "main");
     // a node afresh, so every cold partition starts on disk, and where its shard ran
     let (client, pool) = utils::start_with_conf::<LevelsDb>(timing_conf(temp_dir)).await?;
     utils::report_placement(pool.shard_cpus());
@@ -636,7 +643,7 @@ async fn arm(
     let (standard_before, pages_before, from) =
         (standard_gets.load(Ordering::Relaxed), bulk_pages.load(Ordering::Relaxed), now_ns());
     // the gets, open loop, each a task of its own timed from its send, each a fresh key
-    let level = (side == "critical").then_some(LatencyLevel::Critical);
+    let level = (side == "critical" || side == "main").then_some(LatencyLevel::Critical);
     let count = (secs as f64 * rate) as u64;
     let mut gets = Vec::with_capacity(count as usize);
     let start = now_ns();
@@ -672,6 +679,8 @@ async fn arm(
     let critical_connections = client.critical_connections();
     drop(client);
     stop(pool).await?;
+    // and the next node's Critical reads on the latency ring again
+    shoal::server::faults::keep_critical_reads_on_main_ring(false);
     Ok(serde_json::json!({
         "side": side,
         "load": load,
@@ -690,9 +699,10 @@ async fn arm(
 /// One shard, placed by `utils::place_timing`. `Warm` is the rows the Standard gets read, resident before each arm;
 /// `Cold` a hundred thousand small partitions, archived, each get a key its node has not read; `Line` documents a
 /// Bulk scan pages through back to back. Each side runs beside each load: none, Standard gets at saturation, the
-/// Bulk scan, and both. `LEVELS_ORDER` (`A B B A`) names the runs, `A` the sides in the order `control`,
-/// `critical` and `B` reversed; `LEVELS_SECS` (`20`) is how long each arm's gets run, `LEVELS_RATE` (`200`) their
-/// rate, and `LEVELS_LOADS` the loads (every one).
+/// Bulk scan, and both. `LEVELS_SIDES` (`control critical`) names the sides, `main` among them for a Critical get
+/// whose read stays on the main ring (F181); `LEVELS_ORDER` (`A B B A`) names the runs, `A` the sides in
+/// `LEVELS_SIDES`'s order and `B` reversed; `LEVELS_SECS` (`20`) is how long each arm's gets run, `LEVELS_RATE`
+/// (`200`) their rate, and `LEVELS_LOADS` the loads (every one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "a timing, run by hand in release"]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
@@ -702,6 +712,8 @@ async fn levels_timing() -> Result<(), TestError> {
     let secs: u64 = std::env::var("LEVELS_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(20);
     let rate: f64 = std::env::var("LEVELS_RATE").ok().and_then(|rate| rate.parse().ok()).unwrap_or(200.0);
     let loads = std::env::var("LEVELS_LOADS").unwrap_or_else(|_| "alone standard bulk both".to_owned());
+    let sides_named = std::env::var("LEVELS_SIDES").unwrap_or_else(|_| "control critical".to_owned());
+    let in_order: Vec<&str> = sides_named.split_whitespace().collect();
     let mut out = std::env::var("LEVELS_OUT")
         .ok()
         .map(|path| std::fs::OpenOptions::new().create(true).append(true).open(path))
@@ -720,9 +732,13 @@ async fn levels_timing() -> Result<(), TestError> {
     // every run's arms, each a fresh node
     let mut first_key = 0;
     for (run, letter) in order.split_whitespace().enumerate() {
-        let sides: [&str; 2] = if letter == "B" { ["critical", "control"] } else { ["control", "critical"] };
+        // A runs the sides in the order named, B reversed
+        let mut sides = in_order.clone();
+        if letter == "B" {
+            sides.reverse();
+        }
         for load in loads.split_whitespace() {
-            for side in sides {
+            for side in sides.iter().copied() {
                 let mut line = arm(&temp_dir, side, load, first_key, secs, rate).await?;
                 first_key = (first_key + (secs as f64 * rate) as u64) % COLD;
                 line["run"] = serde_json::json!(run + 1);
