@@ -169,8 +169,14 @@ DRIVER_ROUNDS=${DRIVER_ROUNDS:-2}
 # the sides a drivers round runs, in this order in odd rounds and reversed in even ones; M40's exit (2026-12-27)
 # runs `after` alone, its rebuild and scrub on the exit's build under Standard load at saturation
 DRIVERS_SIDES=${DRIVERS_SIDES:-"before after"}
+# set, the drivers' inventory leaves out tmdb_cluster.yaml's `bulk` pool, its disks kept as devices no pool takes. No
+# bucket is bound to it, and a scrub of a pool with nothing placed is never called served (item 548), so the bench's
+# deep_scrub, which asks every pool, waits out its event's timeout whatever `fast` did; M40's exit sets it
+DRIVERS_NO_BULK=${DRIVERS_NO_BULK:-}
 OBJECTS=${OBJECTS:-$REPO/shoal-spike/results/m16-objects}
-# every drivers capture's spec, M23's own unless named (M40's exit names get100 at saturation)
+# every drivers capture's spec, M23's own unless named (M40's exit names get100 at saturation); a spec named is kept
+# by a quick pass too, which shortens M23's own alone
+DRIVERS_SPEC_NAMED=${DRIVERS_SPEC:+1}
 DRIVERS_SPEC=${DRIVERS_SPEC:-"--objects rw50 --object-sizes 1MiB --concurrency 2 --events none,device_fail,deep_scrub,device_drain \
 --duration 90 --warmup 5 --runs 1 --event-timeout 600 --allow-neighbours"}
 # the driver's cpus on europa, clear of the side node's control core and shards (0-6, 16-22)
@@ -435,8 +441,10 @@ if [ -n "${QUICK:-}" ]; then
     PRELOAD="$PRELOAD --preload-file Big=10%"
     CHURN_LOAD_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=100000 --preload-file Big=10%"
     TIMES="--duration 10 --warmup 2"
-    DRIVERS_SPEC="--objects rw50 --object-sizes 1MiB --concurrency 2 --events none,device_fail --duration 15 --warmup 2 \
+    if [ -z "$DRIVERS_SPEC_NAMED" ]; then
+        DRIVERS_SPEC="--objects rw50 --object-sizes 1MiB --concurrency 2 --events none,device_fail --duration 15 --warmup 2 \
 --runs 1 --event-timeout 300 --allow-neighbours"
+    fi
     SCAN_ALONE="--preloaded --scan-tables Big --duration 10 --warmup 2 --runs 1"
     CHURN="--preloaded --workloads insert100 --bundles 1 --tables Big:1 --on-exhaust wrap --duration 30 --warmup 2 --runs 1"
     FALL="--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap --duration 20 --warmup 2 --runs 1"
@@ -2199,6 +2207,11 @@ drivers_capture() {
     [ -z "${OVERWRITE:-}" ] && [ -e "$dc_out" ] && die "$dc_out is there already: another LAB, or OVERWRITE=1 to take it again"
     mkdir -p "$LAB/inventories"
     sed "s|^server: .*|server: $dc_tree/target/deploy/release/tmdb-dataset-node|" "$REPO/tmdb_cluster.yaml" > "$LAB/inventories/tmdb-$dc_side.yml"
+    # the bulk pool's block, from its comment to its own failure domain, left out where asked (item 548)
+    if [ -n "$DRIVERS_NO_BULK" ]; then
+        sed -i '/^  # the disks, one a host/,/^    failure_domain: host$/d' "$LAB/inventories/tmdb-$dc_side.yml"
+        grep -q '^  bulk:' "$LAB/inventories/tmdb-$dc_side.yml" && die "the bulk pool is still in $LAB/inventories/tmdb-$dc_side.yml"
+    fi
     roots_ok
     no_bench_cluster
     echo "== $(date -u +%FT%TZ) $dc_label ($(git -C "$dc_tree" rev-parse --short HEAD))"
@@ -2426,7 +2439,7 @@ cmd_start() {
         --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
         --setenv=AB_A_SCANS="$AB_A_SCANS" --setenv=AB_B_SCANS="$AB_B_SCANS" --setenv=AB_C_SCANS="$AB_C_SCANS" \
         --setenv=LEVELS="${LEVELS:-}" --setenv=AB_A_LEVELS="$AB_A_LEVELS" --setenv=AB_B_LEVELS="$AB_B_LEVELS" --setenv=AB_C_LEVELS="$AB_C_LEVELS" \
-        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" \
+        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" --setenv=DRIVERS_NO_BULK="$DRIVERS_NO_BULK" \
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \

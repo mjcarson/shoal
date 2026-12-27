@@ -68,4 +68,58 @@ before M40 is called delivered.
 
 ## Row 4's saturation (written after its quick pass, before the counted rounds)
 
-_Not yet run._
+**The probe** (2026-12-27, 06:50 to 07:00, `get100` of 1 MiB, the 8,192 objects of [exit-objects](exit-objects/Posters.yaml)
+preloaded in 111 s, no event): 487 gets a second at 16 in flight (p99 154 ms), 504 at 64, 506 at 256. **Saturation is
+16**, the least within 5% of the best. Each Zen1 member's pool device took about 3,700 Standard reads an arm, about
+100 a second.
+
+**The counted spec:** `--objects get100 --object-sizes 1MiB --concurrency 2,16 --events none,device_fail,deep_scrub
+--preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 1200 --allow-neighbours`, two rounds, with
+`DRIVERS_NO_BULK=1`.
+
+**Why without `bulk`.** The events' quick pass at 16 (07:00 to 07:29) settled the device failure in 147.1 s, the gets
+at 284 a second meanwhile. Its deep scrub ran out the 1,200 s `unfinished`, though every one of `fast`'s 90 groups
+had finished its deep pass by about 100 s (the members' journals: 47, 21 and 23 passes begun and finished), its Bulk
+reads flat after 120 s. The bench asks every pool, and `tmdb_cluster.yaml`'s `bulk` has no bucket bound to it. A
+pool with nothing placed never counts a group, so its scrub is never called served
+([item 548](../../../docs/src/appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served)).
+A second quick pass at 2 in flight showed the same: `fast` served after about a minute, `bulk` never. The counted
+rounds leave `bulk` out of the drivers' inventory, its disks kept as devices no pool takes, so the bench asks
+`fast` alone.
+
+**Row 4's predictions, revised by the quick pass:**
+
+| Figure | Prediction | Its rule |
+| --- | --- | --- |
+| A device failed at 16: its moves settle | In 100 to 200 s | **Met** if every round's settles within 1,200 s |
+| A deep scrub of `fast` at 16: its pass ends | In 60 to 180 s | **Met** if every round's ends within 1,200 s |
+| Bulk's take at 16 during the scrub | Shut for most of europa's takes, open for most of the Zen1 members' | None. In the quick pass europa's gate was shut for 9,772 of 12,288 and the Zen1 members' open for about 0.85: a device that sees a Standard read about every 10 ms is shut for less than half its time by a 5 ms hold |
+| The gets' rate at 16 during each event, of the no-event arm's | 0.5 to 0.9 | None |
+
+## Side A, and row 2 judged two ways (written after the cell's quick pass, before the counted rounds)
+
+**The quick pass** (06:35 to 06:45, Big at a tenth, one round of B and one of C, C with `link_share: null` as
+well): B's Big alone read 356,200 partitions a second, C's 612,700, **0.58**. The Zen1 members read about 34 MiB a second
+each on B and 122 on C, while B's gate was open for 0.92 of their Bulk takes ([exit-gate.py](exit-gate.py)):
+hyperion's scan was 371 pages against 1,046. A quarter of a 1 GbE link binds, not the device's pace. The cell's read
+p99 beside Big was 1.99 ms on B and 6.30 ms on C.
+
+**Decided with the user (2026-12-27): three sides, twelve side-rounds, `A C B B C A A C B B C A`.**
+
+| Side | The nodes |
+| --- | --- |
+| A | Everything lifted: `device_time: 1s`, `link_share: null`, a disk's ceiling and trickle 64 GiB |
+| B | The exit's build at its defaults |
+| C | The device's pace lifted, the link's kept: `device_time: 1s`, a disk's ceiling and trickle 64 GiB, `link_share` at its 25%, as X43's leg 4's C |
+
+Row 2 is judged both ways and both are recorded. Against C it asks whether the device's gate holds a scan back where
+nothing competes, as X43 read it. Against A it asks whether all of Bulk's limits do, the link's quarter among them.
+
+| Row | Figure | Prediction | Its rule |
+| --- | --- | --- | --- |
+| 2 | B: Big alone over C's | 0.95 or more | **Met** at 0.75 or more |
+| 2 | B: Big alone over A's | 0.55 to 0.65 | **Unmet** below 0.75: the link's share binds on the Zen1 members' 1 GbE |
+| 2 | B: the gate's open share of Big alone's Bulk takes | 0.90 or more on every member (the quick: 0.92) | None |
+| 1 | B: the cell's read p99 during over before | 1.07, within 1.00 to 1.10 (as above) | **Met** at most 1.10 |
+| 1 | C: the cell's read p99 during over before | About 1.2 | None |
+| 1 | A: the cell's read p99 during over before | 2 to 4 | None: shows what the link's share holds back |
