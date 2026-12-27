@@ -36,6 +36,11 @@
 #       sh shoal-spike-scan/results/m23-lab.sh start   # O208's Big rounds, one worktree, the nodes' scan settings A against B
 #   BIGCELL_ONLY=1 AB_ORDER="A C B B C A A C B B C A" AB_B_POLL=4 AB_C_WALDEV=null \
 #       sh shoal-spike-scan/results/m23-lab.sh start   # X44: a side-round's Big round then its cell round, hosts moved by side
+#   BIGCELL_ONLY=1 PACED_RATE=0 AB_ORDER="B C C B B C C B" \
+#       AB_C_LEVELS="device_time: 1s; link_share: null; disk: {ceiling: 64GiB, trickle: 64GiB}" \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: the cell beside a whole scan at Bulk, B the defaults, C unpaced
+#   DRIVERS_ONLY=1 DRIVERS_SIDES=after DRIVERS_SPEC="--objects get100 ..." \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: a rebuild and a scrub under Standard gets at saturation
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -161,9 +166,13 @@ SEGMENTS=${SEGMENTS:-"10MiB 40MiB"}
 DRIVERS_BEFORE=${DRIVERS_BEFORE:-$LAB/wt-before}
 DRIVERS_AFTER=${DRIVERS_AFTER:-$BUILD}
 DRIVER_ROUNDS=${DRIVER_ROUNDS:-2}
+# the sides a drivers round runs, in this order in odd rounds and reversed in even ones; M40's exit (2026-12-27)
+# runs `after` alone, its rebuild and scrub on the exit's build under Standard load at saturation
+DRIVERS_SIDES=${DRIVERS_SIDES:-"before after"}
 OBJECTS=${OBJECTS:-$REPO/shoal-spike/results/m16-objects}
-DRIVERS_SPEC="--objects rw50 --object-sizes 1MiB --concurrency 2 --events none,device_fail,deep_scrub,device_drain \
---duration 90 --warmup 5 --runs 1 --event-timeout 600 --allow-neighbours"
+# every drivers capture's spec, M23's own unless named (M40's exit names get100 at saturation)
+DRIVERS_SPEC=${DRIVERS_SPEC:-"--objects rw50 --object-sizes 1MiB --concurrency 2 --events none,device_fail,deep_scrub,device_drain \
+--duration 90 --warmup 5 --runs 1 --event-timeout 600 --allow-neighbours"}
 # the driver's cpus on europa, clear of the side node's control core and shards (0-6, 16-22)
 DRIVER_CPUS=12-15,28-31
 # what every run of a round preloads, or takes as preloaded: the cell's first 100,000 rows, every
@@ -310,6 +319,14 @@ AB_A_SCANS=${AB_A_SCANS:-}
 AB_B_SCANS=${AB_B_SCANS:-}
 AB_C_SCANS=${AB_C_SCANS:-}
 RUN_SCANS=${SCANS:-}
+# a side's Bulk level settings in place of LEVELS' (M40's exit, 2026-12-27: side C's pace lifted, "device_time: 1s;
+# link_share: null; disk: {ceiling: 64GiB, trickle: 64GiB}"), written into each of its rounds' inventories under
+# `levels: bulk:`, since a node refuses the old `scans:` pace keys by name (F175); LEVELS' where a side names none.
+# A Big round's levels.txt and every side.txt say which ran
+AB_A_LEVELS=${AB_A_LEVELS:-}
+AB_B_LEVELS=${AB_B_LEVELS:-}
+AB_C_LEVELS=${AB_C_LEVELS:-}
+RUN_LEVELS=${LEVELS:-}
 # X44 (2026-11-27): a side's hosts moved for its rounds, its build and settings unchanged. AB_<side>_POLL gives
 # the drive under every host's tables that many polled NVMe queues (`nvme.poll_queues`), so glommio's poll ring
 # takes their reads and writes. A drive takes them up only when its driver first probes it, never at a reset,
@@ -672,6 +689,16 @@ inventory() {
     else
         in_scans=""
     fi
+    # a Bulk level setting moved from the product's default (M40's exit's side C), several separated by "; ",
+    # written under `levels: bulk:` as F175 named them
+    if [ -n "${LEVELS:-}" ]; then
+        in_levels="levels:
+  bulk:
+    $(printf '%s\n' "$LEVELS" | sed 's/; */\
+    /g')"
+    else
+        in_levels=""
+    fi
     cat > "$in_path" <<YAML
 # M23's side cluster on the lab, written by m23-lab.sh: X16's schema on tmdb_cluster.yaml's hosts
 # and cores, a node's memory $NODE_MEMORY, every scan setting the product's default
@@ -685,6 +712,7 @@ replication_factor: 3
 control_voters: 3
 $in_replication
 $in_scans
+$in_levels
 groups:
   bd795i:
     storage:
@@ -969,9 +997,9 @@ cell_round() {
             && die "$LAB/captures/$ce_prefix-$ce_which is there already: another LAB, or OVERWRITE=1 to take it again"
     done
     case $ce_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV; SCANS=${AB_A_SCANS:-$RUN_SCANS} ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV; SCANS=${AB_B_SCANS:-$RUN_SCANS} ;;
-        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV; SCANS=${AB_C_SCANS:-$RUN_SCANS} ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV; SCANS=${AB_A_SCANS:-$RUN_SCANS}; LEVELS=${AB_A_LEVELS:-$RUN_LEVELS} ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV; SCANS=${AB_B_SCANS:-$RUN_SCANS}; LEVELS=${AB_B_LEVELS:-$RUN_LEVELS} ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV; SCANS=${AB_C_SCANS:-$RUN_SCANS}; LEVELS=${AB_C_LEVELS:-$RUN_LEVELS} ;;
         *) die "AB_ORDER names $ce_side, not A, B or C" ;;
     esac
     build_ok
@@ -979,7 +1007,7 @@ cell_round() {
     if [ -n "${QUICK:-}" ]; then ce_secs=15; ce_warm=5; ce_rest=5; fi
     ce_dir=$LAB/captures/$ce_prefix-mem
     mkdir -p "$ce_dir"
-    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]; scans [${SCANS:-the product's defaults}]" > "$ce_dir/side.txt"
+    echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]; scans [${SCANS:-the product's defaults}]; levels [${LEVELS:-the product's defaults}]" > "$ce_dir/side.txt"
     node_env_set
     # the round's start, from which its nodes' journals are read (O222)
     ce_since=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
@@ -1616,14 +1644,14 @@ ab_side() {
     [ -n "${AB_SIDES:-}${REWRITE_ONLY:-}" ] || return 0
     as_side=$(echo "$AB_ORDER" | awk -v n="$1" '{ print $n }')
     case $as_side in
-        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; BENCH_FLAGS=$AB_A_BENCH; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV; SCANS=${AB_A_SCANS:-$RUN_SCANS} ;;
-        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; BENCH_FLAGS=$AB_B_BENCH; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV; SCANS=${AB_B_SCANS:-$RUN_SCANS} ;;
-        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; BENCH_FLAGS=$AB_C_BENCH; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV; SCANS=${AB_C_SCANS:-$RUN_SCANS} ;;
+        A) BUILD=$AB_A; NODE_ENV=$AB_A_ENV; WAL_MODE=$AB_A_WAL; SEGMENT=$AB_A_SEGMENT; IOWQ=$AB_A_IOWQ; BENCH_FLAGS=$AB_A_BENCH; POLL=$AB_A_POLL; WALDEV=$AB_A_WALDEV; SCANS=${AB_A_SCANS:-$RUN_SCANS}; LEVELS=${AB_A_LEVELS:-$RUN_LEVELS} ;;
+        B) BUILD=$AB_B; NODE_ENV=$AB_B_ENV; WAL_MODE=$AB_B_WAL; SEGMENT=$AB_B_SEGMENT; IOWQ=$AB_B_IOWQ; BENCH_FLAGS=$AB_B_BENCH; POLL=$AB_B_POLL; WALDEV=$AB_B_WALDEV; SCANS=${AB_B_SCANS:-$RUN_SCANS}; LEVELS=${AB_B_LEVELS:-$RUN_LEVELS} ;;
+        C) BUILD=$AB_C; NODE_ENV=$AB_C_ENV; WAL_MODE=$AB_C_WAL; SEGMENT=$AB_C_SEGMENT; IOWQ=$AB_C_IOWQ; BENCH_FLAGS=$AB_C_BENCH; POLL=$AB_C_POLL; WALDEV=$AB_C_WALDEV; SCANS=${AB_C_SCANS:-$RUN_SCANS}; LEVELS=${AB_C_LEVELS:-$RUN_LEVELS} ;;
         *) die "AB_ORDER names no side A, B or C for round $1" ;;
     esac
     build_ok
     mkdir -p "$LAB/captures"
-    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; bench [$BENCH_FLAGS]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]; scans [${SCANS:-the product's defaults}]" \
+    echo "side $as_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; bench [$BENCH_FLAGS]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]; scans [${SCANS:-the product's defaults}]; levels [${LEVELS:-the product's defaults}]" \
         > "$LAB/captures/m23-r$1-side.txt"
 }
 
@@ -1729,6 +1757,8 @@ big_round() {
     fi
     # the paced stream beside its arms, which a gate counting a WAL's syncs is shut by (X43)
     printf 'paced Keyword inserts: %s a second\n' "$PACED_RATE" > "$br_dir/paced.txt"
+    # and its Bulk level settings (M40's exit), the product's defaults where the side names none
+    printf '%s\n' "${LEVELS:-the product's defaults}" > "$br_dir/levels.txt"
     if [ "$br_common" = "$COMMON" ]; then
         printf '%s\n' "${SCANS:-the product's defaults}" > "$br_dir/scans.txt"
     else
@@ -2139,7 +2169,7 @@ drivers_tree() {
 }
 
 drivers_ok() {
-    for do_side in before after; do
+    for do_side in $DRIVERS_SIDES; do
         do_tree=$(drivers_tree "$do_side")
         [ -x "$do_tree/target/deploy/release/tmdb-dataset-node" ] && [ -x "$do_tree/target/deploy/release/tmdb-dataset-loader" ] \
             || die "build the tmdb programs in $do_tree first (\`build-drivers\`)"
@@ -2150,7 +2180,7 @@ drivers_ok() {
 # the tmdb programs built for the Zen1 hosts in each side's worktree, one after the other: glommio's
 # build script configures liburing in the shared checkout, and two builds at once corrupt it
 cmd_build_drivers() {
-    for bd_side in before after; do
+    for bd_side in $DRIVERS_SIDES; do
         bd_tree=$(drivers_tree "$bd_side")
         [ -d "$bd_tree" ] || die "no worktree at $bd_tree"
         (cd "$bd_tree" && CARGO_TARGET_DIR="$bd_tree/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
@@ -2198,8 +2228,12 @@ cmd_run() {
         [ -n "${QUICK:-}" ] && DRIVER_ROUNDS=1
         rn_round=1
         while [ "$rn_round" -le "$DRIVER_ROUNDS" ]; do
-            # before first in odd rounds, after first in even ones
-            if [ $((rn_round % 2)) -eq 1 ]; then rn_order="before after"; else rn_order="after before"; fi
+            # DRIVERS_SIDES' order in odd rounds and reversed in even ones: before first, then after first, by default
+            if [ $((rn_round % 2)) -eq 1 ]; then
+                rn_order=$DRIVERS_SIDES
+            else
+                rn_order=$(echo "$DRIVERS_SIDES" | awk '{ for (i = NF; i > 0; i--) printf "%s ", $i }')
+            fi
             for rn_side in $rn_order; do drivers_capture "$rn_side" "$rn_round"; done
             rn_round=$((rn_round + 1))
         done
@@ -2391,6 +2425,8 @@ cmd_start() {
         --setenv=AB_A_BENCH="$AB_A_BENCH" --setenv=AB_B_BENCH="$AB_B_BENCH" --setenv=AB_C_BENCH="$AB_C_BENCH" \
         --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
         --setenv=AB_A_SCANS="$AB_A_SCANS" --setenv=AB_B_SCANS="$AB_B_SCANS" --setenv=AB_C_SCANS="$AB_C_SCANS" \
+        --setenv=LEVELS="${LEVELS:-}" --setenv=AB_A_LEVELS="$AB_A_LEVELS" --setenv=AB_B_LEVELS="$AB_B_LEVELS" --setenv=AB_C_LEVELS="$AB_C_LEVELS" \
+        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" \
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \

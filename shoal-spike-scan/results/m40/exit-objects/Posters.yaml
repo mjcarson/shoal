@@ -1,0 +1,10 @@
+# M40's exit (2026-12-27): the drivers' corpus for a rebuild and a scrub under Standard load at saturation.
+# 8,192 objects, their size set by the arm (--object-sizes 1MiB): 8 GiB a host under the tmdb inventory's
+# three copies by host, about 4 GiB on each of a host's two SSD pool devices, against a node's object cache of
+# 1 GiB (an eighth of 8 GiB, F107), so a get at saturation reads its device and a failed device has about 4 GiB to
+# rebuild. M23's own corpus (shoal-spike/results/m16-objects, 64 objects) fits every cache. Every byte derived
+# from an object's index by splitmix64-ctr/1 under this seed
+objects: 8192
+sizes: {fixed: 4KiB}
+seed: 13
+generator: splitmix64-ctr/1
