@@ -41,8 +41,9 @@
 #       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: the cell beside a whole scan at Bulk, B the defaults, C unpaced
 #   DRIVERS_ONLY=1 DRIVERS_SIDES=after DRIVERS_SPEC="--objects get100 ..." \
 #       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: a rebuild and a scrub under Standard gets at saturation
-#   DRIVERS_ONLY=1 DRIVERS_SIDES="base hold depth" DRIVERS_LEVELS="hold=hold: 50ms|depth=depth: 4" DRIVERS_SPEC="..." \
-#       sh shoal-spike-scan/results/m23-lab.sh start   # item 549's cause: one build as three sides, by their Bulk settings
+#   DRIVERS_ONLY=1 DRIVERS_SIDES="base shut ceiling" DRIVERS_LEVELS="shut=hold: 1s" \
+#       DRIVERS_DEVICES="ceiling=recovery_ceiling: 16MiB" DRIVERS_SPEC="..." \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # item 549's cause: one build as three sides, by their settings
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -180,6 +181,10 @@ DRIVERS_NO_BULK=${DRIVERS_NO_BULK:-}
 # -levels.txt; a side it names none of runs the product's defaults. Every side but `before` runs DRIVERS_AFTER's
 # build, so one build runs as several sides told apart by their settings alone
 DRIVERS_LEVELS=${DRIVERS_LEVELS:-}
+# a drivers side's solid state devices' settings, as DRIVERS_LEVELS names a side's (item 549's cause, 2026-12-27: a
+# rebuild's `recovery_ceiling`), added to every `class: ssd` device of that side's inventory, a side's keys "; "
+# separated becoming the device's ", " separated
+DRIVERS_DEVICES=${DRIVERS_DEVICES:-}
 OBJECTS=${OBJECTS:-$REPO/shoal-spike/results/m16-objects}
 # every drivers capture's spec, M23's own unless named (M40's exit names get100 at saturation); a spec named is kept
 # by a quick pass too, which shortens M23's own alone
@@ -2184,15 +2189,18 @@ drivers_tree() {
     case $1 in before) echo "$DRIVERS_BEFORE" ;; *) echo "$DRIVERS_AFTER" ;; esac
 }
 
-# the Bulk level settings DRIVERS_LEVELS names for a drivers side, or nothing
-drivers_levels() {
-    printf '%s\n' "$DRIVERS_LEVELS" | tr '|' '\n' | sed -n "s/^ *$1=//p" | head -n 1
+# the keys a `side=keys|side=keys` list names for a drivers side, or nothing
+#   $1 - the list, DRIVERS_LEVELS or DRIVERS_DEVICES
+#   $2 - the side
+drivers_keys() {
+    printf '%s\n' "$1" | tr '|' '\n' | sed -n "s/^ *$2=//p" | head -n 1
 }
 
 drivers_ok() {
-    # every side DRIVERS_LEVELS names is one DRIVERS_SIDES runs, so a misspelt side is never run at the defaults
-    for do_named in $(printf '%s\n' "$DRIVERS_LEVELS" | tr '|' '\n' | sed -n 's/^ *\([a-z0-9]*\)=.*/\1/p'); do
-        case " $DRIVERS_SIDES " in *" $do_named "*) ;; *) die "DRIVERS_LEVELS names $do_named, which DRIVERS_SIDES does not run" ;; esac
+    # every side DRIVERS_LEVELS or DRIVERS_DEVICES names is one DRIVERS_SIDES runs, so a misspelt side is never run
+    # at the defaults
+    for do_named in $(printf '%s|%s\n' "$DRIVERS_LEVELS" "$DRIVERS_DEVICES" | tr '|' '\n' | sed -n 's/^ *\([a-z0-9]*\)=.*/\1/p'); do
+        case " $DRIVERS_SIDES " in *" $do_named "*) ;; *) die "DRIVERS_LEVELS or DRIVERS_DEVICES names $do_named, which DRIVERS_SIDES does not run" ;; esac
     done
     for do_side in $DRIVERS_SIDES; do
         do_tree=$(drivers_tree "$do_side")
@@ -2234,13 +2242,21 @@ drivers_capture() {
         grep -q '^  bulk:' "$LAB/inventories/tmdb-$dc_side.yml" && die "the bulk pool is still in $LAB/inventories/tmdb-$dc_side.yml"
     fi
     # the side's Bulk level settings, under a top-level `levels: bulk:` as F175 named them, and what ran beside its capture
-    dc_levels=$(drivers_levels "$dc_side")
+    dc_levels=$(drivers_keys "$DRIVERS_LEVELS" "$dc_side")
     if [ -n "$dc_levels" ]; then
         printf 'levels:\n  bulk:\n    %s\n' "$(printf '%s\n' "$dc_levels" | sed 's/; */\
     /g')" >> "$LAB/inventories/tmdb-$dc_side.yml"
     fi
+    # and its solid state devices' settings, in every `class: ssd` device's own mapping
+    dc_devices=$(drivers_keys "$DRIVERS_DEVICES" "$dc_side")
+    if [ -n "$dc_devices" ]; then
+        dc_flow=$(printf '%s\n' "$dc_devices" | sed 's/; */, /g')
+        sed -i "s|class: ssd}|class: ssd, $dc_flow}|" "$LAB/inventories/tmdb-$dc_side.yml"
+        grep -q "class: ssd}" "$LAB/inventories/tmdb-$dc_side.yml" && die "a solid state device in $LAB/inventories/tmdb-$dc_side.yml lacks $dc_flow"
+    fi
     mkdir -p "$LAB/captures"
-    printf '%s\n' "${dc_levels:-the product's defaults}" > "$LAB/captures/$dc_label-levels.txt"
+    printf 'levels: %s\ndevices: %s\n' "${dc_levels:-the product's defaults}" "${dc_devices:-the product's defaults}" \
+        > "$LAB/captures/$dc_label-levels.txt"
     roots_ok
     no_bench_cluster
     echo "== $(date -u +%FT%TZ) $dc_label ($(git -C "$dc_tree" rev-parse --short HEAD))"
@@ -2468,7 +2484,7 @@ cmd_start() {
         --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
         --setenv=AB_A_SCANS="$AB_A_SCANS" --setenv=AB_B_SCANS="$AB_B_SCANS" --setenv=AB_C_SCANS="$AB_C_SCANS" \
         --setenv=LEVELS="${LEVELS:-}" --setenv=AB_A_LEVELS="$AB_A_LEVELS" --setenv=AB_B_LEVELS="$AB_B_LEVELS" --setenv=AB_C_LEVELS="$AB_C_LEVELS" \
-        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" --setenv=DRIVERS_NO_BULK="$DRIVERS_NO_BULK" --setenv=DRIVERS_LEVELS="$DRIVERS_LEVELS" \
+        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" --setenv=DRIVERS_NO_BULK="$DRIVERS_NO_BULK" --setenv=DRIVERS_LEVELS="$DRIVERS_LEVELS" --setenv=DRIVERS_DEVICES="$DRIVERS_DEVICES" \
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
