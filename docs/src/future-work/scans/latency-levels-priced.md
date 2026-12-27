@@ -6,7 +6,7 @@
 **The verdict.**
 - **The latency ring stays.** Beside Standard gets at saturation, a Critical get whose read went to glommio's latency
   ring answered 318 µs sooner at its p99 than one on the main ring, 806 µs against 1,125, paired by run and disjoint.
-  The clause would have dropped it under 20 µs, so `m40-latency-ring` is built.
+  The clause would have dropped it under 20 µs, so `m40-latency-ring` is built ([F181](../../features/latency-levels-latency-ring.md), 2026-12-27).
 - **A Critical queue alone buys less than predicted.** On the main ring it took a sixth off the control's p99 (0.84
   times), not half. The get's bundle still waits in the connection's tasks and the shard's relay, which run in queues
   the load shares, so M40's Critical level must reach them too.

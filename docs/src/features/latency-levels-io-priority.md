@@ -142,5 +142,7 @@ would read at Bulk's priority, which nothing a node answers shows.
 - [X43. Latency levels, priced](../future-work/scans/latency-levels-priced.md), leg 2
 - [F174. A shard's loop and its tasks by level](latency-levels-in-the-shard.md), whose queues carry the priorities
 - [F175. A device's gate by level](latency-levels-at-a-device.md), which counts the same reads at the same levels
+- [F181. A Critical read's completion on the latency ring](latency-levels-latency-ring.md), a second mark on a task
+  queue that a source takes as it is made
 - [O251](../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail),
   idle for a disk's Bulk reads, optional

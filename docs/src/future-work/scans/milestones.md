@@ -530,7 +530,7 @@ places by level are served in turn, and the floor is F128's share with its cost 
 
 **Delivers.** A request names its latency level, Critical, Standard or Bulk, in two of its frame's flag bits, an older
 node running it at its kind's default; Critical by a grant alone; and each level honoured at each resource: a shard's
-loop and task queues, a device's gate counting every I/O at its level, a WAL's syncs among them, with each SQE's I/O
+loop and task queues, a Critical read's completion on glommio's latency ring ([F181](../../features/latency-levels-latency-ring.md)), a device's gate counting every I/O at its level, a WAL's syncs among them, with each SQE's I/O
 priority, ~~a link's gate~~ a link at F147's share for Bulk, a shard's scan places and its scan budget, and the object store's executors. A scan's pace stops
 binding on an idle cluster and becomes a floor at Bulk while a higher level uses its ~~device or link~~ solid state device, a disk keeping today's
 pace (X43); its keys move to `levels.bulk`, the old `scans.*` ones refused by name at a node's start (Q63).

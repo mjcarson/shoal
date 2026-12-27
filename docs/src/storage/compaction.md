@@ -579,7 +579,8 @@ Since O192:
 - **The compactor runs in a queue of its own**, `MergePriority`, with medium's 500 shares and a
   500 µs goal (`steps::MERGE_GOAL`), the write queue's own. The goal is what makes a step real. glommio's
   `yield_if_needed` gives the core up only on a latency-ring event: a ~~socket's receive~~ receive submitted
-  to the ring (`SockRecv`), another thread's wake, or the preempt timer, which is armed at the shortest goal
+  to the ring (`SockRecv`), since [F181](../features/latency-levels-latency-ring.md) a file read from a Critical queue,
+  another thread's wake, or the preempt timer, which is armed at the shortest goal
   among the active queues. A Shoal connection's read waits on a `PollAdd` on the main ring and preempts
   nothing
   ([item 471](../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)).

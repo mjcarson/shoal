@@ -317,7 +317,7 @@ run.
 
 **Reported 2026-12-25** ([the record](latency-levels-priced.md)), four legs on the lab. Each clause has its answer.
 - **The latency ring stays.** It took 318 µs off a Critical get's p99 beside Standard gets at saturation, so
-  `m40-latency-ring` is built. A Critical queue alone bought a sixth, not half: the connection's reader and the
+  `m40-latency-ring` is built ([F181](../../features/latency-levels-latency-ring.md), 2026-12-27). A Critical queue alone bought a sixth, not half: the connection's reader and the
   relay must be Critical too.
 - **A device, by kind.** europa's Optane takes the gate at a 0.5 ms hold, and a 970 EVO at 5 ms or more; a disk keeps
   today's pace, no hold and depth keeping the budget on two disks of three.

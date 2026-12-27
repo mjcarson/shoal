@@ -156,7 +156,8 @@ Three choices were made with the user on 2026-12-25:
 - ~~**`Internal` waits as Standard,** and an object operation's tasks are m40-objects'.~~ Since [F179](latency-levels-in-the-object-store.md) an
   `Internal` bundle carries its object operation's level and waits at it, and the operation's task is spawned into its
   level's queue. A background driver's bundles still go at Standard.
-- **A Critical read's completion lands on glommio's main ring.** The latency ring is m40-latency-ring's.
+- ~~**A Critical read's completion lands on glommio's main ring.** The latency ring is m40-latency-ring's.~~ Since
+  [F181](features/latency-levels-latency-ring.md) a read in Critical's queue completes on the latency ring, and ends the running poll at once.
 - **Two connections a node carry a client's Critical bundles** by default. A burst wider than their writes shares them.
 
 ## Invariants to uphold
@@ -204,7 +205,8 @@ Three choices were made with the user on 2026-12-25:
   three times:
   - for its frame's readiness, reaped on the main ring only after the busy queue's preempt timer;
   - for one more of the busy queue's polls at each wake of Critical's queue;
-  - for its read's completion, on the main ring too, which is `m40-latency-ring`'s.
+  - for its read's completion, on the main ring too, which is `m40-latency-ring`'s, ~~to come~~ taken since
+    [F181](features/latency-levels-latency-ring.md): on the latency ring a Critical get's p99 beside saturation is 619 µs [594, 646], 0.602 of the control.
 
   The change to the first two is O253, filed with these figures and brought to the user, as decided before the runs.
 - **What it costs Standard.** Standard's rate beside the Critical gets was 0.986 [0.972, 0.994] of the control's,

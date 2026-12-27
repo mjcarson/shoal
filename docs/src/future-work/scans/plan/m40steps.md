@@ -45,15 +45,29 @@ nodes:
         - { name: "Standard gets a second beside it", key: "standard-gets-beside-critical", better: higher, before: [1272950, 1259444, 1285860], after: [1253069, 1237119, 1267874] }
   - id: "m40-latency-ring"
     title: "A Critical read's completion on the latency ring"
+    status: "done"
     needs: ["m40-shard"]
-    docs: ["../latency-levels.md#glommios-rings-and-queues-read-for-this"]
+    docs: ["../latency-levels.md#glommios-rings-and-queues-read-for-this", "../../../features/latency-levels-latency-ring.md"]
     description:
       why: "A Critical read that completes while a Bulk step runs waits for the next preempt timer, since a disk read's completion lands on the main ring."
-      what: "glommio's fork routes a Critical request's disk reads to the latency ring, so their completion preempts at once."
-      details: "~~Built only if X43 finds it buys a Critical get 20 µs or more at its p99.~~ X43 found it does (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): beside Standard gets at saturation on europa the latency ring took a Critical get's p99 from 1,125 µs on the main ring to 806, 318 µs [316, 321] paired by run, and beside saturation and Bulk pages both by 208 [147, 216], disjoint; alone it made no difference. So it is a step, no longer optional. X43's lab branch marks a task queue for the ring in glommio's fork (`spike_queue_latency_ring`, read in `Reactor::ring_for_source`)."
+      what: "glommio's fork sends a marked task queue's file reads to the latency ring, and Critical's queues on a shard and an object executor are marked, so a Critical read's completion preempts at once."
+      details: "~~Built only if X43 finds it buys a Critical get 20 µs or more at its p99.~~ X43 found it does (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): beside Standard gets at saturation on europa the latency ring took a Critical get's p99 from 1,125 µs on the main ring to 806, 318 µs [316, 321] paired by run, and beside saturation and Bulk pages both by 208 [147, 216], disjoint; alone it made no difference. So it is a step, no longer optional. X43's lab branch marks a task queue for the ring in glommio's fork (`spike_queue_latency_ring`, read in `Reactor::ring_for_source`). Built as F181 (2026-12-27). Decided with the user while planning: every file read in a Critical queue, a shard's and an object executor's, goes to the latency ring, while writes and a Critical scan page's reads stay where they are; measured in process on europa as F174 was. As built: glommio's fork (621d079 on ZeroCopyDmaStreamWriter) gives a TaskQueue a latency_reads mark (ExecutorProxy::set_latency_reads, refused for an unknown queue), which a source takes as it is made beside F176's I/O priority (current_source_io, InnerSource::latency_reads), and Reactor::ring_for_source sends a marked source's SourceType::Read to the latency ring whatever its device; level_queues::install marks Critical's queue, so one call covers a shard and an object executor. A measurement hook, faults::keep_critical_reads_on_main_ring, read once at install, gives levels_timing a main side in the same build. Where the plan named levels-report.py for the record, a new latency-ring-report.py reads it, so F174's record stays as it was made. Its page is docs/src/features/latency-levels-latency-ring.md (F181), its record shoal-spike-scan/results/m40/latency-ring-report.md."
     acceptance:
-      - unit: "A read from a Critical task queue is submitted on the latency ring, and one from any other queue on the main ring"
-      - perf: "A Critical get's p99 beside Standard gets at saturation is at least 20 µs lower on the latency ring than on the main ring"
+      - unit: { text: "A read from a Critical task queue is submitted on the latency ring, and one from any other queue on the main ring", test: "shoal-core/src/server/level_queues.rs::a_read_in_criticals_queue_is_submitted_on_the_latency_ring", status: met }
+      - kind: performance
+        text: "A Critical get's p99 beside Standard gets at saturation is at least 20 µs lower on the latency ring than on the main ring's 819 µs"
+        metric: "critical-get-p99-saturated"
+        at-most: 799
+    performance:
+      labels: ["Main ring", "Latency ring"]
+      note: "In process on europa (2026-12-27): `levels_timing` (`shoal/tests/levels.rs`) at e7b035e6, release, one shard on cpu 8, the client on cpus 12 to 14, storage on the Optane, the performance governor, europa's tmdb node held; 200 gets a second of cold partitions for 20 s an arm beside each load, four runs ordered A B B A, medians over them with their ranges. Both sides are the same get at Critical in the same runs, its read kept on the main ring on one by `faults::keep_critical_reads_on_main_ring`. Paired by run the latency ring took 197 µs [165, 208] off the p99 beside Standard saturation and 243 [212, 254] beside it and a Bulk scan, both disjoint, and 2.94 [-2.18, 4.05] alone, overlapping. The share's sides are each ring's p99 over the same get named at no level in the same runs. The record is `shoal-spike-scan/results/m40/latency-ring-report.md`."
+      metrics:
+        - { name: "Critical get p99 beside Standard gets at saturation", key: "critical-get-p99-saturated", unit: "µs", better: lower, before: [819, 759, 850], after: [619, 594, 646] }
+        - { name: "Critical get p50 beside Standard gets at saturation", key: "critical-get-p50-saturated", unit: "µs", better: lower, before: [609, 537, 622], after: [391, 377, 399] }
+        - { name: "Critical get p99 beside Standard gets and a Bulk scan", key: "critical-get-p99-both", unit: "µs", better: lower, before: [1095, 1075, 1115], after: [861, 843, 863] }
+        - { name: "Critical get p99 alone", key: "critical-get-p99-alone", unit: "µs", better: lower, before: [250, 247, 253], after: [248, 246, 251] }
+        - { name: "Critical get p99 over the no-level get's, beside Standard saturation", key: "critical-get-p99-ratio", better: lower, before: [0.781, 0.778, 0.798], after: [0.602, 0.581, 0.611] }
+        - { name: "Standard gets a second beside it", key: "standard-gets-beside-critical", better: higher, before: [1286675, 1252909, 1296380], after: [1265939, 1244109, 1269782] }
   - id: "m40-device"
     title: "A device's gate by level"
     status: "done"

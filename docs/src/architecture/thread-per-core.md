@@ -130,14 +130,14 @@ often to preempt. The intent is clear: accepting connections and serving queries
 starved by background compaction, but compaction must still make progress.
 
 **A latency target is what makes a yield real.** glommio's `yield_if_needed` gives the core up
-only on a latency-ring event: a ~~socket's receive~~ receive submitted to the ring (`SockRecv`), another
-thread's wake, or the preempt timer, which is armed at the shortest target among the queues active at
+only on a latency-ring event: a ~~socket's receive~~ receive submitted to the ring (`SockRecv`), since
+[F181](../features/latency-levels-latency-ring.md) a file read from a Critical queue, another thread's wake, or the preempt timer, which is armed at the shortest target among the queues active at
 the reactor's last poll. A Shoal connection's read is none of them: it waits on a `PollAdd` on the main
 ring, which only an io poll reaps
 ([item 471](../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)), so since
 [O224](../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short) a scan's step
 also ends its poll once its shard's last io poll is `scans.poll_budget` past. A disk
-completion lands on another ring, so a task that yields in the medium queue, whose target is
+completion lands on another ring (a Critical queue's read apart, since F181), so a task that yields in the medium queue, whose target is
 100 ms, lets nothing waiting on a sync run before that timer, and `yield_task_queue_now` runs the
 next active queue without polling the reactor at all. A merge in medium never yielded and held
 every write behind it for milliseconds a poll. Since O192 it runs in the merge queue, where its

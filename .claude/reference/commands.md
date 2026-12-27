@@ -2987,6 +2987,21 @@ SHOAL_TEST_EXCLUDE_CORES=0-7 SHOAL_LEVELS_DIR=/optane/shoal-target/m40/levels \
     LEVELS_OUT=../shoal-benchmarks/shoal-spike-scan/results/m40/levels.jsonl \
     taskset -c 12-14 <that binary> levels_timing --ignored --nocapture --test-threads 1
 python3 -I shoal-spike-scan/results/m40/levels-report.py > shoal-spike-scan/results/m40/levels-report.md
+# m40-latency-ring (F181, 2026-12-27): a Critical queue's file reads on glommio's latency ring. The fork's three tests
+# read each ring's counts around a read and a write, on tmpfs and with GLOMMIO_TEST_POLLIO_ROOTDIR on the Optane's XFS,
+# where the reads are direct; shoal's mark is level_queues' test, and an object executor's an assertion in the lane's
+(cd ../glommio && cargo test -p glommio --lib -- latency_reads)
+(cd ../glommio && GLOMMIO_TEST_POLLIO_ROOTDIR=/optane/shoal-target/glommio-tests cargo test -p glommio --lib -- latency_reads)
+reef test -p shoal-core --lib -- level_queues an_object_executors_critical_and_bulk_queues_carry_their_io_priority
+# its perf criterion, the same timing with a third side: `main` is the get at Critical with its read kept on the main
+# ring (faults::keep_critical_reads_on_main_ring); LEVELS_SIDES names the sides, A running them in order and B reversed.
+# About 15 minutes for 36 arms, the governor and the tmdb node held and put back by a trap. The record is
+# shoal-spike-scan/results/m40/latency-ring-report.md, F181's Performance
+SHOAL_TEST_EXCLUDE_CORES=0-7 SHOAL_LEVELS_DIR=/optane/shoal-target/m40/latency-ring \
+    LEVELS_SIDES="control main critical" LEVELS_LOADS="alone standard both" \
+    LEVELS_OUT=../shoal-benchmarks/shoal-spike-scan/results/m40/latency-ring.jsonl \
+    taskset -c 12-14 <that binary> levels_timing --ignored --nocapture --test-threads 1
+python3 -I shoal-spike-scan/results/m40/latency-ring-report.py > shoal-spike-scan/results/m40/latency-ring-report.md
 # m40-device (F175, 2026-12-26): a device's gate by level. Every I/O counted at its level (a WAL batch's at Standard),
 # the gate held shut by a Standard read and open a hold after, a Standard scan read never held, a root's media over the
 # probe, the old scans.* pace keys refused by name (null included); then a Bulk scan alone on a solid state root, open and

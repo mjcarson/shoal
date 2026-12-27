@@ -903,6 +903,16 @@ go through `shoal`.**
   kernels refuse a nonzero one on an fsync, fallocate, open, close and statx. **A scoped priority never reaches a task
   spawned inside it**: `LocalExecutor::spawn` takes the scope out around a task's inline first poll. **A task that
   serves a level other than its queue's runs under `at_level`**, or its reads carry its queue's
+- Since [F181](docs/src/features/latency-levels-latency-ring.md) a task queue in glommio's fork may be marked for
+  latency reads (`ExecutorProxy::set_latency_reads`), which a source takes as `Reactor::new_source` makes it, in the
+  borrow that takes its I/O priority (`current_source_io`), and `ring_for_source` sends a marked source's file read
+  (`SourceType::Read`) to the latency ring whatever its device, so its completion ends the running poll at once.
+  `level_queues::install` marks `CriticalPriority` and `ObjectCritical` alone. **Only Critical's queues are marked**:
+  every completion on the latency ring preempts, and Critical is rare by its grant. **Only a file read moves**: a
+  write, a sync or a socket's request there would preempt for work no Critical request waits on. **Every ring
+  registers the same buffer arena**, or a fixed read on the latency ring fails. A Critical scan's page and walk run
+  in the scan queue and keep their device's ring. `faults::keep_critical_reads_on_main_ring` is read once, at
+  `install`, and only a measurement sets it
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

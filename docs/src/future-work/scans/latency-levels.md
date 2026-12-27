@@ -3,13 +3,14 @@
 **Proposed 2026-11-22; its wire and its grant built 2026-12-25 ([F173](../../features/latency-levels-on-the-wire.md)),
 ~~honoured nowhere yet~~ honoured in a shard ([F174](../../features/latency-levels-in-the-shard.md)), at a device
 ([F175](../../features/latency-levels-at-a-device.md), [F176](../../features/latency-levels-io-priority.md)) and on a
-link ([F177](../../features/latency-levels-at-a-link.md)) since 2026-12-26.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
+link ([F177](../../features/latency-levels-at-a-link.md)) since 2026-12-26, and a Critical read completes on glommio's
+latency ring since 2026-12-27 ([F181](../../features/latency-levels-latency-ring.md)).** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
 [Q63](contract.md#questions-to-answer) ~~settles~~ settled its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
 rests on ([its record](latency-levels-priced.md), 2026-12-25), and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
 **What X43 moved**: a Critical request's way in is Critical's too; a device's hold is its kind's, 0.5 ms on an Optane
-and 5 ms on a 970 EVO, and a disk keeps today's pace; a link keeps F147's share; and the latency ring is built. On
+and 5 ms on a 970 EVO, and a disk keeps today's pace; a link keeps F147's share; and the latency ring is built ([F181](../../features/latency-levels-latency-ring.md)). On
 M23's cluster the gate read `Big` alone at its unpaced rate and kept the cell within W7's budget beside a whole scan,
 but 200 inserts a second kept it shut.
 **What Q63 settled** ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25), 2026-12-25, with the user): three levels; ordered scans Standard and
@@ -55,7 +56,8 @@ waits. What does not give way is the device and the link.
 The question put with the proposal was whether a level could be a glommio latency ring. Read in the fork at its
 current head (`4fb93d2`):
 
-- **An executor has three rings, chosen by a request's kind, never by its task queue** (`Reactor::ring_for_source`,
+- **An executor has three rings, chosen by a request's kind, ~~never by its task queue~~ and since
+  [F181](../../features/latency-levels-latency-ring.md) a file read by its task queue's mark** (`Reactor::ring_for_source`,
   `sys/uring.rs`). Disk reads and writes go to the poll ring if their device polls and to the main ring otherwise
   (since the fork's `a063f96` a stacked device, an LVM volume's, never polls: [Resolved
   #465](../../appendix/resolved/polled-reads-through-device-mapper.md));
@@ -63,7 +65,8 @@ current head (`4fb93d2`):
   there is a `SockRecv` submitted to the ring: a `TcpStream`'s read tries a nonblocking recv and then waits on a
   `PollAdd`, which goes to the main ring, so a Shoal connection's readiness preempts nothing ([item
   471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)). A source carries
-  `IoRequirements`, a latency, which nothing reads to choose a ring. glommio keeps busy requests off the latency ring on
+  `IoRequirements`, a latency, which nothing reads to choose a ring. Since F181 it carries its task queue's mark too
+  (`set_latency_reads`), which sends a file read to the latency ring whatever its device. glommio keeps busy requests off the latency ring on
   purpose: "the more request we issue there, the less effective it becomes".
 - **The latency ring is a preemption signal.** `need_preempt` reads its completion queue's head and tail
   (`preempt_pointers`), one comparison and no syscall. The ring holds the preempt timer, armed at the shortest latency
@@ -83,9 +86,13 @@ So **a level is not a ring.** The rings are three submission paths sorted by the
 one device land in the same device queue, so none orders the device: every NVMe on the lab runs the `none` scheduler,
 which ignores an SQE's priority. A ring per level would add rings to poll and submit at every turn of every executor.
 What glommio gives a level cheaply is **a task queue**, its shares and its latency, and the latency ring's preemption.
-One ring change is worth measuring: a Critical request's disk reads routed to the latency ring (`ring_for_source`
-reading the source's `IoRequirements`), so their completion preempts a Bulk step at once rather than at the next timer.
-Critical is rare by its grant, which is what keeps the ring effective.
+~~One ring change is worth measuring: a Critical request's disk reads routed to the latency ring (`ring_for_source`
+reading the source's `IoRequirements`), so their completion preempts a Bulk step at once rather than at the next timer.~~
+One ring change was worth making, and is built ([F181](../../features/latency-levels-latency-ring.md), 2026-12-27): a
+Critical queue's file reads go to the latency ring, so their completion preempts a Bulk step at once rather than at the
+next timer. The queue is marked, rather than `ring_for_source` reading `IoRequirements`, since every shard queue has
+a goal and the scan queue's is among the shortest. Beside Standard gets at saturation it took 197 µs [165, 208] off a
+Critical get's p99. Critical is rare by its grant, which is what keeps the ring effective.
 
 ## The design
 
