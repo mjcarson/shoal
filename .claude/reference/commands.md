@@ -3053,11 +3053,14 @@ python3 -I shoal-spike-scan/results/m40/exit-drivers.py ../shoal-benchmarks/shoa
 # i549-cause (2026-12-27): item 549's cause, isolated before M40 is delivered, its predictions
 # shoal-spike-scan/results/m40/i549-predictions.md. The exit's build as three sides told apart by DRIVERS_LEVELS (`side=keys`
 # separated by "|", a side's keys by "; "), every side but `before` on DRIVERS_AFTER's worktree: base the defaults, hold a
-# 50 ms hold, depth 4. get100 at 2 in flight with a pool device failed, four rounds (about 50 minutes), QUICK=1 first
+# 50 ms hold, depth 4. get100 at 2 in flight with a pool device failed, QUICK=1 first. The quick passes found the 50 ms
+# hold leaving titan's gate open (its rebuild writes to its other pool device, which takes few Standard I/Os), so the
+# counted rounds run base, shut (`hold: 1s`) and ceiling (DRIVERS_DEVICES, `recovery_ceiling: 16MiB` on every ssd
+# device), four rounds at --event-timeout 400, about 1.5 h; the quick captures moved to $LAB/quick before them
 X=m40-i549; W=$PWD/target/lab/m40-exit/wt-m23
 E="LAB=target/lab/$X BUILD=$W DRIVERS_AFTER=$W OBJECTS=$PWD/shoal-spike-scan/results/m40/exit-objects OUT=../shoal-benchmarks/shoal-spike-scan/results/$X DRIVERS_ONLY=1 DRIVERS_NO_BULK=1 DRIVER_ROUNDS=4"
 env $E sh shoal-spike-scan/results/m23-lab.sh snapshot
-env $E DRIVERS_SIDES="base hold depth" DRIVERS_LEVELS="hold=hold: 50ms|depth=depth: 4" DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 1200 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
+env $E DRIVERS_SIDES="base shut ceiling" DRIVERS_LEVELS="shut=hold: 1s" DRIVERS_DEVICES="ceiling=recovery_ceiling: 16MiB" DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 400 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
 env $E sh shoal-spike-scan/results/m23-lab.sh fetch && env $E sh shoal-spike-scan/results/m23-lab.sh verify
 python3 -I shoal-spike-scan/results/m40/exit-drivers.py ../shoal-benchmarks/shoal-spike-scan/results/$X/m23
 ```

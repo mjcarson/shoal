@@ -2555,6 +2555,11 @@ cmd_fetch() {
         # and every node's threads at the bench's start and end (O147)
         if [ -f "$dir/threads.txt" ]; then gzip -c "$dir/threads.txt" > "$OUT/mixed/$name/threads.txt.gz"; fi
     done
+    # each drivers side's settings beside its capture (item 549's cause, DRIVERS_LEVELS and DRIVERS_DEVICES)
+    for levels in "$LAB"/captures/m23-drivers-*-levels.txt; do
+        [ -f "$levels" ] || continue
+        cp "$levels" "$OUT/m23/"
+    done
     # every capture's nodes' threads at its start and end (O147)
     for threads in "$LAB"/captures/*-threads.txt; do
         [ -f "$threads" ] || continue
