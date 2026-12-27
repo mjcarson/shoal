@@ -3021,6 +3021,35 @@ reef test -p shoal-bench --test deploy_render
 cd ../glommio/glommio && cargo test --lib -- --test-threads 4 io::priority
 mkdir -p /optane/shoal-target/glommio-test && cd ../glommio/glommio && GLOMMIO_TEST_POLLIO_ROOTDIR=/optane/shoal-target/glommio-test cargo test --lib -- --test-threads 4 io::priority
 reef test -p shoal-core --lib level_queues
+# m40-exit (2026-12-27): M40's exit on the lab, its record docs/src/future-work/scans/m40-exit.md and its predictions
+# shoal-spike-scan/results/m40/exit-predictions.md. The worktree target/lab/m40-exit/wt-m23 at the harness commit, with
+# links to the sibling forks in target/lab/m40-exit; its three builds one after the other
+LAB=target/lab/m40-exit sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/m40-exit DRIVERS_SIDES=after sh shoal-spike-scan/results/m23-lab.sh build-drivers
+CARGO_TARGET_DIR=/optane/shoal-target reef test --release -p shoal --test levels --no-run
+# row 3, a Critical get beside Standard saturation, in process on europa at levels_timing's defaults (control and
+# critical, A B B A, 20 s arms, every load): about 14 minutes, the tmdb node stopped and the governor at performance,
+# both put back by a trap however it ends
+mkdir -p /optane/shoal-target/m40/exit-critical
+SHOAL_TEST_EXCLUDE_CORES=0-7 SHOAL_LEVELS_DIR=/optane/shoal-target/m40/exit-critical LEVELS_OUT=../shoal-benchmarks/shoal-spike-scan/results/m40/exit-critical.jsonl taskset -c 12-14 <that binary> levels_timing --ignored --nocapture --test-threads 1
+python3 -I shoal-spike-scan/results/m40/levels-report.py ../shoal-benchmarks/shoal-spike-scan/results/m40/exit-critical.jsonl
+# rows 1 and 2, the reference cell beside a whole scan at Bulk and Big alone, on M23's side cluster: three sides, A with
+# every Bulk limit lifted, C with the device's alone, B the defaults; a side's levels.bulk is AB_<side>_LEVELS, its keys
+# split at semicolons. QUICK=1 first (every arm once, Big at a tenth); the counted twelve side-rounds about 4.8 h
+X=m40-exit; E="LAB=target/lab/$X OUT=../shoal-benchmarks/shoal-spike-scan/results/$X BIGCELL_ONLY=1 PACED_RATE=0"
+env $E sh shoal-spike-scan/results/m23-lab.sh snapshot && env $E sh shoal-spike-scan/results/m23-lab.sh check
+env $E AB_ORDER="A C B B C A A C B B C A" AB_A_LEVELS="device_time: 1s; link_share: null; disk: {ceiling: 64GiB, trickle: 64GiB}" AB_C_LEVELS="device_time: 1s; disk: {ceiling: 64GiB, trickle: 64GiB}" sh shoal-spike-scan/results/m23-lab.sh start
+env $E sh shoal-spike-scan/results/m23-lab.sh fetch && env $E sh shoal-spike-scan/results/m23-lab.sh verify
+python3 -I shoal-spike-scan/results/m23-report.py <a dir of one side's rounds>
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/$X/m23 --pair B,C
+python3 -I shoal-spike-scan/results/m40/exit-gate.py ../shoal-benchmarks/shoal-spike-scan/results/$X/m23
+# row 4, a rebuild and a scrub under get100 at saturation (16 in flight, the least within 5% of the best of 16, 64 and
+# 256), on the exit's build alone. DRIVERS_NO_BULK leaves tmdb's bulk pool out of the bench's inventory: a scrub of a
+# pool with nothing placed is never called served (item 548), so the bench's deep_scrub, asking every pool, would wait
+# out its timeout. Two rounds, about 1.2 h
+E="LAB=target/lab/$X BUILD=$PWD/target/lab/$X/wt-m23 DRIVERS_AFTER=$PWD/target/lab/$X/wt-m23 DRIVERS_SIDES=after OBJECTS=$PWD/shoal-spike-scan/results/m40/exit-objects OUT=../shoal-benchmarks/shoal-spike-scan/results/$X DRIVERS_ONLY=1 DRIVERS_NO_BULK=1"
+env $E DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2,16 --events none,device_fail,deep_scrub --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 1200 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/m40/exit-drivers.py ../shoal-benchmarks/shoal-spike-scan/results/$X/m23
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

@@ -382,6 +382,7 @@
       - [M27's first step on the lab](future-work/scans/m27-index-lab.md)
       - [M27's exit on the lab](future-work/scans/m27-exit.md)
       - [M27's exit again, on its fixes](future-work/scans/m27-exit-again.md)
+      - [M40's exit on the lab](future-work/scans/m40-exit.md)
       - [O181. A scan's map read ahead only through its own tablets](future-work/scans/map-ahead-own-tablets.md)
       - [O182. A client's scan asks one page at a time of each executor](future-work/scans/one-stream-a-shard.md)
       - [O187. A cluster scan's stream asks as many tablets as its pages read](future-work/scans/batch-by-reach.md)

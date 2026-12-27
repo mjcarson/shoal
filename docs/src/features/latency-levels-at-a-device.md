@@ -176,7 +176,11 @@ Two choices were made with the user on 2026-12-26:
   end, beside a write of at least a block.
 - **No lab A/B was run for this step.** The expectation is X43's, on its branch: its `Big` scan alone read 5.9 times
   today's pace, 0.995 of unpaced, and the cell beside it held W7's budget as today's pace did. The product is
-  measured at M40's exit (`m40-exit`), on M23's harness.
+  measured at [M40's exit](../future-work/scans/m40-exit.md), on M23's harness: `Big` alone at the defaults read 0.998 of its rate with the
+  device's pace lifted, its gate open for 0.999 of europa's Bulk takes and 0.994 of each Zen1 member's, and the cell
+  beside a whole scan held W7's budget at 1.02 of before, its gate shut for 0.997 of europa's takes. With the device's
+  pace lifted the cell held as well and the scan beside it ran seven times faster
+  ([O255](../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain)).
 
 ## Tests
 

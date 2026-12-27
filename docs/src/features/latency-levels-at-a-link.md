@@ -131,7 +131,8 @@ levels:
   priority orders nothing there. The share does the work, as it did.
 - **A Standard scan of resident rows may fill its link.** That is what a Standard request is under W43, and a whole
   scan, a listing or an aggregate is Standard by naming it, with no grant ([item 537](../appendix/known-issues.md)). What it
-  costs another Standard request beside it is M40's exit's to measure (`m40-exit`).
+  costs another Standard request beside it was M40's exit's to measure (`m40-exit`), which [ran no Standard
+  scan](../future-work/scans/m40-exit.md), so it is still unmeasured.
 - **A client of an older build keeps one scan pool.** A Standard page and a Bulk one may share a connection, and
   the Standard page is paced while the Bulk answer streams. A client from before F173 names no level, so its ordered
   scans are Standard and unpaced, and its whole scans Bulk.
@@ -165,8 +166,11 @@ levels:
 - **The client** may open up to `scan_connections` more connections to a node, each only once a page of a level
   first needs one.
 - **No lab A/B was run.** The work added to a Bulk stream is two system calls at its start and end, and none on a
-  Standard path. The lab's `fq_codel` reads no priority, so the priority would show nothing there. M40's exit
-  (`m40-exit`) measures the levels whole, a link among them.
+  Standard path. The lab's `fq_codel` reads no priority, so the priority would show nothing there. ~~M40's exit
+  (`m40-exit`) measures the levels whole, a link among them.~~ [M40's exit](../future-work/scans/m40-exit.md) measured the levels whole: the
+  link's quarter is what kept the reference cell within W7's budget beside a whole scan at Bulk (1.02 of before), and
+  with it lifted the cell's read p99 rose 1.37. Alone, each Zen1 member's scan read 35 MiB a second against 131 with it
+  lifted, a quarter of its 1 GbE link.
 
 ## Tests
 

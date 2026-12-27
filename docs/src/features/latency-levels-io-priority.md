@@ -122,7 +122,8 @@ Two choices were made with the user on 2026-12-26
 - **Each SQE** adds a compare and a match on its op.
 - **Each poll of a scan's page or walk** reads the executor's thread-local twice, to put its scope in and take it out.
 - **No lab A/B was run.** The lab's schedulers would show nothing by level (*Limitations*), and the cost above is a few
-  instructions a request. M40's exit (`m40-exit`) measures the levels whole.
+  instructions a request. M40's exit (`m40-exit`) measures the levels whole ([the record](../future-work/scans/m40-exit.md)), with no figure by I/O priority, which the
+  lab's schedulers do not read.
 
 ## Tests
 

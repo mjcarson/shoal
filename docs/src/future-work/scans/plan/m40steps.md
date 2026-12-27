@@ -153,16 +153,45 @@ nodes:
       - integration: { text: "The workspace run passes but for rows filed as flaky or as known issues", test: "docs/src/appendix/test-coverage.md", status: met }
   - id: "m40-exit"
     title: "M40's exit on the lab"
+    status: "done"
     needs: ["m40-review"]
-    docs: ["../milestones.md#m40-latency-levels-a-request-names", "../latency-levels.md#acceptance-tests"]
+    docs: ["../milestones.md#m40-latency-levels-a-request-names", "../latency-levels.md#acceptance-tests", "../m40-exit.md"]
     description:
       why: "M40 is not delivered until the levels are shown to keep W7's budget beside a Bulk scan and to let one read at the device's and the link's rate where nothing competes."
-      what: "M23's harness: the reference cell beside a whole scan at Bulk and the scan alone, a Critical get beside Standard saturation, and a rebuild under Standard load, with predictions written first."
+      what: "W43's four lab rows judged on the build, predictions first: the cell kept W7's budget beside a whole scan at Bulk, a scan alone read at least 0.83 of its unpaced rate, a Critical get missed its budget, a rebuild and a scrub finished at saturation."
+      details: "Run 2026-12-27 on the exit's build (2384ebc4, the product at 4a52dd19); the record is docs/src/future-work/scans/m40-exit.md, its predictions shoal-spike-scan/results/m40/exit-predictions.md, its data ../shoal-benchmarks/shoal-spike-scan/results/m40-exit. Decided with the user while planning: run every row now and record a miss; row 3 in process on europa (levels_timing, 4 runs); rows 1 and 2 on M23's side cluster as three sides after the quick pass (A every Bulk limit lifted, B the defaults, C the device's pace lifted with the link's quarter kept), twelve side-rounds, row 2 judged against both; row 4 on the exit's build alone. Rows 1, 2 and 4 met, row 3 unmet (631 µs against a budget of 350 on 250 alone). Found on the way: item 548 (a scrub of a pool with nothing placed is never served, so row 4 ran with the tmdb schema's bulk left out, m23-lab.sh DRIVERS_NO_BULK=1), item 549 (a failed device halves the gets beside its moves at 2 in flight, cause not isolated), O254 (alone a Critical get is 1.18 of the control) and O255 (a shut gate holds a whole scan beside the cell to a seventh of its rate for no measured gain). Predictions 3, 14, 15, 16 and 17 missed. Put to the user before M40 is delivered: O253 for row 3, the link's quarter on a scan alone, O255, items 548 and 549."
     acceptance:
-      - perf: "The reference cell within W7's budget beside a whole scan at Bulk, on every lab host"
-      - perf: "A whole scan alone at Bulk reads at least three quarters of its rate with no pace"
-      - perf: "A Critical get's p99 beside Standard gets at saturation within its p99 alone"
-      - perf: "A rebuild and a scrub finish under Standard load at saturation"
+      - kind: performance
+        text: "The reference cell within W7's budget beside a whole scan at Bulk, on every lab host (cell-read-p99-ratio, at most 1.10 at the defaults)"
+        metric: "cell-read-p99-ratio"
+        at-most: 1.1
+        test: "docs/src/future-work/scans/m40-exit.md"
+      - kind: performance
+        text: "A whole scan alone at Bulk reads at least three quarters of its rate with no pace (big-alone-partitions-s, three quarters of side A's 1,159,000 with every Bulk limit lifted)"
+        metric: "big-alone-partitions-s"
+        at-least: 869250
+        test: "docs/src/future-work/scans/m40-exit.md"
+      - kind: performance
+        text: "A Critical get's p99 beside Standard gets at saturation within its p99 alone (critical-get-p99-saturated, at most 350 µs on 250 alone)"
+        metric: "critical-get-p99-saturated"
+        at-most: 350
+        test: "docs/src/future-work/scans/m40-exit.md"
+      - perf: { text: "A rebuild and a scrub finish under Standard load at saturation", test: "docs/src/future-work/scans/m40-exit.md", status: met }
+    performance:
+      labels: ["The reference", "M40's exit"]
+      note: "Rows 1 and 2: m23-lab.sh BIGCELL_ONLY on M23's side cluster (europa, titan, hyperion; tmdb held, performance), twelve side-rounds A C B B C A A C B B C A, 2026-12-27 07:51 to 12:36, PACED_RATE=0; each figure [median, lo, hi] over a side's four rounds. C, the device's pace lifted and the link's quarter kept: Big alone 963,100 [954,000, 970,100], the cell's read p99 1.02 [0.987, 1.05] of before, the whole scan beside it 3.5 s [3.4, 3.6]. Row 3: levels_timing in process on europa at 4a52dd19, one shard on cpu 8, four runs, 200 gets a second for 20 s an arm. Row 4: the drivers on the tmdb schema's side cluster with bulk left out, get100 of 1 MiB objects at 2 and 16 in flight, two rounds, 12:37 to 13:24. The record is docs/src/future-work/scans/m40-exit.md."
+      metrics:
+        - { name: "Big alone, partitions a second (reference side A, every Bulk limit lifted; exit side B, the defaults)", key: "big-alone-partitions-s", better: higher, before: [1159000, 1156000, 1164000], after: [960700, 958300, 966600] }
+        - { name: "The cell's read p99 during a whole scan of Big over its p99 before it (A; B)", key: "cell-read-p99-ratio", better: lower, before: [1.37, 1.34, 1.46], after: [1.02, 1, 1.07] }
+        - { name: "The cell's read p99 during a whole scan of Big, ms (A; B)", key: "cell-read-p99-ms", unit: "ms", better: lower, before: [4.04, 3.98, 4.29], after: [3.07, 3.02, 3.19] }
+        - { name: "The cell's insert p99 during a whole scan of Big over its p99 before it (A; B)", key: "cell-insert-p99-ratio", better: lower, before: [1.25, 1.15, 1.36], after: [1.06, 1.05, 1.07] }
+        - { name: "A whole scan of Big beside the cell, s (A; B)", key: "big-beside-cell-s", unit: "s", better: lower, before: [2.9, 2.9, 3.1], after: [24.8, 24.3, 25.2] }
+        - { name: "Keyword alone, partitions a second (A; B)", key: "keyword-alone-partitions-s", better: higher, before: [1939000, 1929000, 1971000], after: [1854000, 1807000, 1862000] }
+        - { name: "A get's p99 beside Standard gets at saturation, µs (reference the same get at no level; exit at Critical)", key: "critical-get-p99-saturated", unit: "µs", better: lower, before: [1044, 1016, 1075], after: [631, 631, 642] }
+        - { name: "A get's p99 alone, µs (the same get at no level; at Critical)", key: "critical-get-p99-alone", unit: "µs", better: lower, before: [213, 209, 228], after: [250, 246, 278] }
+        - { name: "A failed device's moves settled after, s (reference at 2 in flight; exit at 16, saturation)", key: "failure-settled-s", unit: "s", better: lower, before: [75.6, 75.1, 76.1], after: [126, 122, 129] }
+        - { name: "A deep scrub of fast ended after, s (at 2 in flight; at 16)", key: "deep-scrub-s", unit: "s", better: lower, before: [68.1, 68.1, 68.1], after: [85.1, 80.1, 90.1] }
+        - { name: "The gets' p99 at 2 in flight, ms (reference before a device fails; exit during its moves)", key: "failure-get-p99-ms", unit: "ms", better: lower, before: [21.3, 21.2, 21.3], after: [86.9, 76.5, 97.3] }
 ---
 # M40's steps and its exit
 

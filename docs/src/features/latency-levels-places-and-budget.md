@@ -142,8 +142,10 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
 - **A page** adds one array index to each of its counts, and its level to its `Scanned`.
 - **A scan-budget draw** that finds nothing waiting costs what it did: one atomic load, then the take. A draw that
   waits takes the turns' lock as F135's did, plus a scan of three heads.
-- **No lab A/B was run.** The work added to a page is an index; to a draw, nothing on its fast path. M40's exit
-  (`m40-exit`) measures the levels whole on the lab, a Standard scan beside a Bulk one among them.
+- **No lab A/B was run.** The work added to a page is an index; to a draw, nothing on its fast path. ~~M40's exit
+  (`m40-exit`) measures the levels whole on the lab, a Standard scan beside a Bulk one among them.~~ [M40's
+  exit](../future-work/scans/m40-exit.md) measured the levels whole on the lab, but ran no Standard scan beside a Bulk one, so this step's order
+  of places is shown by its tests alone.
 
 ## Tests
 

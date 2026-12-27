@@ -539,7 +539,13 @@ pace (X43); its keys move to `levels.bulk`, the old `scans.*` ones refused by na
 
 **Evidence/exit.** The reference cell within W7's budget beside a whole scan at Bulk on every lab host; a whole scan
 alone at Bulk at three quarters or more of its unpaced rate; a Critical get's p99 beside Standard gets at saturation
-within its p99 alone; a rebuild and a scrub finishing under Standard load at saturation.
+within its p99 alone; a rebuild and a scrub finishing under Standard load at saturation. **Measured 2026-12-27** ([the record](m40-exit.md)):
+rows 1, 2 and 4 met, row 3 unmet. The cell held to 1.02 of its read p99 beside a whole scan at Bulk; `Big` alone read
+0.998 of its rate with the device's pace lifted and 0.829 with every Bulk limit lifted; a Critical get's p99 beside
+Standard saturation was 631 µs against 250 alone, its budget 350
+([O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)); a failed
+device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. M40 is delivered once the user has
+decided the record's questions.
 
 ## Beside the gates
 

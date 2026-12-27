@@ -189,8 +189,12 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   piece's clock starts once it holds its buffers and a shed one is charged nothing, and a lane request draws its body
   before it waits. A local rebuild's write is counted once, and a Bulk `Reclaim` or `DiscardThrough` across the lane runs
   as an apply ([Resolved #526 and #527](../appendix/resolved/m40-review-edges.md)).
-- **No lab A/B was run.** M40's exit (`m40-exit`) measures the levels whole on the lab, a rebuild beside a Standard
-  load among them.
+- **No lab A/B was run.** ~~M40's exit (`m40-exit`) measures the levels whole on the lab, a rebuild beside a Standard
+  load among them.~~ [M40's exit](../future-work/scans/m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation) measured
+  the levels whole on the lab. Beside `get100` at saturation a failed device's moves settled in 126 s and a deep scrub
+  ended in 85 s, each doing the same Bulk I/Os as at 2 in flight, at its floor where the gate was shut. A failed device
+  halved the gets' rate beside it at 2 in flight and raised their p99 four times, its cause not isolated
+  ([item 549](../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times)).
 
 ## Invariants to uphold
 
@@ -214,7 +218,7 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   held foreground request and eight Standard reads always in flight finished in 3.1 s, beside 10,192 Standard reads.
   Its pieces took 233.5 ms of device time at their floor, against about 253 ms the share allowed over the run.
 - **No lab A/B was run.** The work added to an object request is a count; to a Bulk piece, a gate it was already
-  waiting at. M40's exit measures the levels whole on the lab.
+  waiting at. M40's exit measured the levels whole on the lab ([the record](../future-work/scans/m40-exit.md)).
 
 ## Tests
 

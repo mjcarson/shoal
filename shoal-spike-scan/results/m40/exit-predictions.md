@@ -16,7 +16,7 @@ result only where their rounds are disjoint.
 | Row | What runs | Where | Rounds |
 | --- | --- | --- | --- |
 | 1, 2 | `m23-lab.sh` `BIGCELL_ONLY=1`, `PACED_RATE=0`: a side-round's Big capture (the cell alone, Big alone, Keyword alone, the cell beside a whole scan of Big) then its cell round | M23's side cluster `m23`: europa, titan, hyperion; tmdb held | Eight, B C C B B C C B |
-| 3 | `levels_timing` (F174's method): Critical gets at 200 a second, open loop, alone, beside Standard gets at saturation, beside a Bulk scan's pages, beside both; a control of the same gets at no level | europa in process, one shard on cpu 8, the client on 12 to 14, the Optane | Four, A B B A |
+| 3 | [`levels_timing`](code:shoal/tests/levels.rs::levels_timing) (F174's method): Critical gets at 200 a second, open loop, alone, beside Standard gets at saturation, beside a Bulk scan's pages, beside both; a control of the same gets at no level | europa in process, one shard on cpu 8, the client on 12 to 14, the Optane | Four, A B B A |
 | 4 | `m23-lab.sh` `DRIVERS_ONLY=1 DRIVERS_SIDES=after`: `get100` of 1 MiB objects at two in flight and at saturation, beside no event, a device failed and a deep scrub, each on a cluster of its own | the tmdb inventory's copy, two SSD pool devices a host, the corpus [exit-objects](exit-objects/Posters.yaml) | Two |
 
 | Side | The nodes |

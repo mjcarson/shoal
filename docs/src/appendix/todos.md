@@ -4375,7 +4375,7 @@ busy, and Critical has as many places as Bulk.
 - **What it would be.** `scans.pages_in_flight` as a level's map (`{critical: 1, standard: 2, bulk: 2}`), or a
   setting under `levels.<level>`, each level's places and queue bound taken from it.
 - **Why not yet.** Nothing measures a shard reading three levels' pages at once, and no level has asked for more or
-  fewer places than another. M40's exit (`m40-exit`) is the run that would show it.
+  fewer places than another. ~~M40's exit (`m40-exit`) is the run that would show it.~~ [M40's exit](../future-work/scans/m40-exit.md) ran no scan at Critical or Standard beside a Bulk one, so it did not show it.
 
 ## Scan place figures by level
 
@@ -4416,7 +4416,7 @@ so a Critical one read after a full room of Bulk ones waits for that room.
   F174's `FORCED_EVERY`, as a shard's inbox is. A served lane's room kept apart by level.
 - **Why not yet.** A Bulk request on a lane is a rebuild's or a move's piece, sent one at a time by its driver, or a
   client's Bulk read, so a lane's queue rarely holds more than a few Bulk requests. No test or lab run has shown a
-  Critical object request waiting on one. M40's exit (`m40-exit`) is the run that would show it.
+  Critical object request waiting on one. ~~M40's exit (`m40-exit`) is the run that would show it.~~ [M40's exit](../future-work/scans/m40-exit.md) sent its object gets at Standard beside Bulk's rebuild and scrub, and none at Critical, so it did not show it.
 
 ## Levels in the stats view
 
@@ -4425,8 +4425,8 @@ Left by [F180](../features/bench-latency-levels.md) (2026-12-26). A node reports
 
 - **What it would be.** A panel, or a column of the queries tab, of each level's answers a second, p50 and p99, held and
   forced takes, pages queued and shed, and Bulk's gate takes, for the node and each member.
-- **Why not yet.** Decided with the user on 2026-12-26 while planning F180: M40's exit reads a capture, and nothing
-  judged live waits on it.
+- **Why not yet.** Decided with the user on 2026-12-26 while planning F180: M40's exit read a capture, and nothing
+  judged live waited on it.
 
 ## Latency levels in the bench wizard
 
@@ -4434,7 +4434,7 @@ Left by [F180](../features/bench-latency-levels.md) (2026-12-26). `shoaladm benc
 `--event-level` and `--paced-level`, and a spec file their fields, but the bench's wizard asks for none.
 
 - **What it would be.** A field for each in the wizard's run form, written to the spec it saves.
-- **Why not yet.** A spec file or the flags name them, and M40's exit is run from a lab script.
+- **Why not yet.** A spec file or the flags name them, and M40's exit ran from a lab script.
 
 ## A device's figures by level with scans off
 
@@ -4443,7 +4443,7 @@ a level are read from its scan resources' paces, which hold the object store's d
 false` a node keeps no table pace and the object store's paces are its own, so all three read zero.
 
 - **What it would be.** The object store's paces handed to the shard's figures whether scans are on or off.
-- **Why not yet.** Every lab node and M40's exit run with scans on.
+- **Why not yet.** Every lab node runs with scans on, as [M40's exit](../future-work/scans/m40-exit.md) did.
 
 ## A shard's admission of bundles by level
 
@@ -4467,5 +4467,6 @@ and is not queued ahead of them.
 - **What it would be.** Each bound kept by level, or a part of it held back for Critical, so that what a lower level
   fills never sheds a higher one, as [F178](../features/latency-levels-places-and-budget.md) keeps a shard's scan
   places by level.
-- **Why not yet.** No test or lab run has shown a Critical query shed by one of them. M40's exit (`m40-exit`) is the
-  run that would show it.
+- **Why not yet.** No test or lab run has shown a Critical query shed by one of them. ~~M40's exit (`m40-exit`) is the
+  run that would show it.~~ [M40's exit](../future-work/scans/m40-exit.md)'s Critical row, one shard in process beside Standard gets at
+  saturation, had every one of its Critical gets answered, but whether its Standard load reached any of these bounds was not read.

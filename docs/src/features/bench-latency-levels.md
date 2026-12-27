@@ -21,7 +21,8 @@ and nothing to read. This is M40's bench step (`m40-bench`,
 1. **Arms, the scan event and the paced stream each take a level.** `--levels` multiplies the arms, as `--bundles` does;
    `--event-level` and `--paced-level` are their own.
 2. **The full set of figures**: requests, waits and gate holds, each level apart.
-3. **No lab A/B.** M40's exit measures the levels whole on the lab, as for F175, F176, F178 and F179.
+3. **No lab A/B.** M40's exit measures the levels whole on the lab, as for F175, F176, F178 and F179 ([measured
+   2026-12-27](../future-work/scans/m40-exit.md)).
 4. **The capture only.** The stats view shows no level yet ([todos](../appendix/todos.md#levels-in-the-stats-view)).
 
 ## What it does
@@ -140,7 +141,8 @@ the member started, so an arm's is its last sample less its first.
   arm's first and last samples can carry up to about four seconds of the arms beside it.
 - **Critical on a node that authenticates needs the `critical` grant** for the bench's user, which the bench never
   grants.
-- **No lab A/B was run** (decided with the user). M40's exit measures the levels whole.
+- **No lab A/B was run** (decided with the user). M40's exit measures the levels whole, reading this step's figures
+  from its captures ([the record](../future-work/scans/m40-exit.md)).
 
 ## Invariants to uphold
 
@@ -160,7 +162,8 @@ the member started, so an arm's is its last sample less its first.
   message one add in the inbox, a forced draw one more index, and a page a few adds. No clock is read and nothing is
   allocated.
 - **In the bench**, an arm at a level clones its options once, and the scan event's driver is cloned once an arm.
-- **No lab A/B was run**, decided with the user on 2026-12-26: M40's exit measures the levels whole on the lab.
+- **No lab A/B was run**, decided with the user on 2026-12-26: M40's exit measures the levels whole on the lab
+  ([the record](../future-work/scans/m40-exit.md)), its gate and device figures read from this step's `levels` in its captures.
 
 ## Tests
 

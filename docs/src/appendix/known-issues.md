@@ -848,6 +848,63 @@ alone ends at 5.1 to 5.2 s and every pass at 5.5 to 6.0 s, so a failing run is o
 `integrity.quarantined` to stop rising, before it asserts, as item 485's row learned to; if it fails so, log the copy
 still quarantined, its reason and the map version that set it.
 
+### 549. A failed device's rebuild beside light gets halves their rate and raises their p99 four times
+
+`shoal-core/src/server/objects/executor.rs` (a Bulk piece at its device's gate, [F179](../features/latency-levels-in-the-object-store.md));
+the device's gate and its hold ([F175](../features/latency-levels-at-a-device.md), `levels.bulk.hold` and `depth`)
+
+**Medium, established by a lab run, its cause not isolated.** Found by [M40's exit](../future-work/scans/m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation)
+(2026-12-27), on the tmdb schema's side cluster at the exit's build, `get100` of 1 MiB objects, two rounds. With a
+pool device failed, the gets beside its moves fell from 242 a second to 130 at 2 in flight, their p99 from 21.3 ms to
+86.9 [76.5, 97.3]; at 16 in flight, saturation, from 413 a second to 355, their p99 from 159 ms to 224 [185, 263],
+past W7's budget, both disjoint. A deep scrub of the same pool cost them nothing measurable: 0.97 of their rate and
+a p99 1.10 times before at 2 in flight, 1.00 and 1.00 at 16. [M23's exit](../future-work/scans/m23-exit.md#the-drivers-1),
+before M40, measured a device failure under `rw50` at 2 in flight, a different workload, its get p99 32.5 ms during
+against 29.0 with no event.
+
+**Two causes fit, by reading the figures.** The gets fell the second the device failed (267 a second to 109 within
+4 s), and the bench's window ends before the moves settle, so neither is ruled out:
+
+- **The rebuild's I/O at an open gate.** During the failure at 2 in flight titan's gate was open for 0.98 of its 8,220
+  Bulk takes, hyperion's for 0.44 and europa's for 0.16; at 16 titan's for 0.97. A Zen1 member's 970 EVO that takes
+  a 1 MiB Standard read every 10 to 20 ms is past the 5 ms hold between most of them, so a Standard read can arrive
+  behind `depth`, 16, Bulk I/Os. A rebuild's I/Os include its writes and syncs, which on a 970 EVO are what the
+  foreground waits for ([X12](../object-storage/recovery-scrub-rates.md#2-a-rebuilds-destination)). A
+  scrub's open-gate takes are reads alone.
+- **The failed device's own gets**: a get whose copy was on it, answered from another copy after a failure.
+
+**Fix direction:** isolate first. Run the drivers' failure arm on a side whose gate stays shut between sparse gets
+(`levels.bulk.hold: 50ms`) and on one at `depth: 4`, against the defaults, at 2 in flight. If the open gate is the
+cause, [O252](optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)'s
+learned hold, or a lower depth while a Standard read is recent, is the candidate.
+
+### 548. A scrub asked of a pool with nothing placed is never called served
+
+`shoal-proto/src/shared/scrub.rs` (`ScrubFigures::served`); `shoal-proto/src/shared/pool_placement.rs`
+(`PoolReadiness::scrub_served`); `shoaladm/src/cluster/actions.rs` (`Follow::Scrub`'s `is_done`);
+`shoaladm/src/bench/events.rs` (`deep_scrub`, which asks every pool)
+
+**Medium, established by reading the source and by a lab run, and as old as the object store's follow (F68 to
+F114).** Found by [M40's exit](../future-work/scans/m40-exit.md) (2026-12-27). The bench's `deep_scrub` on the tmdb
+schema's side cluster asks every pool, `fast` and `bulk`, and `tmdb_cluster.yaml` binds no bucket to `bulk`. Its
+arm ran out its 1,200 s timeout `unfinished` beside gets at concurrency 16. Every one of `fast`'s 90 groups had
+finished its deep pass within about 100 s (the members' journals), and `PoolStatus` called `fast` served. At
+concurrency 2 the same: `fast` served after about a minute, `bulk` still `deep - pending 0`.
+
+**Cause, by reading it.** A pool's scrub is served once its `deep_against` (`light_against`) has reached the
+request. That is the oldest request any group it counted reported, so it is `None` until a member counts one of the
+pool's groups. Since [item 491](resolved/scrub-served-by-every-group.md) the counted groups must also equal the groups
+the map places. A pool with nothing placed counts no group, so `served` is false for every request.
+`shoaladm admin scrub <pool> deep` follows such a pool until its timeout (an hour by default), and the bench's
+`deep_scrub` arm runs to its event timeout, on any cluster with a pool no bucket is bound to. [M23's
+exit](../future-work/scans/m23-exit.md)'s deep scrub, which it read as four thousand groups outlasting 600 s, ran on a
+cluster with the same `bulk`, so it may have been this too.
+
+**Fix direction:** a pool whose map places no group has nothing to scrub, so a request of it is served at once:
+`served` is true where `placed` is empty and `counted` agrees. A row in `shoal-proto`'s scrub tests reproduces
+it, `served` asked of empty figures against an empty tally. M40's exit measured its scrub with `bulk` left out of
+the drivers' inventory (`m23-lab.sh`'s `DRIVERS_NO_BULK=1`).
+
 ### 547. A Critical write on a standalone node is answered after every message its loop had queued
 
 `shoal-core/src/server/tables/storage/fs.rs` (a commit's log write and sync, spawned with `glommio::spawn_local` in the

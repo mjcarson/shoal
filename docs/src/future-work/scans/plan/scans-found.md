@@ -2164,6 +2164,27 @@ nodes:
       details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page is known-issues.md's item 547, in m40-review's commit."
     acceptance:
       - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
+  - id: "I548"
+    title: "Item 548: a scrub asked of a pool with nothing placed is never called served"
+    docs: ["../../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served"]
+    description:
+      why: "A pool's scrub is served once a counted group has reported the request, and a pool no bucket is bound to counts none, so following its scrub never ends and the bench's deep_scrub runs out its timeout."
+      what: "A scrub asked of a pool whose map places no group is served at once, and the bench's deep_scrub finishes on a cluster with such a pool."
+      details: "Filed 2026-12-27 by M40's exit, whose drivers ran a deep scrub of fast and bulk on the tmdb schema: fast's 90 groups finished in about 100 s beside gets at concurrency 16, and the arm ran out its 1,200 s as unfinished, bulk never served. As old as the object store's follow (deep_against needs a counted group since F68 to F114); M23's exit's unfinished deep scrub had the same bulk. The exit measured its scrub with bulk left out (m23-lab.sh DRIVERS_NO_BULK=1). Its page is known-issues.md's item 548, in m40-exit's commit."
+    acceptance:
+      - unit: "ScrubFigures::served is true for a request of a pool with nothing placed and nothing counted, by a row in shoal-proto's scrub tests"
+      - integration: "The bench's deep_scrub on a cluster with a pool no bucket is bound to finishes once the bound pools' groups are served"
+  - id: "I549"
+    title: "Item 549: a failed device's rebuild beside light gets halves their rate and raises their p99 four times"
+    docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
+    helps: ["O252"]
+    description:
+      why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing; the cause is not isolated."
+      what: "The cause is known, the rebuild's I/Os at an open gate or the failed device's own gets, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost is recorded as the rebuild's floor."
+      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. During the failure titan's gate was open for 0.98 of its Bulk takes; a 970 EVO taking a 1 MiB Standard read every 10 to 20 ms is past the 5 ms hold between most of them, and a rebuild's I/Os include writes and syncs. M23's exit, before M40, under rw50 at 2 in flight: get p99 32.5 ms during a failure against 29.0. Isolate with the drivers' failure arm on a side with levels.bulk.hold 50ms and one at depth 4. Its page is known-issues.md's item 549, in m40-exit's commit."
+    acceptance:
+      - performance: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not"
+      - performance: "With the cause fixed, the gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio)"
   - id: "Q64"
     title: "Q64 Whether Standard on a kind whose default is Bulk needs a grant"
     docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
@@ -3828,9 +3849,30 @@ nodes:
     description:
       why: "A Critical get beside Standard gets at saturation still waits for the busy queues' polls at each wake, so its p99 is 0.77 of the same get named at no level, not m40-shard's half."
       what: "A Critical frame's arrival ends the running poll and Critical's queue runs at its next pick, so a Critical get waits for no busy queue's poll but its own read."
-      details: "Filed by F174 (`m40-shard`, 2026-12-26), whose third criterion it missed, as decided with the user before the runs: glommio's wake left as it is and measured first. In process on europa (`shoal-spike-scan/results/m40/levels-report.md`): beside Standard saturation a Critical get's p99 was 800 µs [789, 827] against 1,045 [1,037, 1,064] named at no level, 0.766 [0.742, 0.797] paired by run, disjoint; its p50 636 µs against 680, and 213 alone. By the glommio fork's code it waits three times: its frame's readiness is a `PollAdd` on the main ring, reaped only at the next io poll after the busy queue's preempt timer (500 µs while `HighPriority` is active); a woken queue is given the least vruntime plus one (`maybe_activate`), so each of its reader, read and writer waits one more busy poll (O242); and its read's completion lands on the main ring, which is m40-latency-ring's (X43: 0.60 of the control), taken since F181 (2026-12-27): a Critical get's p99 beside saturation fell from 819 µs on the main ring to 619, 0.602 of the control, its p50 to 391 µs, so two waits are left, about 180 µs at the p50. Two changes, each narrowed to Critical's queue, whose use the `critical` grant bounds: a Critical connection's receive as a `SockRecv` on the latency ring (O224 rejected that for every connection), and a woken urgent queue given the least vruntime less one (O242 for one queue). How much of the 420 µs each takes is unmeasured; a decision with the user first."
+      details: "Filed by F174 (`m40-shard`, 2026-12-26), whose third criterion it missed, as decided with the user before the runs: glommio's wake left as it is and measured first. In process on europa (`shoal-spike-scan/results/m40/levels-report.md`): beside Standard saturation a Critical get's p99 was 800 µs [789, 827] against 1,045 [1,037, 1,064] named at no level, 0.766 [0.742, 0.797] paired by run, disjoint; its p50 636 µs against 680, and 213 alone. By the glommio fork's code it waits three times: its frame's readiness is a `PollAdd` on the main ring, reaped only at the next io poll after the busy queue's preempt timer (500 µs while `HighPriority` is active); a woken queue is given the least vruntime plus one (`maybe_activate`), so each of its reader, read and writer waits one more busy poll (O242); and its read's completion lands on the main ring, which is m40-latency-ring's (X43: 0.60 of the control), taken since F181 (2026-12-27): a Critical get's p99 beside saturation fell from 819 µs on the main ring to 619, 0.602 of the control, its p50 to 391 µs, so two waits are left, about 180 µs at the p50. Two changes, each narrowed to Critical's queue, whose use the `critical` grant bounds: a Critical connection's receive as a `SockRecv` on the latency ring (O224 rejected that for every connection), and a woken urgent queue given the least vruntime less one (O242 for one queue). How much of the 420 µs each takes is unmeasured; a decision with the user first. At M40's exit (2026-12-27, `shoal-spike-scan/results/m40/exit-critical-report.md`, 4 runs at `m40-review`): beside Standard saturation a Critical get's p99 was 631 µs [631, 642], 0.609 [0.588, 0.621] of the control's 1,044, and 250 µs [246, 278] alone, so the exit's row 3 is unmet against its budget of 350 µs; alone Critical is now 1.18 of the control (O254)."
     acceptance:
       - performance: { text: "Beside Standard gets at saturation a Critical get's p99 is at most half the same get's named at no level, with Standard's rate beside it within 2% of the control's (critical-get-p99-ratio)" }
+  - id: "O254"
+    title: "O254 Alone, a Critical get's p99 is a fifth above the same get at no level"
+    optional: true
+    helps: ["O253"]
+    docs: ["../../../appendix/optimizations.md#o254-alone-a-critical-gets-p99-is-a-fifth-above-the-same-get-at-no-level"]
+    description:
+      why: "With nothing beside it a Critical get's p99 is 1.18 of the same get at no level since m40-review, where F174's and F181's runs found them level, and row 3 of M40's exit judges a Critical get against Critical alone."
+      what: "Which change moved the control alone and not Critical is placed, and a Critical get alone is within the same get's p99 at no level again or the reason it is not is recorded."
+      details: "Filed 2026-12-27 by M40's exit, in process on europa at `4a52dd19` (`shoal-spike-scan/results/m40/exit-critical-report.md`, 4 runs): alone a Critical get's p99 was 250 µs [246, 278] against 213 [209, 228] at no level, 1.18 [1.09, 1.32] paired by run, disjoint. In F174's and F181's runs they were 245 against 253 and 248 against 256, neither disjoint, so the control alone got about 40 µs faster between `e7b035e6` and `m40-review` and Critical did not. `m40-review` moved a cancel's bound to its arrival (item 511) and raised a wait to its waiter's level (item 515); a bisect of its commits by `levels_timing`'s alone load says which."
+    acceptance:
+      - performance: { text: "Alone, a Critical get's p99 is within 1.05 of the same get's at no level, paired by run (critical-alone-p99-ratio)" }
+  - id: "O255"
+    title: "O255 A shut gate's pace holds a whole scan beside the cell to a seventh of its rate, for no measured gain"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain"]
+    description:
+      why: "At the defaults a whole scan of Big beside the reference cell took 24.8 s, and with the device's pace lifted 3.5 s, while the cell's p99s were the same on both, so the shut pace cost the scan its time for nothing W7 measured."
+      what: "Whether a solid state device's shut pace can be loosened is measured beside the cell and beside heavier writes, and the default changed or kept with the user's decision."
+      details: "Filed 2026-12-27 by M40's exit, four rounds a side on M23's side cluster (`shoal-spike-scan/results/m40/exit-w7-B.md`, `exit-w7-C.md`, `exit-big-BC.md`): the cell's read p99 during a whole scan of Big was 1.02 of before at the defaults and with `device_time: 1s` and the link's quarter kept, its insert p99 1.06 and 1.04, none of the cell's figures disjoint; the whole scan beside it 24.8 s [24.3, 25.2] against 3.5 [3.4, 3.6]. The gate was shut for 0.997 of europa's Bulk takes beside the cell. With the link's quarter lifted too the cell's read p99 rose 1.37, so the link's quarter is what protected the cell here. One cluster, its scan mostly on europa's Optane; writes beside the scan and the 970 EVOs past their change of flush are untested."
+    acceptance:
+      - performance: { text: "The reference cell within W7's budget beside a whole scan of Big at a looser solid state shut pace, and the whole scan beside it at most half its time at the defaults (whole-scan-beside-cell-s)" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

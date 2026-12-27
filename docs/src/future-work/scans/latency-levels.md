@@ -414,10 +414,10 @@ rule.
 
 | Test | Gate | Proves |
 | --- | --- | --- |
-| `the_reference_cell_holds_its_budget_beside_a_bulk_scan` | M40 | The reference cell within W7's budget beside a whole scan at Bulk, on every lab host. **Lab exit**, its record not yet run |
-| `a_bulk_scan_alone_reads_near_its_unpaced_rate` | M40 | A whole scan alone at Bulk reads at least three quarters of its rate with no pace. **Lab exit**, its record not yet run |
-| `a_critical_get_holds_its_p99_beside_standard_gets` | M40 | A Critical get's p99 beside Standard gets at saturation within its p99 alone. **Lab exit**, its record not yet run |
-| `a_rebuild_and_a_scrub_finish_under_standard_load` | M40 | A rebuild and a scrub finish under Standard load at saturation, their floor held. **Lab exit**, its record not yet run |
+| `the_reference_cell_holds_its_budget_beside_a_bulk_scan` | M40 | The reference cell within W7's budget beside a whole scan at Bulk, on every lab host. **Lab exit**, ~~its record not yet run~~ **met** at [M40's exit](m40-exit.md#rows-1-and-2-the-side-cluster) (2026-12-27): its read p99 1.02 of before and its insert p99 1.06 at the defaults |
+| `a_bulk_scan_alone_reads_near_its_unpaced_rate` | M40 | A whole scan alone at Bulk reads at least three quarters of its rate with no pace. **Lab exit**, ~~its record not yet run~~ **met** at [M40's exit](m40-exit.md#big-alone) both ways: 0.998 of the device's pace lifted and 0.829 of every Bulk limit lifted, each Zen1 member at a quarter of its link |
+| `a_critical_get_holds_its_p99_beside_standard_gets` | M40 | A Critical get's p99 beside Standard gets at saturation within its p99 alone. **Lab exit**, ~~its record not yet run~~ **unmet** at [M40's exit](m40-exit.md#row-3-a-critical-get-beside-standard-saturation): 631 µs against a budget of 350 on 250 alone ([O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)) |
+| `a_rebuild_and_a_scrub_finish_under_standard_load` | M40 | A rebuild and a scrub finish under Standard load at saturation, their floor held. **Lab exit**, ~~its record not yet run~~ **met** at [M40's exit](m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation): at 16 in flight a failed device's moves settled in 126 s and a deep scrub ended in 85 s, each doing the same Bulk I/Os as at 2 in flight; the failure's cost to the gets beside it is [item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times) |
 | `a_critical_request_without_its_grant_is_refused` | M40 | An integration test: a request naming Critical without its grant is refused by name |
 | `a_node_before_levels_runs_a_named_one_at_its_default` | M40 | An integration test: a node built before levels answers a request naming one at its kind's default |
 | `every_io_on_a_device_is_counted_at_its_level` | M40 | A unit test: every I/O on a device is counted at its level, a WAL's syncs among them |
