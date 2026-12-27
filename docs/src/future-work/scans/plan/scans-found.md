@@ -2064,6 +2064,115 @@ nodes:
       details: "Filed 2026-12-27 by m40-latency-ring's workspace run, which held europa's tmdb node from 00:28:33 to 01:20:49. europa's member (`aa3926a6`) was removing since item 508's hold under the blocked `Expiry` plan `63471a83`. At 00:58:37 hyperion, the control leader, logged *a down member's grace has elapsed; removing it* for it (elapsed 1,800,480 ms of a 1,800,000 ms grace), and `status` lists a second blocked `Expiry` plan, `ab0e9306`, which it did not after the same night's 15-minute hold. By the source: `SetHealth` to `Down` gives the member a fresh `GraceState` whatever its phase (`types.rs`), `accrue_graces` passes over a `Removed` member and not a `Removing` one (`plane.rs`), and `apply_grace_elapsed` checks the grace's episode and flags, not the phase, so it records another `PlanKind::Expiry`. Fix direction: never open or expire a grace for a member already removing; a fixture row of a member expired, brought up and down past its grace again holding one plan. The tmdb cluster's second plan is the user's to clear, with item 508's. Its page is known-issues.md's item 510, in m40-latency-ring's commit."
     acceptance:
       - integration: "A member expired, brought up, then down past its grace again holds one Expiry plan and keeps the grace that names it, by a fixture row"
+  - id: "I525"
+    title: "Item 525: a floor's turns are taken by polling, so a rebuild's piece has no bound on its wait"
+    docs: ["../../../appendix/known-issues.md#525-a-floors-turns-are-taken-by-polling-so-a-rebuilds-piece-has-no-bound-on-its-wait"]
+    description:
+      why: "Every Bulk piece waiting on a slice polls its floor every one to five milliseconds and the first poll after a release wins, so among many waiting requests a rebuild's piece has no bound on its wait."
+      what: "A slice's floor turns are served in turn, and a rebuild's piece beside many waiting Bulk requests finishes within its bound."
+      details: "Filed 2026-12-27 by M40's review. Plausible: the mechanism is read from the source and was not reproduced. With 200 client Bulk requests waiting on a slice at about 37 turns a second, about one rebuild piece in six would wait past ten seconds, and every waiter wakes about a thousand times a second. Its page is known-issues.md's item 525, in m40-review's commit."
+    acceptance:
+      - integration: "The rebuild row with 128 Bulk reads always waiting on its slice finishes within its bound"
+  - id: "I537"
+    title: "Item 537: naming Standard on a scan, listing or aggregate needs no grant and escapes every Bulk limit"
+    needs: ["Q64"]
+    docs: ["../../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit"]
+    description:
+      why: "A whole scan's, a listing's and an aggregate's default is Bulk, yet naming Standard takes no grant and escapes Bulk's places, every device's gate and F147's link share, and keeps Bulk's gate shut for everyone."
+      what: "Q64's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
+      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q64 is answered. Its page is known-issues.md's item 537, in m40-review's commit."
+    acceptance:
+      - integration: "A client naming Standard on a whole scan is served as Q64 decided, by a row beside a Bulk scan of another tenant"
+  - id: "I538"
+    title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
+    docs: ["../../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake"]
+    description:
+      why: "A principal granted `critical` on any table has its Critical-named messages ordered at Critical whatever table they name, its flagged connections' relays in Critical's queue, and a grant or revoke since the hello half seen."
+      what: "Critical is judged per message against its table's grant where the shard drains it, and a flagged connection's frames that name no Critical run at their own level."
+      details: "Filed 2026-12-27 by M40's review. A grant or revoke after the hello is seen by `authorize` and a routed query at once, and by the inbox and the relays only once the connection is recycled, 5 minutes idle and 30 at most. Its page is known-issues.md's item 538, in m40-review's commit."
+    acceptance:
+      - integration: "A Critical get of a table its principal holds no `critical` on waits as Standard, and a grant made after the hello is seen at the next message"
+  - id: "I539"
+    title: "Item 539: the log's I/O priority sits below a Critical read's"
+    docs: ["../../../appendix/known-issues.md#539-the-logs-io-priority-sits-below-a-critical-reads"]
+    description:
+      why: "A Critical read carries best effort 0 and the log's writes best effort 4, its syncs none, so on a scheduler that reads a level within its class System's log is not above Critical."
+      what: "Decided with the user and built: the log's writes take best effort 0 as well, or F176 says the order holds in the shard and not at the device."
+      details: "Filed 2026-12-27 by M40's review. A weighting, not a starvation, and only under a scheduler such as BFQ; the lab's mq-deadline and none read no level within a class. Its page is known-issues.md's item 539, in m40-review's commit."
+    acceptance:
+      - feature: "F176's page records the decision, and the log's writes carry the priority it names"
+  - id: "I540"
+    title: "Item 540: below wire 30 a grant naming `critical` beside another privilege drops it in silence"
+    docs: ["../../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence"]
+    description:
+      why: "Below wire 30 a grant of `read` and `critical` commits `read` and answers `Applied`, never saying `critical` was held out, and no later activation grants it."
+      what: "A grant naming a privilege its wire does not take yet is refused, or its reply names what was held out."
+      details: "Filed 2026-12-27 by M40's review. As F151's `scan` was; F173 documents the holding out but not that the operator is never told. Its page is known-issues.md's item 540, in m40-review's commit."
+    acceptance:
+      - unit: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out"
+  - id: "I541"
+    title: "Item 541: a root whose device the probe cannot read is gated as solid state, with no ceiling"
+    docs: ["../../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling"]
+    description:
+      why: "A btrfs, ZFS, NFS or overlay root sits on an anonymous device the probe reads as solid state, so a rotational disk under it reads Bulk unpaced while its gate is open, where it kept O208's ceiling before M40."
+      what: "A root whose media the probe cannot read keeps a ceiling or is warned of at start, and an inventory can name a root's media."
+      details: "Filed 2026-12-27 by M40's review. A root's `media` names it today, but shoaladm renders none. Its page is known-issues.md's item 541, in m40-review's commit."
+    acceptance:
+      - unit: "`Paces::of` a root whose device the probe cannot read keeps a ceiling, or the node warns that its media is a guess"
+  - id: "I542"
+    title: "Item 542: a principal's unwritten scan answers are bounded across every level together"
+    docs: ["../../../appendix/known-issues.md#542-a-principals-unwritten-scan-answers-are-bounded-across-every-level-together"]
+    description:
+      why: "F148's half of the scan budget for a principal's unwritten answers is one across its levels, so its Bulk export, whose answers its link's share holds, can shed its own Standard page."
+      what: "The allowance is kept by level as a principal's places are, or the docs say it is shared."
+      details: "Filed 2026-12-27 by M40's review. Older than M40; `scan_shares.rs`'s module doc was corrected in m40-review's commit to say so. Its page is known-issues.md's item 542, in m40-review's commit."
+    acceptance:
+      - integration: "A principal's Standard page is answered while its Bulk answers hold half the scan budget unwritten"
+  - id: "I543"
+    title: "Item 543: with scans off, the object store's I/O never reaches the level figures"
+    docs: ["../../../appendix/known-issues.md#543-with-scans-off-the-object-stores-io-never-reaches-the-level-figures"]
+    description:
+      why: "With `scans.enabled: false` the object store makes paces of its own and F180's figures read only the scans', so an object-only node's device figures by level read zero."
+      what: "The level figures read the object store's own paces beside the scans', each device once."
+      details: "Filed 2026-12-27 by M40's review. F180 lists it as a limitation. Its page is known-issues.md's item 543, in m40-review's commit."
+    acceptance:
+      - integration: "An object-only node with scans off reports its devices' I/O by level"
+  - id: "I544"
+    title: "Item 544: shoal-bench renders an object arm and its twins at each level as one point"
+    docs: ["../../../appendix/known-issues.md#544-shoal-bench-renders-an-object-arm-and-its-twins-at-each-level-as-one-point"]
+    description:
+      why: "`split_id` keys an object arm by its first three id segments, so an arm and its `at-critical` and `at-bulk` twins collapse into one point on a store's page."
+      what: "Each twin is a point of its own, or the store pages go with shoal-bench."
+      details: "Filed 2026-12-27 by M40's review. shoal-bench is being retired (todos.md, Retiring shoal-bench). Its page is known-issues.md's item 544, in m40-review's commit."
+    acceptance:
+      - unit: "`split_id` keeps an object arm's twins at each level apart"
+  - id: "I545"
+    title: "Item 545: a forwarded bundle's answer waits at System on its origin shard, whatever level its client named"
+    docs: ["../../../appendix/known-issues.md#545-a-forwarded-bundles-answer-waits-at-system-on-its-origin-shard-whatever-level-its-client-named"]
+    description:
+      why: "Every peer frame is placed at System, so a forwarded Bulk get's answer lands on its origin shard ahead of every Critical request, in raft's queue, whatever level its client named."
+      what: "A forward's answer carries its level and waits at it on its origin shard."
+      details: "Filed 2026-12-27 by M40's review. F174 lists it as a limitation; no worse for raft than before M40. Its page is known-issues.md's item 545, in m40-review's commit."
+    acceptance:
+      - integration: "A forwarded Bulk get's answer waits at Bulk on its origin shard"
+  - id: "I547"
+    title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
+    docs: ["../../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued"]
+    description:
+      why: "A write's log I/O is a task in the shard loop's own queue, which glommio runs only when the loop suspends, and the loop never suspends while a message is held, so a Critical write is answered last."
+      what: "A write's log I/O is issued as soon as it is spawned, and a Critical write beside a Standard backlog is answered ahead of it."
+      details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page is known-issues.md's item 547, in m40-review's commit."
+    acceptance:
+      - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
+  - id: "Q64"
+    title: "Q64 Whether Standard on a kind whose default is Bulk needs a grant"
+    docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
+    description:
+      why: "Q63 took Standard and Bulk without a grant since a client may always ask for less, but for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more (item 537)."
+      what: "Settled with the user: whether naming a level above a kind's default takes a grant, or Standard scans are held to a share of their own, recorded on contract.md."
+      details: "Opened 2026-12-27 by M40's security review, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. contract.md's Q64 row and latency-levels.md's questions name it."
+    acceptance:
+      - feature: "contract.md's Q64 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done

@@ -18,9 +18,11 @@ privilege is gained.
 
 ## The fix
 
-**`upgrade --activate` makes the inventory's `scan` grants whole once the scans' wire version is active**, after its
-activation or whether or not there was one to make, so a bootstrap whose activation or grants failed part way is mended
-by it, and a cluster bootstrapped below 18 is granted at its activation. A grant of what is held changes nothing.
+**`upgrade --activate` makes the inventory's `scan` grants whole once the scans' wire version is active**, ~~after its
+activation or whether or not there was one to make~~ for every wire crossed since they were last made, so a bootstrap
+whose activation or grants failed part way is mended by it, and a cluster bootstrapped below 18 is granted at its
+activation. ~~A grant of what is held changes nothing.~~ Making them on every activation undid a revoke made since, so
+since [Resolved #530](seeded-grants-on-crossing.md) the cluster record keeps the wire they were last made at.
 
 ## Alternatives rejected
 
@@ -29,7 +31,8 @@ by it, and a cluster bootstrapped below 18 is granted at its activation. A grant
 
 ## Invariants to uphold
 
-- **Every path that activates the scans' wire version grants the inventory's `scan` grants after it.**
+- **Every path that activates the scans' wire version grants the inventory's `scan` grants after it**, where they are
+  owed (Resolved #530).
 
 ## Still open
 
@@ -42,3 +45,4 @@ None of its own: a failed activation needs a cluster of hosts. The bootstrap's o
 ## Related
 
 - [Resolved #404](seeded-scan-grants.md), the seeded grants held out.
+- [Resolved #530](seeded-grants-on-crossing.md), which grants them only where they are owed.

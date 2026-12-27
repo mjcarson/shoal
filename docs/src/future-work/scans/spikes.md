@@ -96,7 +96,7 @@ defaults changed neither, cost nothing on the query path, and scanned a resident
 | **Method** | X12's method on a table's archives: ceilings of 32, 64, 128 and 256 MiB/s a device, each with and without idle gating, trickles of 1, 2 and 4 MiB/s, beside the cell; on the 970 EVO with the WAL beside, the Optane, and a disk holding the archives' root |
 | **Where** | titan and hyperion (the 970 EVO, a disk), europa (the Optane, a disk) |
 | **Records** | By device and pace: the cell's read and write p99 ratio, the scan's MiB/s, the trickle's share |
-| **Depends on** | X16, and ~~a spike build with the pacing~~ [F119](../../features/scan-pacing.md)'s pacing, built into the product with `scans.ceiling` and `scans.trickle` as its settings; a trickle equal to the ceiling is the pace without idle gating; and since X17's reads half (2026-10-30) its walk in runs, which reads 3.6 to 6.6 times a device's default ceiling unpaced ([its record](page-rebuilt.md#what-it-says-for-the-design)), past every ceiling X18 tries |
+| **Depends on** | X16, and ~~a spike build with the pacing~~ [F119](../../features/scan-pacing.md)'s pacing, built into the product with `scans.ceiling` and `scans.trickle` as its settings (a disk's `levels.bulk.disk` since [F175](../../features/latency-levels-at-a-device.md)); a trickle equal to the ceiling is the pace without idle gating; and since X17's reads half (2026-10-30) its walk in runs, which reads 3.6 to 6.6 times a device's default ceiling unpaced ([its record](page-rebuilt.md#what-it-says-for-the-design)), past every ceiling X18 tries |
 | **Cost** | Days |
 
 ### X19. The edges

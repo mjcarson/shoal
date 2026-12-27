@@ -1754,6 +1754,9 @@ impl Deployment {
             Err(error) => return Err(eyre!("initialize was refused: {} ({:?})", error.msg, error.code())),
         }
         record.initialized = true;
+        // its grants of what it holds out are owed from no wire at all until they are made, so a bootstrap that
+        // fails before then is mended by the next activation (Resolved #419, #530)
+        record.seeded_through = Some(0);
         self.state.save(record)?;
         // every member of a fresh cluster runs this build, so the wire it speaks is activated at
         // once: a conditional write - every object operation's commit - is refused below wire 7
@@ -1768,42 +1771,45 @@ impl Deployment {
         // once each one's wire version is activated, so the inventory's grants of them are made now that
         // they are ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
         // [F173](../../docs/src/features/latency-levels-on-the-wire.md))
-        self.grant_seeded_scans(shoal, shoal::shared::protocol::PROTOCOL_VERSION).await
+        self.grant_seeded_scans(shoal, 0, shoal::shared::protocol::PROTOCOL_VERSION).await?;
+        // made, so an activation grants on from here (Resolved #530)
+        record.seeded_through = Some(shoal::shared::protocol::PROTOCOL_VERSION);
+        self.state.save(record)
     }
 
-    /// Grant again every grant of the inventory's that names `scan` or `critical`, which its bootstrap
-    /// committed without them, as far as the activated wire allows
+    /// Grant the inventory's grants of `scan` and `critical` that an activation made grantable, which its
+    /// bootstrap committed without them
     ///
     /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan` and
     /// `critical` out of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
-    /// [F173](../../docs/src/features/latency-levels-on-the-wire.md)). Once a privilege's wire version
-    /// is activated each such grant is made whole of it, as written; one whose version is not yet is
-    /// left out until it is. A grant of what a principal already holds changes nothing, so running it
-    /// again is safe.
+    /// [F173](../../docs/src/features/latency-levels-on-the-wire.md)). What is gated between the wire they were
+    /// last made at and the wire activated now is granted where the inventory writes it, and nothing else of the
+    /// grant; ~~each such grant is made whole on every activation~~, which undid a revoke made since, on the next
+    /// `upgrade --activate` ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md)).
+    /// Nothing gated between the two grants nothing.
     ///
     /// # Arguments
     ///
     /// * `shoal` - The admin client
-    /// * `activated` - The wire version the cluster has activated
+    /// * `from` - The wire version the grants are owed from ([`grants_from`]), 0 for a bootstrap's
+    /// * `to` - The wire version the cluster has activated now
     ///
     /// # Errors
     ///
     /// A grant the cluster refused, or never answered while it elected.
-    pub(super) async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>, activated: u8) -> color_eyre::Result<()>
+    pub(super) async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>, from: u8, to: u8) -> color_eyre::Result<()>
     where
         S: QuerySupport + Send + Sync + 'static,
     {
-        // what a bootstrap held out, and what of it the activated wire still holds out
-        let seeded = shoal::shared::grants::Privileges::held_below(0);
-        let waiting = shoal::shared::grants::Privileges::held_below(activated);
-        // the grants a bootstrap held either out of, each as the inventory writes it less what still waits
-        let (_, held) = self.inventory.grants.held_out(seeded);
+        // what the activation made grantable, of which nothing means no grant to make
+        let crossed = crossed_privileges(from, to);
+        if crossed.is_empty() {
+            return Ok(());
+        }
+        // the grants that name any of it, each granted only what of it they write
+        let (_, held) = self.inventory.grants.held_out(crossed);
         for (principal, on, name, written) in held {
-            let privileges = written.without(waiting);
-            // a grant none of whose held privileges is allowed yet has nothing new to commit
-            if privileges == written.without(seeded) {
-                continue;
-            }
+            let privileges = written.without(written.without(crossed));
             let op = Uuid::new_v4();
             step(None, &format!("granting {principal} {privileges} on the {} {name}, as the inventory writes it", on.noun()));
             // a version moved under the try is asked again at the new one, a few times at most
@@ -2759,8 +2765,68 @@ pub fn seed_addresses(frame: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The privileges an activation from one wire version to another makes grantable, which a bootstrap held out of the
+/// inventory's grants: each whose wire version it crosses, none where it crosses none
+/// ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
+///
+/// # Arguments
+///
+/// * `from` - The wire version the cluster had activated before
+/// * `to` - The wire version it has activated now
+#[must_use]
+pub fn crossed_privileges(from: u8, to: u8) -> shoal::shared::grants::Privileges {
+    // held out before, and no longer held out now
+    shoal::shared::grants::Privileges::held_below(from).without(shoal::shared::grants::Privileges::held_below(to))
+}
+
+/// The wire version an activation's grants of what a bootstrap held out are judged from: the one they were last made
+/// at, or the one active before the activation where that is lower or no record says
+/// ([Resolved #419](../../docs/src/appendix/resolved/scan-regrant-on-activate.md),
+/// [Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
+///
+/// # Arguments
+///
+/// * `seeded_through` - The wire they were last made at, as the cluster record keeps it, 0 for a bootstrap that has
+///   not made them yet, and none in a record written before item 530
+/// * `activated_before` - The wire active before the activation
+#[must_use]
+pub fn grants_from(seeded_through: Option<u8>, activated_before: u8) -> u8 {
+    // the lower of the two, so nothing owed is skipped
+    seeded_through.map_or(activated_before, |seeded| seeded.min(activated_before))
+}
+
 #[cfg(test)]
 mod tests {
+
+
+    /// An activation grants the inventory's `scan` and `critical` only where it crosses each one's wire version, so
+    /// a revoke made since is never undone by an activation that crosses neither
+    /// ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
+    #[test]
+    fn an_activation_grants_only_what_it_crosses() {
+        use shoal::shared::grants::Privileges;
+        use shoal::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+        // a bootstrap's grants, and an activation across both versions
+        assert_eq!(super::crossed_privileges(0, LEVELS_WIRE_VERSION), Privileges::SCAN.union(Privileges::CRITICAL));
+        assert_eq!(
+            super::crossed_privileges(SCAN_WIRE_VERSION - 1, LEVELS_WIRE_VERSION),
+            Privileges::SCAN.union(Privileges::CRITICAL)
+        );
+        // one across the levels' version alone
+        assert_eq!(super::crossed_privileges(SCAN_WIRE_VERSION, LEVELS_WIRE_VERSION), Privileges::CRITICAL);
+        // one across the scans' version alone
+        assert_eq!(super::crossed_privileges(SCAN_WIRE_VERSION - 1, SCAN_WIRE_VERSION), Privileges::SCAN);
+        // and an activation past both, or none at all, grants nothing
+        assert_eq!(super::crossed_privileges(LEVELS_WIRE_VERSION, LEVELS_WIRE_VERSION + 1), Privileges::NONE);
+        assert_eq!(super::crossed_privileges(LEVELS_WIRE_VERSION, LEVELS_WIRE_VERSION), Privileges::NONE);
+        // a bootstrap whose grants never finished is owed them all at the next activation, one whose grants were made
+        // is owed nothing until a version past them, and a record from before keeps the wire it found active
+        let owed = |seeded, before| super::crossed_privileges(super::grants_from(seeded, before), LEVELS_WIRE_VERSION);
+        assert_eq!(owed(Some(0), LEVELS_WIRE_VERSION), Privileges::SCAN.union(Privileges::CRITICAL));
+        assert_eq!(owed(Some(LEVELS_WIRE_VERSION), LEVELS_WIRE_VERSION), Privileges::NONE);
+        assert_eq!(owed(None, LEVELS_WIRE_VERSION), Privileges::NONE);
+        assert_eq!(owed(None, SCAN_WIRE_VERSION), Privileges::CRITICAL);
+    }
 
     /// An admin login carried to an event's task names its principal and never prints its password
     /// ([Resolved #209, #379](../../../docs/src/appendix/resolved/bench-catch-up-on-the-victim.md))

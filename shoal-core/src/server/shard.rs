@@ -534,6 +534,60 @@ const OBJECT_QUERY_SLACK: Duration = Duration::from_secs(1);
 const UNNAMED_FORWARD: &str =
     "a forward between this node and a peer of a build before item 453, which names no key beside its identity, is refused";
 
+/// Pass one peer a cancel of a bundle down its data lane, behind every forward already queued there
+///
+/// Returns whether it was queued. A peer whose lane negotiated no [`CAP_CANCEL_V1`] is sent
+/// none, since a build before F75 would end the lane on a frame it does not know, and a full
+/// queue loses the cancel and nothing else: the shares run and their answers are dropped
+/// ([F75](../../../docs/src/features/client-cancel.md)).
+///
+/// # Arguments
+///
+/// * `peers` - This shard's links to its peers
+/// * `node` - The peer owed shares of the bundle
+/// * `bundle` - The bundle
+/// * `before` - Every forward of the bundle at an attempt below this is cancelled
+/// * `max` - The largest frame this node writes
+///
+/// [`CAP_CANCEL_V1`]: crate::shared::protocol::peer::CAP_CANCEL_V1
+fn send_peer_cancel<D: ShoalDatabase>(
+    peers: &mut Peers<D>,
+    node: NodeId,
+    bundle: Uuid,
+    before: u64,
+    max: u32,
+) -> bool {
+    // a peer built before F75 would end the lane on a frame it does not know
+    if !peers.grants(
+        node,
+        Lane::Data,
+        crate::shared::protocol::peer::CAP_CANCEL_V1,
+    ) {
+        return false;
+    }
+    // the bound is this shard's own, which minted every attempt its lanes carry
+    let body = crate::shared::protocol::peer::PeerCancel {
+        bundle: *bundle.as_bytes(),
+        before,
+    }
+    .encode();
+    // frame it as a cancel of this bundle
+    let frame = match Frame::new(
+        MessageType::Cancel,
+        vec![Bytes::copy_from_slice(&body)],
+        FrameKey::Cancel(bundle),
+        max,
+    ) {
+        Ok(frame) => frame,
+        Err(error) => {
+            event!(Level::WARN, msg = "could not frame a peer cancel", %node, ?error);
+            return false;
+        }
+    };
+    // a full queue loses the cancel and nothing else
+    peers.enqueue(node, Lane::Data, frame).is_ok()
+}
+
 /// What a shard's client listener gives every connection that asks for streams
 /// ([F73](../../../docs/src/features/bodies-across-frames.md))
 #[derive(Clone)]
@@ -712,8 +766,8 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 event!(Level::ERROR, msg = "a cancel on a connection not granted cancels", %peer);
                 break;
             }
-            // fenced behind every message this connection sent before it, at the lowest level they wait at (F174)
-            match read_cancel_frame::<S>(&mut tcp_rx, &header, peer, kanal_tx.behind()).await {
+            // drained behind every message this connection sent before it, which bounds what it covers (Resolved #511)
+            match read_cancel_frame::<S>(&mut tcp_rx, &header, peer).await {
                 Ok(msg) => {
                     // the write relay cuts a stream of the bundle it has begun before its next
                     // frame, rather than once the shard gets to the cancel: a connection granted
@@ -970,7 +1024,6 @@ async fn client_rx_relay<S: ShoalDatabase>(
 /// * `tcp_rx` - The connection, positioned after the frame's header
 /// * `header` - The frame's header
 /// * `client` - The connection
-/// * `behind` - The lowest level a message the connection sent before it waits at, which it is fenced behind (F174)
 ///
 /// # Errors
 ///
@@ -979,7 +1032,6 @@ async fn read_cancel_frame<S: ShoalDatabase>(
     tcp_rx: &mut ReadHalf<TcpStream>,
     header: &Header,
     client: Uuid,
-    behind: LatencyLevel,
 ) -> Result<ServerMsg<S>, ServerError> {
     // a flag or a length this build does not read is never guessed at
     cancel::check_cancel(header)?;
@@ -989,8 +1041,8 @@ async fn read_cancel_frame<S: ShoalDatabase>(
     Ok(ServerMsg::Cancel {
         client,
         bundle: cancel::decode_cancel(&body),
+        // bounded where the shard drains it (Resolved #511)
         before: None,
-        behind: Some(behind),
     })
 }
 
@@ -3679,8 +3731,10 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// The channel to Receive shard local messages on
     shard_local_rx: AsyncReceiver<ServerMsg<D>>,
     /// What the loop drained from its channel and has not yet handled, a queue a level
-    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
-    inbox: inbox::LeveledInbox<ServerMsg<D>>,
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)), each beside its arrival: the attempt a
+    /// client's bundle, page or object operation was minted as it was drained, or the bound a client's cancel took
+    /// then (Resolved #511)
+    inbox: inbox::LeveledInbox<(u64, ServerMsg<D>)>,
     /// The connections whose principal may name Critical, judged at each one's handshake: only a message one of these
     /// names Critical waits in the inbox as Critical (F174)
     critical_clients: HashSet<Uuid>,
@@ -5071,6 +5125,8 @@ where
     /// * `options` - What the bundle said about its reads, if anything
     /// * `front` - Whether a client sent the bundle or the object layer built it
     /// * `latency` - The latency level the bundle named, if it named one, which a forward carries on (F173)
+    /// * `attempt` - This attempt at the bundle, minted as a client's was drained or as an internal one was built,
+    ///   which a cancel of it is bounded by (Resolved #511)
     ///
     /// This is deliberately **not** instrumented as a whole. The span it used to open was one
     /// per bundle and was what every query in that bundle took as its parent, so a batch of a
@@ -5088,14 +5144,12 @@ where
         options: Option<&ReadOptions>,
         front: Front,
         latency: Option<LatencyLevel>,
+        attempt: u64,
     ) -> Result<(), ServerError> {
         // an empty bundle has no last query, and nothing to send either way
         let Some(last_offset) = queries.queries.len().checked_sub(1) else {
             return Ok(());
         };
-        // this attempt at the bundle, so a share of an earlier one is told apart by identity
-        let attempt = self.next_attempt;
-        self.next_attempt += 1;
         // the budget every query in the bundle shares: the server's, or a shorter one the
         // bundle named, measured from when its last byte came off the socket
         // ([F41](../../../docs/src/features/read-consistency.md))
@@ -5613,11 +5667,26 @@ where
                     // every entry queued is a hop a client routing by topology would not
                     // have needed (F74)
                     let hopped = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+                    // the connection the bundle arrived on, which every share of it names
+                    let client = pendings.first().map(|pending| pending.client);
                     // recorded as pending, one entry at a time
                     for (entry, pending) in entries.into_iter().zip(pendings) {
                         peers.expect(bundle_id, entry.index, node, pending);
                     }
                     self.hops.forwarded = self.hops.forwarded.saturating_add(hopped);
+                    // a cancel of the bundle this shard took before it, which waits at System and so may be
+                    // handled first, follows the forward down the same lane, as one taken after it would
+                    // (Resolved #511); one atomic load while nothing is cancelled
+                    let covering = client
+                        .and_then(|client| self.comms.cancels().bound(client, bundle_id))
+                        .filter(|before| attempt != 0 && attempt < *before);
+                    if let Some(before) = covering {
+                        if send_peer_cancel(peers, node, bundle_id, before, max) {
+                            self.meter.count_cancels(|cancels| {
+                                cancels.forwarded = cancels.forwarded.saturating_add(1);
+                            });
+                        }
+                    }
                 }
                 Err(_) => {
                     // the queue is full, so nothing was accepted: a definite refusal
@@ -5706,8 +5775,11 @@ where
     /// answers ([F75](../../../docs/src/features/client-cancel.md))
     ///
     /// A client's cancel arrives on this shard's own queue, behind every bundle its relay read
-    /// before it, so this shard's attempt counter bounds exactly the arrivals it came after: a
-    /// retry under the same id sent after it is minted a higher attempt and is not covered. A
+    /// before it, and takes as its bound the attempts this shard minted by the time it drained it,
+    /// each arrival being minted as it is drained: so it covers exactly the arrivals it came
+    /// after, whatever order the inbox's levels take them in, and a retry under the same id sent
+    /// after it is minted a higher attempt and is not covered, even when it is taken first
+    /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)). A
     /// peer's cancel names its own bound, the origin shard's, which is the counter every forward
     /// on its lane was minted from.
     ///
@@ -5716,12 +5788,13 @@ where
     /// * `client` - The connection the bundle arrived on
     /// * `bundle` - The bundle
     /// * `before` - The bound a peer named, or none for a client's cancel
+    /// * `arrived` - For a client's cancel, every attempt this shard minted before it drained it
     #[allow(clippy::future_not_send)]
     #[instrument(name = "Shard::handle_cancel", skip_all, fields(%client, %bundle))]
-    async fn handle_cancel(&mut self, client: Uuid, bundle: Uuid, before: Option<u64>) {
-        // a client's cancel is bounded by every attempt this shard has minted so far
+    async fn handle_cancel(&mut self, client: Uuid, bundle: Uuid, before: Option<u64>, arrived: u64) {
+        // a client's cancel is bounded by every attempt this shard had minted when it drained it
         let from_peer = before.is_some();
-        let before = before.unwrap_or(self.next_attempt);
+        let before = before.unwrap_or(arrived);
         // a page of a scan the bundle names stops at its next step rather than being read to its
         // end, and is answered as any cancelled bundle is (F144)
         if !from_peer {
@@ -5800,36 +5873,10 @@ where
         let Some(peers) = self.peers.as_mut() else {
             return 0;
         };
-        // the bound is this shard's own, which minted every attempt its lanes carry
-        let body = crate::shared::protocol::peer::PeerCancel {
-            bundle: *bundle.as_bytes(),
-            before,
-        }
-        .encode();
+        // pass it to each node owed a share below the bound, once a node
         let mut sent = 0;
         for node in peers.holding(client, bundle, before) {
-            // a peer built before F75 would end the lane on a frame it does not know
-            if !peers.grants(
-                node,
-                Lane::Data,
-                crate::shared::protocol::peer::CAP_CANCEL_V1,
-            ) {
-                continue;
-            }
-            let frame = match Frame::new(
-                MessageType::Cancel,
-                vec![Bytes::copy_from_slice(&body)],
-                FrameKey::Cancel(bundle),
-                max,
-            ) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    event!(Level::WARN, msg = "could not frame a peer cancel", %node, ?error);
-                    continue;
-                }
-            };
-            // a full queue loses the cancel and nothing else: the shares run and are dropped
-            if peers.enqueue(node, Lane::Data, frame).is_ok() {
+            if send_peer_cancel(peers, node, bundle, before, max) {
                 sent += 1;
             }
         }
@@ -5862,6 +5909,7 @@ where
         base: Stamp,
         options: Option<ReadOptions>,
         latency: Option<LatencyLevel>,
+        attempt: u64,
     ) -> Result<(), ServerError>
     where
         for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
@@ -5913,8 +5961,13 @@ where
             archived.base_index.to_native() as usize,
             archived.queries.len(),
             base,
-            // the level its answers are counted and timed at: the one it named, or a bundle's default (F180)
-            LatencyLevel::or_default(latency, RequestKind::Queries),
+            // the level its answers are counted and timed at: the one it named, or a bundle's default (F180), Critical
+            // only where its principal may name it, as its placement judged it
+            // ([Resolved #529](../../../docs/src/appendix/resolved/level-figures-attributed.md))
+            match LatencyLevel::or_default(latency, RequestKind::Queries) {
+                LatencyLevel::Critical if !self.critical_clients.contains(&peer) => LatencyLevel::Standard,
+                level => level,
+            },
         );
         // route every query in the bundle to the shards that answer it
         self.send_to_shard(
@@ -5927,6 +5980,7 @@ where
             options.as_ref(),
             Front::Client,
             latency,
+            attempt,
         )
         .await
     }
@@ -6091,6 +6145,9 @@ where
             }
         };
         stamps.mark_decoded();
+        // its attempt, minted as it is handled: it was built here, and no client's cancel names it
+        let attempt = self.next_attempt;
+        self.next_attempt += 1;
         // routed as a client's is, past the front door, at its operation's level, which its grant was
         // judged for where the operation was read (F179)
         self.send_to_shard(
@@ -6103,6 +6160,7 @@ where
             options.as_ref(),
             Front::Internal,
             Some(latency),
+            attempt,
         )
         .await
     }
@@ -6131,14 +6189,12 @@ where
         data: Option<Bytes>,
         hold: Option<Reservation>,
         stream: Option<AsyncReceiver<Vec<u8>>>,
+        attempt: u64,
     ) {
         // a connection that has gone has nobody to answer
         let Some(reply_tx) = self.client_map.get(&client).cloned() else {
             return;
         };
-        // this attempt at the operation, which a cancel of it is bounded by (F75)
-        let attempt = self.next_attempt;
-        self.next_attempt += 1;
         // what is refused here is answered here, once
         let refuse = |outcome, why: String| {
             objects::answer_reply(
@@ -8231,9 +8287,39 @@ where
             self.new_client(client, client_tx, principal, critical);
             return;
         }
-        // anything else waits at its level, Critical only from a connection whose principal may name it
+        // anything else waits at its level, Critical only from a connection whose principal may name it, beside the
+        // arrival it was stamped with as it was drained
         let placement = msg.placement(|client| self.critical_clients.contains(client));
-        self.inbox.push(msg, placement);
+        let arrived = self.arrival(&msg);
+        self.inbox.push((arrived, msg), placement);
+    }
+
+    /// Stamp a message with its arrival as it is drained from this shard's mesh
+    ///
+    /// A client's bundle, page of a scan or object operation is minted its attempt here, in the order its connection's
+    /// relay sent it, and a client's cancel takes as its bound every attempt minted so far. So a cancel covers exactly
+    /// the arrivals its relay read before it, whatever order the inbox's levels then take them in: a bundle it names
+    /// that waits at a lower level is still covered when its turn comes, and a retry sent after it, taken ahead of it
+    /// at a higher level, never is
+    /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)). Anything else is
+    /// stamped zero, an attempt nothing covers.
+    ///
+    /// # Arguments
+    ///
+    /// * `msg` - The message drained
+    fn arrival(&mut self, msg: &ServerMsg<D>) -> u64 {
+        match msg {
+            // a client's arrival, minted its attempt in the order its relay read it
+            ServerMsg::Client { .. } | ServerMsg::ScanFrame { .. } | ServerMsg::Object { .. } => {
+                let attempt = self.next_attempt;
+                self.next_attempt += 1;
+                attempt
+            }
+            // a client's cancel, bounded by every attempt minted before it; a peer's names its own bound
+            ServerMsg::Cancel { before: None, .. } => self.next_attempt,
+            // nothing else is covered by a cancel
+            _ => 0,
+        }
     }
 
     /// This shard's next message, by level
@@ -8244,16 +8330,20 @@ where
     /// queued, so a loop that keeps up pays a length check a message
     /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
     ///
+    /// Each comes with its arrival, the attempt or bound it was stamped with as it was drained
+    /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)).
+    ///
     /// # Errors
     ///
     /// This shard's mesh closed.
-    async fn next_message(&mut self) -> Result<(ServerMsg<D>, Option<inbox::Taken>), ServerError> {
+    async fn next_message(&mut self) -> Result<(ServerMsg<D>, Option<inbox::Taken>, u64), ServerError> {
         loop {
-            // with nothing held, wait for a message, and take one that came alone as it came
+            // with nothing held, wait for a message, and take one that came alone as it came, stamped as it is
             if self.inbox.is_empty() {
                 let msg = self.shard_local_rx.recv().await?;
                 if self.shard_local_rx.is_empty() {
-                    return Ok((msg, None));
+                    let arrived = self.arrival(&msg);
+                    return Ok((msg, None, arrived));
                 }
                 self.hold(msg);
             }
@@ -8264,10 +8354,15 @@ where
                     None => break,
                 }
             }
+            // a partition read's answer a request parked on since it was held waits at that request's level now
+            // ([Resolved #514](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+            if inbox::take_raised() {
+                self.inbox.raise(|(_, msg)| msg.load_level());
+            }
             // the highest level's head, or a lower level's whose bound is due; nothing when all that was drained was a
             // connection's opening, handled as it came, and the loop waits again
-            if let Some((msg, taken)) = self.inbox.pop(std::time::Instant::now) {
-                return Ok((msg, Some(taken)));
+            if let Some(((arrived, msg), taken)) = self.inbox.pop(std::time::Instant::now) {
+                return Ok((msg, Some(taken), arrived));
             }
         }
     }
@@ -8466,7 +8561,7 @@ where
             }
             // the next message by level: what our mesh holds is drained into the inbox and the highest level's head
             // taken, or a lower level's once its bound is due; one that came alone is taken as it came (F174)
-            let (msg, taken) = self.next_message().await?;
+            let (msg, taken, arrived) = self.next_message().await?;
             // a message taken ahead of a higher level is timed, which spaces its level's next one
             let forced_at = taken
                 .filter(|taken| taken.forced)
@@ -8531,8 +8626,7 @@ where
                     client,
                     bundle,
                     before,
-                    ..
-                } => self.handle_cancel(client, bundle, before).await,
+                } => self.handle_cancel(client, bundle, before, arrived).await,
                 // a client asked for the topology and every change to it
                 ServerMsg::Subscribe { client } => self.subscribe(client),
                 // a client sent an admin request over its connection
@@ -8570,7 +8664,7 @@ where
                     base,
                     options,
                     latency,
-                } => self.handle_client(peer, span, data, base, options, latency).await?,
+                } => self.handle_client(peer, span, data, base, options, latency, arrived).await?,
                 // route a bundle an object task built, past the front door (F80)
                 ServerMsg::Internal {
                     client,
@@ -8581,7 +8675,7 @@ where
                 } => self.handle_internal(client, span, body, options, latency).await?,
                 // answer a page of a scan a connection read, and forget one answered (F144)
                 ServerMsg::ScanFrame { client, span, page } => {
-                    self.handle_scan_frame(client, span, *page).await;
+                    self.handle_scan_frame(client, span, *page, arrived).await;
                 }
                 ServerMsg::ScanServed(served) => self.handle_scan_served(&served),
                 // start an object operation a connection read (F80)
@@ -8592,7 +8686,7 @@ where
                     data,
                     hold,
                     stream,
-                } => self.handle_object(client, span, *op, data, hold, stream).await,
+                } => self.handle_object(client, span, *op, data, hold, stream, arrived).await,
                 // handle this query from the user, reading it out of the bundle it arrived in
                 ServerMsg::Query {
                     meta,
@@ -8672,6 +8766,7 @@ where
                     generation,
                     table,
                     partitions,
+                    ..
                 } => {
                     // how many partitions the marking walks, in an attribution build (O159)
                     #[cfg(feature = "loop-profile")]

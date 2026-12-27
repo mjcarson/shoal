@@ -42,7 +42,7 @@ use tracing::{event, Level};
 use super::objects::inflight::{Throttle, WARN_EVERY};
 #[cfg(doc)]
 use super::turns::LEVEL_FORCED_AFTER;
-use super::turns::LeveledTurns;
+use super::turns::{LeveledTurns, Standing};
 use crate::shared::levels::LatencyLevel;
 
 /// How long a draw that does not fit waits for room before it is shed
@@ -340,18 +340,28 @@ impl Budget {
         // otherwise it waits its turn at its level, its place left on every way out
         let started = Instant::now();
         let turn = turns.enter(level, started);
+        // when this draw last stood neither served next nor held off by a forced draw, which its own wait counts from:
+        // a draw displaced from its turn, or held off, is never shed for the time it was
+        // ([Resolved #516 and #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+        let mut counted_from = started;
         loop {
-            let mine = turn.is_mine(Instant::now());
+            let now = Instant::now();
+            let standing = turn.standing(now);
             // the draw served next alone draws, so no draw behind it takes the room it waits for
-            if mine {
+            if standing == Standing::Served {
                 if let Some(permit) = self.take(bytes) {
                     self.waited.fetch_add(1, Ordering::Relaxed);
                     return Ok(permit);
                 }
             }
-            // the draw served next waits up to its own bound, and every other up to the draw's, giving its permits back
-            let bound = if mine { TURN_WAIT.max(wait) } else { wait };
-            if started.elapsed() >= bound || given_up() {
+            // served next or held off, its wait is not running; queued, it runs from when it last was either
+            if standing != Standing::Queued {
+                counted_from = now;
+            }
+            // the draw served next waits up to its own bound, every other up to its wait queued, giving its permits back,
+            // and none past the bound a draw served next has
+            let waited_out = now.saturating_duration_since(counted_from) >= wait;
+            if waited_out || started.elapsed() >= TURN_WAIT.max(wait) || given_up() {
                 drop(turn);
                 return Err(self.note_shed(bytes));
             }
@@ -715,6 +725,78 @@ mod tests {
                 assert!(budget.forced() >= 1, "the Bulk draw was never forced");
                 feeder.await;
                 assert_eq!(budget.shed(), 0);
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+    /// A Bulk draw served next past its wait and then displaced from its turn by a Standard draw waits its wait again
+    /// from then, never shed the moment it is displaced, and is served once its room is given back
+    /// ([Resolved #516](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    #[test]
+    fn a_draw_displaced_from_its_turn_waits_its_wait_again() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // a bound past the test's run, so nothing is forced
+                let budget = Budget::in_turn_forced_after("a test's budget", 2 << 20, Duration::from_secs(3600));
+                let held = budget.try_draw(LatencyLevel::Bulk, 2 << 20).expect("fits");
+                // a Bulk draw waits, served next, past its wait
+                let bulk = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Bulk, 1 << 20, DRAW_WAIT).await })
+                };
+                glommio::timer::sleep(DRAW_WAIT + Duration::from_millis(50)).await;
+                assert_eq!(budget.waiting(), 1, "the Bulk draw served next was shed at its wait");
+                // a Standard draw displaces it from its turn
+                let standard = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Standard, 1 << 20, DRAW_WAIT).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                assert_eq!((budget.waiting(), budget.shed()), (2, 0), "the displaced Bulk draw was shed");
+                // the room given back, the Standard draw is served, then the Bulk one
+                drop(held);
+                let standard = standard.await.expect("the Standard draw was served");
+                let bulk = bulk.await.expect("the displaced Bulk draw was served");
+                assert_eq!((standard.bytes(), bulk.bytes()), (1 << 20, 1 << 20));
+                assert_eq!(budget.shed(), 0);
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A Critical draw held off by a forced Bulk draw with no room is not shed for the time it was held off: the forced
+    /// draw holds it off for its hold at most, and the Critical draw is served
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    #[test]
+    fn a_draw_held_off_by_a_forced_draw_is_not_shed() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                let budget = Budget::in_turn_forced_after("a test's budget", 10 << 20, Duration::from_millis(10));
+                // six of ten held, and a Bulk draw of six waiting, which no room will ever be given back for
+                let held = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
+                let bulk = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Bulk, 6 << 20, TURN_WAIT).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+                // Standard takes pass it over, a run of them past its bound, so it is forced
+                let started = Instant::now();
+                while budget.forced() == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(1), "the Bulk draw was never forced");
+                    drop(budget.try_draw(LatencyLevel::Standard, 1));
+                    glommio::timer::sleep(Duration::from_millis(2)).await;
+                }
+                // a Critical draw that does not wait is refused, and one that waits its wait is not shed
+                assert!(budget.try_draw(LatencyLevel::Critical, 1 << 20).is_none());
+                let asked = Instant::now();
+                let critical = budget.draw(LatencyLevel::Critical, 1 << 20, DRAW_WAIT).await;
+                assert!(critical.is_ok(), "the Critical draw was shed after {:?} held off", asked.elapsed());
+                drop(critical);
+                // the Bulk draw still waits, and is served once its room is given back
+                drop(held);
+                assert!(bulk.await.is_ok(), "the Bulk draw was shed");
             })
             .expect("an executor")
             .join()

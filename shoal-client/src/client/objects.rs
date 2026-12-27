@@ -262,7 +262,9 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
     /// ```
     #[must_use]
     pub fn list(&self) -> ScanBuilder<'a, S, ListedObject> {
-        self.client.listing(self.bucket)
+        // at the handle's level, if it named one, as its every operation asks
+        // ([Resolved #532](../../../../docs/src/appendix/resolved/m40-review-edges.md))
+        self.client.listing(self.bucket).latency_of(self.latency)
     }
 
     /// Go on with a listing of the bucket from a checkpoint another run of it took (F159)

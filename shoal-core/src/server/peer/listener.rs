@@ -597,9 +597,8 @@ async fn peer_rx_relay<S: ShoalDatabase>(
             let msg = ServerMsg::Cancel {
                 client: conn,
                 bundle: Uuid::from_bytes(body.bundle),
+                // its bound is the attempts it names
                 before: Some(body.before),
-                // its bound is the attempts it names, so where it waits covers nothing more (F174)
-                behind: None,
             };
             if ctx.node_local_tx.send(msg).await.is_err() {
                 return Ok(());

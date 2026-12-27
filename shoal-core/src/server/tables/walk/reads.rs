@@ -1263,7 +1263,11 @@ impl PendingWalk {
         });
         self.reads.slots = slots;
         self.reads.answers = Some(answered);
-        self.reads.reader = Some(glommio::spawn_local(reader));
+        // at the I/O priority its page's task runs at, which a spawned task never takes by itself, so a Standard or
+        // Critical page's partition reads never carry the scan queue's Bulk priority
+        // ([Resolved #520](../../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+        let priority = glommio::executor().io_priority();
+        self.reads.reader = Some(glommio::spawn_local(glommio::io::with_io_priority(priority, reader)));
         Ok(Ok(()))
     }
 }
@@ -1660,6 +1664,9 @@ async fn read_one(
     // reads once they are drawn and paced
     faults::stretch_page_poll(faults::PagePoll::Reader);
     faults::wait_page_reads(map.table_name()).await;
+    // what priority its reads carry, for a test of a page's level (Resolved #520)
+    #[cfg(test)]
+    tests::READ_PRIORITIES.with(|seen| seen.borrow_mut().push(glommio::executor().io_priority()));
     // what the read takes of its device, which its place among the device's scan reads counts and teaches it
     let bytes = issue.bytes(&entries, map.read_alignment());
     match issue {
@@ -1770,10 +1777,19 @@ async fn read_one(
 #[cfg(test)]
 mod tests {
     use super::{run_ranges, ArchiveEntry, READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
+    use crate::server::level_queues::{at_level, io_priority};
+    use crate::shared::levels::LatencyLevel;
+    use glommio::io::IoPriority;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The I/O priority each of a page's reads ran at, on this thread (Resolved #520)
+        pub(super) static READ_PRIORITIES: RefCell<Vec<IoPriority>> = const { RefCell::new(Vec::new()) };
+    }
     use crate::server::budget::Budget;
     use crate::server::errors::ShoalError;
     use crate::server::faults;
-    use crate::server::scans::{PagePace, TablePace};
+    use crate::server::scans::{PagePace, ReadAt, TablePace};
     use crate::server::steps::Steps;
     use crate::server::tables::storage::fs::conf::{
         FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
@@ -2169,6 +2185,98 @@ mod tests {
         let budget = Budget::new("a test's scan budget", 64 << 20);
         let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
         (budget, device)
+    }
+
+    /// A Critical page's reads of a map on another device than its archives take nothing of the maps' device's pace,
+    /// as its reads of its archives take nothing of theirs, where a Bulk page's take every byte they read
+    /// ([Resolved #519](../../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+    #[test]
+    fn a_critical_pages_map_reads_take_nothing_of_the_maps_device() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // 3,000 records, their entries committed into a run of the map
+            let records: Vec<(Option<u64>, usize)> = (1..=3_000u64).map(|key| (Some(key * 10), 64)).collect();
+            write(&map, &records, 1).await;
+            map.commit().await.unwrap();
+            // the map on a device of its own, another than the archives' device 0
+            let maps = Arc::new(TablePace::new(1, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            map.set_maps_pace(maps.clone());
+            let taken = || maps.idle_bytes() + maps.trickled_bytes();
+            // a scan's page over every key, each resident with no live row, so it reads its map and no record
+            let page_over = || {
+                let bounds = WalkBounds {
+                    tablet: 0,
+                    start: 0,
+                    high: u64::MAX,
+                    limit: 1000,
+                    max_bytes: 1 << 20,
+                    plan: true,
+                    cut: false,
+                    resume: None,
+                    fields: false,
+                    keys: None,
+                    read_on: ReadOn::driver(),
+                    counts: false,
+                    spec: None,
+                };
+                let resident: VecDeque<(u64, Captured)> =
+                    (1..=3_000u64).map(|key| (key * 10, Captured::Shadow)).collect();
+                let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, u64::MAX, u64::MAX, None));
+                PendingWalk::new(bounds, u64::MAX, resident, archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
+            };
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            // a Critical page reads its map and takes nothing of the maps' device
+            let critical = ReadAt {
+                level: LatencyLevel::Critical,
+                slot: 0,
+            };
+            let draws = PageDraws::new(budget.clone(), LatencyLevel::Critical, 0, 0);
+            let page = page_over()
+                .finish(Steps::yielding(), Some(draws), Some(PagePace::new(device.clone()).at(critical)))
+                .await
+                .expect("a Critical page");
+            assert!(page.map_bytes > 0, "the Critical page read nothing of its map");
+            assert_eq!(taken(), 0, "a Critical page's map reads were paced as Bulk's");
+            drop(page);
+            // a Bulk page takes every byte of its map reads from the maps' device
+            let draws = PageDraws::new(budget.clone(), LatencyLevel::Bulk, 0, 0);
+            let page = page_over()
+                .finish(Steps::yielding(), Some(draws), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a Bulk page");
+            assert!(page.map_bytes > 0, "the Bulk page read nothing of its map");
+            assert_eq!(taken(), page.map_bytes, "a Bulk page's map reads were not paced by their device");
+            drop(page);
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A Critical page's partition reads carry Critical's I/O priority, the read wave's task taking its page's, never
+    /// the queue's it is spawned in ([Resolved #520](../../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+    #[test]
+    fn a_pages_reads_carry_its_levels_io_priority() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            write_jobs(&map).await;
+            let (budget, device) = roomy();
+            READ_PRIORITIES.with(|seen| seen.borrow_mut().clear());
+            // the page's task at Critical's priority, as a Critical page's walk runs
+            let mut store = KeptRecords::default();
+            at_level(LatencyLevel::Critical, walk_kept(&map, 0, 1000, &mut store, &budget, &device))
+                .await
+                .expect("a walk");
+            let seen = READ_PRIORITIES.with(|seen| std::mem::take(&mut *seen.borrow_mut()));
+            assert!(!seen.is_empty(), "the walk read nothing");
+            assert!(
+                seen.iter().all(|priority| *priority == io_priority(LatencyLevel::Critical)),
+                "a Critical page's reads ran at {seen:?}"
+            );
+        });
     }
 
     /// A wave reads on only through the tails of the runs it makes already, issuing as many reads as it

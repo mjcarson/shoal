@@ -123,6 +123,12 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - ~~**`shoal-bench` and `shoaladm bench` name no level** (m40-bench).~~ Since [F180](bench-latency-levels.md)
   `shoaladm bench` runs an arm, its scan event and its paced stream at a level. **`shoal-bench` names none.**
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
+- **Standard on a whole scan, a listing or an aggregate takes no grant**, though each one's default is Bulk and Standard
+  escapes every Bulk limit ([item 537](../appendix/known-issues.md), its question Q64).
+- **Below wire 30 a grant naming `critical` beside another privilege commits the rest** and answers `Applied`, saying
+  nothing of what it held out ([item 540](../appendix/known-issues.md)).
+- ~~**A listing through a handle at a level lists at its default.**~~ An object handle's level reaches its listing since
+  [Resolved #532](../appendix/resolved/m40-review-edges.md), and SHQL's completion offers `AT` once (#533).
 
 ## Invariants to uphold
 

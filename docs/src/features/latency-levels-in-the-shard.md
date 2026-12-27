@@ -48,13 +48,20 @@ Three choices were made with the user on 2026-12-25:
     `QueryMetadata::latency`: `Query`, `Released`, `Gathered`, `Proposed` and `ReadReady`. So does a partition
     read's answer (`Partition`, `PartitionLoadFailed`).
   - **Everything else is Standard,** in the order it came. That includes a client's `Subscribe` and `Admin`, the
-    housekeeping, a scan's calls between shards, `Internal`, and the test hooks `Hold` and `Busy`.
-- **Fences.** A client's `Cancel` bounds by its connection's next attempt, and `ClientGone` drops the connection's
-  principal, so a bundle handled after it would be judged unrestricted. Each must follow every message its connection
-  sent before it.
+    housekeeping, a scan's calls between shards, `Internal`, and the test hooks `Hold` and `Busy`. Since
+    [Resolved #528](../appendix/resolved/level-figures-attributed.md) each waits *beside* Standard (`Placement::Beside`)
+    and is counted at no level. The log's completions (`DataFlushed`, `WalSealed`, `SegmentCompacted`,
+    `CheckpointWritten`) wait at System since [Resolved #515](../appendix/resolved/waits-raised-to-their-waiters.md),
+    and a landed read's `MarkEvictable` is a fence behind the lowest level it released since #546.
+- **Fences.** ~~A client's `Cancel` bounds by its connection's next attempt, and~~ `ClientGone` drops the connection's
+  principal, so a bundle handled after it would be judged unrestricted. ~~Each~~ It must follow every message its
+  connection sent before it.
   - The read relay sends through `RelayTx`, which keeps the lowest level any message it sent waits at (`Lowest`).
-  - A cancel waits at that level, as a fence: behind that level's older messages, and taken only once no older
-    message waits at a higher level.
+  - ~~A cancel waits at that level, as a fence: behind that level's older messages, and taken only once no older
+    message waits at a higher level.~~ A client's cancel is no fence since
+    [Resolved #511 and #512](../appendix/resolved/cancel-bounded-at-arrival.md): every arrival it may cover is minted
+    its attempt as the shard drains it, the cancel takes its bound then, and it waits at System. A fence let a retry
+    sent after it at a higher level be minted below its bound, and kept it behind every connection's Bulk backlog.
   - The connection's `ClientGone` waits behind the lowest level its relay used. A peer lane's waits behind Bulk.
 - **A connection's opening is never held.** `NewClient` is handled the moment it is drained. A lower level's forced
   turn could otherwise take one of the connection's bundles ahead of it, and that bundle would be judged by no grant.
@@ -147,17 +154,23 @@ Three choices were made with the user on 2026-12-25:
   `Walked` and `EncodeStep`). Only the page's own `ScanFrame` takes its level. A scan's steps stay in the scan queue,
   since they need that queue's goal to yield.
 - **A large partition's decode step** (the loader's `Decode`) runs at Standard, whatever its read's level.
-- **A get parked on a load already in flight waits for that load** at the level the load was started with.
+- ~~**A get parked on a load already in flight waits for that load** at the level the load was started with.~~ Since
+  [Resolved #513 and #514](../appendix/resolved/waits-raised-to-their-waiters.md) a load's answer waits at the highest
+  level parked on it, System for an apply; its read's I/O keeps the priority it was issued at.
 - **A group's replication and apply run where they did.** A Critical write's proposal waits at Critical, but its
   replication and apply are System and run in their groups' own tasks.
-- **A revoked `critical` grant does not move an open connection's relays,** judged once at the handshake. Each
-  bundle is still judged query by query.
-- **A forward's answers come back to its origin as peer frames, at System.**
+- **A revoked `critical` grant does not move an open connection's relays,** judged once at the handshake, by
+  principal and not by table, and a grant made since is half seen until the connection is recycled
+  ([item 538](../appendix/known-issues.md)). Each bundle is still judged query by query.
+- **A forward's answers come back to its origin as peer frames, at System**, whatever level its client named
+  ([item 545](../appendix/known-issues.md)).
+- **A Critical write on a standalone node is answered after its loop's queue** ([item 547](../appendix/known-issues.md)):
+  its log's write is a task the loop runs only once it suspends, which it never does while a message is held.
 - ~~**`Internal` waits as Standard,** and an object operation's tasks are m40-objects'.~~ Since [F179](latency-levels-in-the-object-store.md) an
   `Internal` bundle carries its object operation's level and waits at it, and the operation's task is spawned into its
   level's queue. A background driver's bundles still go at Standard.
 - ~~**A Critical read's completion lands on glommio's main ring.** The latency ring is m40-latency-ring's.~~ Since
-  [F181](features/latency-levels-latency-ring.md) a read in Critical's queue completes on the latency ring, and ends the running poll at once.
+  [F181](latency-levels-latency-ring.md) a read in Critical's queue completes on the latency ring, and ends the running poll at once.
 - **Two connections a node carry a client's Critical bundles** by default. A burst wider than their writes shares them.
 
 ## Invariants to uphold
@@ -206,7 +219,7 @@ Three choices were made with the user on 2026-12-25:
   - for its frame's readiness, reaped on the main ring only after the busy queue's preempt timer;
   - for one more of the busy queue's polls at each wake of Critical's queue;
   - for its read's completion, on the main ring too, which is `m40-latency-ring`'s, ~~to come~~ taken since
-    [F181](features/latency-levels-latency-ring.md): on the latency ring a Critical get's p99 beside saturation is 619 µs [594, 646], 0.602 of the control.
+    [F181](latency-levels-latency-ring.md): on the latency ring a Critical get's p99 beside saturation is 619 µs [594, 646], 0.602 of the control.
 
   The change to the first two is O253, filed with these figures and brought to the user, as decided before the runs.
 - **What it costs Standard.** Standard's rate beside the Critical gets was 0.986 [0.972, 0.994] of the control's,
@@ -220,7 +233,7 @@ Three choices were made with the user on 2026-12-25:
 | `the_highest_level_is_taken_first_and_each_in_order` | `shoal-core/src/server/shard/inbox.rs` | Messages are taken in arrival order, or out of order within a level |
 | `a_lower_level_is_taken_within_its_bound_under_a_steady_higher_one` | `shoal-core/src/server/shard/inbox.rs` | A lower level starves under a steady higher one, or is taken before its bound |
 | `each_lower_level_keeps_its_own_bound` | `shoal-core/src/server/shard/inbox.rs` | Standard's forced turn resets Bulk's clock, or the reverse |
-| `a_fence_follows_every_older_message` | `shoal-core/src/server/shard/inbox.rs` | A cancel or a connection's end is taken ahead of a message its connection sent before it |
+| `a_fence_follows_every_older_message` | `shoal-core/src/server/shard/inbox.rs` | A ~~cancel or a~~ connection's end is taken ahead of a message its connection sent before it |
 | `a_connections_fences_wait_behind_the_lowest_level_it_used` | `shoal-core/src/server/shard/inbox.rs` | A connection's fences wait at the wrong level |
 | `what_the_inbox_holds_is_counted_where_every_shard_reads_it` | `shoal-core/src/server/shard/inbox.rs` | The admission bound misses what the inbox holds |
 | `a_loop_of_one_level_reads_no_clock` | `shoal-core/src/server/shard/inbox.rs` | A loop of one level reads the clock a message |

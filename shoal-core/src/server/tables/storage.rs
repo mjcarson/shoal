@@ -28,7 +28,7 @@ use crate::server::messages::{QueryMetadata, ServerMsg};
 use crate::server::replication::{ArchivedCut, IntegrityStats};
 use crate::server::stage_profile::{StageDurability, StageStamps};
 use crate::server::{Conf, ServerError};
-use crate::shared::levels::LatencyLevel;
+use crate::server::shard::inbox::LoadLevel;
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
 use crate::tables::partitions::{CheckedRecord, MaybeLoaded, PartitionSupport};
@@ -1129,9 +1129,11 @@ pub enum LoaderMsg<N: TableNameSupport> {
         /// in place
         /// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
         merge: bool,
-        /// The level of the query that asked for the read, whose task queue the read runs in and whose inbox level
-        /// its outcome waits at ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
-        latency: LatencyLevel,
+        /// The level of the query that asked for the read, whose task queue the read runs in, and the level its
+        /// outcome waits at in the inbox, which every query parking on the read raises to its own
+        /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md),
+        /// [Resolved #513 and #514](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+        level: LoadLevel,
     },
     /// A request to decode a partition its table holds in place in pieces, a step each, for a write that would
     /// otherwise deserialize every piece in one call on the shard's loop: the pieces are the table's own buffers,
@@ -1146,6 +1148,8 @@ pub enum LoaderMsg<N: TableNameSupport> {
         span: Span,
         /// Every piece the table holds, in sort order, each as its validation found it
         pieces: Vec<CheckedRecord>,
+        /// The level the decoded copy waits at in the inbox, raised as a read's is (Resolved #513 and #514)
+        level: LoadLevel,
     },
     /// Shutdown this loader
     Shutdown,
@@ -1411,8 +1415,9 @@ pub trait StorageSupport: Sized {
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query asking for this read, which the read hangs off
     /// * `merge` - Whether the read is for a merge under rows the table holds over the archive (O201)
-    /// * `latency` - The level of the query asking for this read, whose task queue the read runs in
-    ///   ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    /// * `level` - The level of the query asking for this read, whose task queue the read runs in, and the level its
+    ///   answer waits at, raised by whatever parks on it
+    ///   ([F174](../../../docs/src/features/latency-levels-in-the-shard.md), Resolved #513 and #514)
     /// * `loader_tx` - The channel to send load requests on
     #[allow(async_fn_in_trait)]
     async fn load_partition<N: TableNameSupport>(
@@ -1421,7 +1426,7 @@ pub trait StorageSupport: Sized {
         partition_id: u64,
         span: &Span,
         merge: bool,
-        latency: LatencyLevel,
+        level: LoadLevel,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError>;
 
@@ -1438,6 +1443,7 @@ pub trait StorageSupport: Sized {
     /// * `partition_id` - The partition
     /// * `span` - The span of the write asking for the decode, which the decode hangs off
     /// * `pieces` - Every piece the table holds, as its validation found it
+    /// * `level` - The level the decoded copy waits at, raised by whatever parks on it (Resolved #513 and #514)
     /// * `loader_tx` - The channel to send the request on
     #[allow(async_fn_in_trait)]
     async fn decode_resident<N: TableNameSupport>(
@@ -1446,6 +1452,7 @@ pub trait StorageSupport: Sized {
         _partition_id: u64,
         _span: &Span,
         _pieces: Vec<CheckedRecord>,
+        _level: LoadLevel,
         _loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // nothing to decode with, so the table decodes them itself

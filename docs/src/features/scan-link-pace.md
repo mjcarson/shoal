@@ -51,29 +51,30 @@ from the interface each connection leaves by.
 - **A connection writing a scan's answer is paced to its part of its link's rate**, by its own
   write relay (`ConnPace`, in `write_replies`). Since F177 only a Bulk scan's answer paces it, and its packets
   carry `TC_PRIO_BULK` while it is paced; a Standard or Critical scan's frame is another stream's.
-  - Before each frame of a scan's answer, its opener or a data frame, the relay reads its link's
-    rate shared out among the connections now writing a scan's answer there (`LinkPace::rate_each`,
-    one atomic load).
+  - Before each frame of a ~~scan's~~ Bulk scan's answer (since F177), its opener or a data frame, the relay reads its
+    link's rate shared out among the connections now writing a ~~scan's~~ Bulk scan's answer there
+    (`LinkPace::rate_each`, one atomic load).
   - The relay asks the kernel only when that part changed, through `SO_MAX_PACING_RATE`. The kernel
     spaces the connection's packets at no more than that rate, with TCP's own pacing where the
     queueing discipline does none.
   - On a connection's first paced frame, its unsent bytes in the kernel are bounded to a data frame,
     `SCAN_DATA_FRAME_BYTES` (`TCP_NOTSENT_LOWAT`). The rest of its answers wait in the outbox, on
     the scan budget's draw.
-- **A connection counts on its link while it owes a scan's answer.** A guard (`Streaming`) is taken
-  at its first scan frame. It is dropped once its outbox holds no scan stream, after a frame is
-  written or a cancel took answers back, and when its relay ends.
-- **Another stream's frame lets the socket go** once the connection owes no scan's answer: its pace
-  becomes none and its unsent bound the host's again.
+- **A connection counts on its link while it owes a ~~scan's~~ Bulk scan's answer** (since F177, `scans_owed`). A
+  guard (`Streaming`) is taken at its first ~~scan~~ Bulk scan frame. It is dropped once its outbox holds no ~~scan~~
+  Bulk scan stream, after a frame is written or a cancel took answers back, and when its relay ends.
+- **Another stream's frame lets the socket go** once the connection owes no ~~scan's~~ Bulk scan's answer: its pace
+  becomes none and its unsent bound the host's again. Since F177 a Standard or Critical scan's frame is such a
+  frame (`ConnPace::before_other_frame`).
   - That stream may be an object's or a long table answer's.
   - A whole frame asks nothing.
-  - So a connection that carries both kinds is paced only while a scan streams on it.
+  - So a connection that carries both kinds is paced only while a ~~scan~~ Bulk scan streams on it.
 - **A client's scans ride connections of their own** (~~`Shoal::scan_pool`~~ `Shoal::scan_pools`, a Bulk page's
   apart from a Standard or Critical page's since F177): as many as are set apart for long streams, and apart from
   them. So a client's object answers are never on a connection its node paces.
 - **A node's figures carry its links' paces**, in `ScanFigures`:
   - `link_rate`: the largest rate of a link that paced a connection;
-  - `link_streaming`: the connections writing a scan's answer now;
+  - `link_streaming`: the connections writing a ~~scan's~~ Bulk scan's answer now (F177);
   - `link_paced`: the connections paced since the start;
   - `link_rates_set`: the times a pace was set.
 
@@ -172,14 +173,14 @@ the scans get a pool of their own.
   flow of the same rate with no Shoal in it costs as much, and W7's read clause is judged against that flow.
 - **Only a client's scan answers are paced**, ~~every level's~~ a Bulk scan's alone since F177. A driver's walk over
   the peer lanes, an operator's walk on the admin verb, and an object read are not.
-- **A connection that carries an object and a scan at once** paces the object while the scan streams.
+- **A connection that carries an object and a ~~scan~~ Bulk scan at once** paces the object while the scan streams.
   A client of this build never does.
 
 ## Invariants to uphold
 
 - **Only a connection's own write relay sets its socket's pace**, and never a descriptor another
   task may have closed.
-- **A connection counts on its link through a guard dropped when it owes no scan's answer**, never
+- **A connection counts on its link through a guard dropped when it owes no ~~scan's~~ Bulk scan's answer** (F177), never
   through a pair of calls: its relay's end must uncount it.
 - **The pace is set before every frame of a ~~scan's~~ Bulk scan's answer** (F177), the opener included, and **the
   kernel is asked only when the connection's part changed**.

@@ -639,6 +639,16 @@ async fn a_critical_object_or_listing_needs_its_grant() -> Result<(), TestError>
         }
         other => panic!("a listing at critical was not refused: {:?}", other.map(|object| object.map(|object| object.path))),
     }
+    // and its listing through its handle at Critical, which lists at the handle's level as its every operation asks
+    // ([Resolved #532](../../docs/src/appendix/resolved/m40-review-edges.md))
+    let mut listing = critical.list().start().await?;
+    match listing.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => assert_eq!(code, ErrorCode::Unauthorized, "{msg}"),
+        other => panic!(
+            "a listing through a handle at critical was not refused: {:?}",
+            other.map(|object| object.map(|object| object.path))
+        ),
+    }
     // at Standard and Bulk the owner gets and lists as before
     for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
         assert_eq!(owner.bucket::<Posters>().latency(level).get("paged/1").await?.1, bytes(100, 1));

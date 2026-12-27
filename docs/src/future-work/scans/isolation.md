@@ -116,7 +116,7 @@ checksummed, encoded and written: on the table shards, steps of 64 KiB under a 1
 goal held the reference cell under its line at 100 MiB/s and moved its p99 1.51 times at 500 MiB/s,
 while the same work on a core of its own cost nothing measurable at 500
 ([X9](../../object-storage/table-latency.md)). So **the default ceiling is near 100 MiB/s ~~a node~~
-a device**, since F119, on the shards, and a scan at a device's full speed would need cores of its
+a device**, since F119, on the shards (a rotational device's alone since F175), and a scan at a device's full speed would need cores of its
 own. [X18](table-reads-paced.md) (2026-10-30) found that too high for the cell beside it on the lab's
 SSDs: only 32 MiB a second a device held the cell's insert p99, no pace tried held its read p99, and
 the cell's tails grew with the ceiling; ~~what the default becomes is M23's plan's to decide~~
@@ -165,9 +165,12 @@ into a table, so its budget is the whole of what it costs a node's memory, and a
 
 ### Device
 
-*Since 2026-11-22 [W43](latency-levels.md) proposes, with the user, that a scan's pace give way: a request names its
+*Since 2026-11-22 [W43](latency-levels.md) ~~proposes~~ proposed, with the user, that a scan's pace give way: a request names its
 latency level, and a scan at the lowest takes everything its devices and links leave idle, held to a floor only while a
-higher level uses them. Not built; what follows is the design as built.*
+higher level uses them. ~~Not built; what follows is the design as built.~~ Built by M40 at a device, as a gate by level
+([F175](../../features/latency-levels-at-a-device.md)); at a link X43 kept F147's share for Bulk instead, and since
+[F177](../../features/latency-levels-at-a-link.md) it paces a Bulk scan's answers alone. What follows is W7's design as F119, F128 and F147 built it, each
+change M40 made said where it falls.*
 
 **A scan reads a device in its idle time, under a ceiling, with a trickle.** A run of archive is
 issued only while its shard has no foreground partition read in flight, and draws its bytes from a
@@ -187,16 +190,19 @@ EVO's; in runs of twelve records it is about 8,400.
 scan reads costs a 970 EVO 2.3 ms, europa's Optane 0.65 ms and a disk about 125 ms, so a ceiling in
 bytes is a different share of each device's time, and W7's pace wants one in device time. Since
 [F128](../../features/device-time-pace.md) it has one: each device's scans take their device time from a share of its busy
-time a second (`scans.device_time`, 75 ms), at what their own reads have shown a byte costs, the
-byte ceiling still bounding them, and at most `scans.device_reads` (~~four~~ sixteen since [O146](../../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) scan reads of a node are in
-flight on a device at once.
+time a second (~~`scans.device_time`~~ `levels.bulk.device_time` since [F175](../../features/latency-levels-at-a-device.md), 75 ms), at what their own reads have shown a byte costs, the
+byte ceiling still bounding them, and at most ~~`scans.device_reads`~~ `levels.bulk.depth` (~~four~~ sixteen since [O146](../../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) scan reads of a node are in
+flight on a device at once. Since F175 that pace is a Bulk scan's on a rotational device alone. A solid state device
+has no byte ceiling and no trickle: its gate lets a Bulk scan read up to its depth paced by nothing while no Standard
+or Critical I/O was in flight on it within `levels.bulk.hold` (5 ms), and holds it to the share otherwise. A Standard
+or Critical scan, an ordered one by default, is never held at its device.
 
 Since [F119](../../features/scan-pacing.md) a scan's page reads so, ~~a record at a time~~ since
 [F125](../../features/page-reads-in-runs.md) in runs several in flight, each paced before it is issued, with one change
 to the rule above: **the idle check is the device's**, no shard on it with a foreground read in flight,
 since shards whose archives share a device share its queue, and a scan on one would queue a get's read
 on another. Every scan byte draws the ceiling, a trickled one too, and each bucket holds a tenth of a
-second's worth.
+second's worth; since F175 every Bulk byte of a rotational device.
 
 A table's archives share a device with its WAL, so a scan's reads queue beside a commit's flush. The
 idle check sees foreground reads, not flushes; the ceiling is what bounds the scan's share of the
@@ -205,7 +211,9 @@ it as well as the read p99. ~~X18 measures~~ X18 measured it (2026-10-30): besid
 check never engaged, a scan reading the same bytes a second whatever its trickle, so the ceiling
 alone set the cell's tails, and a scan's reads in flight a page looked to matter at a pace, two
 against sixteen moving the read p99 less in every pair's medians, the ranges overlapping
-([its record](table-reads-paced.md#what-it-says-for-the-design)).
+([its record](table-reads-paced.md#what-it-says-for-the-design)). Since F175 a solid state device's gate counts a
+WAL's batches and syncs as Standard I/O, so a writing foreground shuts it to Bulk; a rotational device's trickle still
+binds beside a read alone.
 
 ```mermaid
 flowchart TB
@@ -245,7 +253,11 @@ cannot take every shard's class, is a later addition that changes no frame. ✅ 
 contend for it, a lone tenant keeping all of it, and since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)
 among one principal's scans by the same rule, a scan's turn held only once it asked again since it was shed
 ([Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)), and one principal's answers waiting to be written hold at most
-half the node's scan budget, each shed by name.
+half the node's scan budget, each shed by name. Since [F178](../../features/latency-levels-places-and-budget.md) each
+latency level has places, a queue and a fair share of its own, so a Bulk export never takes a Standard page's place;
+the budget's half is still one a principal across its levels ([item 542](../../appendix/known-issues.md)), and naming
+Standard on a whole scan takes no grant ([item 537](../../appendix/known-issues.md)). A shard's bounds on its bundles
+read no level ([todos](../../appendix/todos.md#a-shards-admission-of-bundles-by-level)).
 
 ### Network
 
@@ -263,8 +275,8 @@ half the node's scan budget, each shed by name.
   Since [F147](../../features/scan-link-pace.md) a client keeps its scans on connections of their own,
   apart from those that carry its objects.
 - **A scan's answers take a share of their link**, since [F147](../../features/scan-link-pace.md)
-  (2026-11-13). A node reads each interface's speed at its start, and every connection writing a
-  scan's answer is paced by the kernel to its part of `scans.link_share` of the link it leaves by,
+  (2026-11-13), and since [F177](../../features/latency-levels-at-a-link.md) a Bulk scan's alone. A node reads each interface's speed at its start, and every connection writing a
+  ~~scan's~~ Bulk scan's answer is paced by the kernel to its part of ~~`scans.link_share`~~ `levels.bulk.link_share` (since F175) of the link it leaves by,
   shared out among the connections streaming one there, with at most a data frame of each unsent in
   the kernel. Loopback is never paced, nor a client on the node's own host
   ([Resolved #423](../../appendix/resolved/own-host-scans-unpaced.md)). It is the link's twin of the device's share: the device's
@@ -317,7 +329,8 @@ follower still shares a core with leaders. The scan class is on every shard for 
 A scan holds nothing between pages, so **compaction never waits for a scan**: an archive removed
 under a page is a record that moved, read where the map says it is now. Eviction is untouched,
 since a scan makes nothing resident. A scan never appends to a log. What a scan shares with the WAL
-is a device, which the ceiling bounds.
+is a device, which the ceiling bounds; since [F175](../../features/latency-levels-at-a-device.md) a rotational
+device's ceiling, while on a solid state device every WAL sync shuts the gate to Bulk for its hold.
 
 ### What an operator sets
 
@@ -326,11 +339,12 @@ is a device, which the ceiling bounds.
 | `scans.enabled` | Whether this node answers clients' scans at all; its drivers' walks go on either way | On; ✅ built by [F116](../../features/scan-admission.md) |
 | ~~`scans.memory`~~ `resources.scan_memory` | The scan budget, carved out of `node_memory` beside `object_memory`; in `resources` since [F118](../../features/scan-budget.md), where the rows' budget is carved | ~~Set by X16~~ ~~Four mebibytes a shard until [X16](spikes.md#x16-the-walk-beside-the-foreground) sets it~~ Eight mebibytes a shard since [F125](../../features/page-reads-in-runs.md), whose pages hold their reads beside the partitions folded from them, and never under the largest row the node admits and its slack since [F135](../../features/scan-budget-floor.md); ✅ built by F118 |
 | `scans.pages_in_flight` | Client scan pages a shard reads at once | 2; ✅ built by [F116](../../features/scan-admission.md) |
-| `scans.ceiling` | Bytes a second a device gives every shard's scans together | ~~Near 100 MiB/s a node, set by [X18](spikes.md#x18-table-reads-paced-by-idle-time)~~ 100 MiB a second a device ~~until X18 sets it~~ ~~until M23's plan sets it from [X18's record](table-reads-paced.md), which found about 32 MiB the pace that held the cell's insert p99 on the lab's SSDs~~, kept as the bound under `scans.device_time` by M23's plan; ✅ built by [F119](../../features/scan-pacing.md) |
-| `scans.trickle` | Bytes a second a scan reads even while ~~its shard is never idle~~ any shard has a foreground read in flight on its device | ~~Set by X18~~ 2 MiB a second ~~until X18 sets it~~, which X18 found never engaged beside a warm foreground; ✅ built by F119 |
-| `scans.device_time` | A device's busy time a second every shard's scans take of it together, at what their own reads have shown a byte costs | 75 ms a second, by M23's plan from [X18's record](table-reads-paced.md): about 32 MiB a second of a 970 EVO, the pace that held the cell's insert p99; ✅ built by [F128](../../features/device-time-pace.md) |
-| `scans.device_reads` | Scan reads in flight on a device at once, every shard's together | ~~4~~ 16; ✅ built by F128, sixteen since O146, never under four since O155 |
+| ~~`scans.ceiling`~~ `levels.bulk.disk.ceiling` since [F175](../../features/latency-levels-at-a-device.md), a rotational device's alone, the old key refusing a node's start | Bytes a second a device gives every shard's ~~scans~~ Bulk scans together | ~~Near 100 MiB/s a node, set by [X18](spikes.md#x18-table-reads-paced-by-idle-time)~~ 100 MiB a second a device ~~until X18 sets it~~ ~~until M23's plan sets it from [X18's record](table-reads-paced.md), which found about 32 MiB the pace that held the cell's insert p99 on the lab's SSDs~~, kept as the bound under ~~`scans.device_time`~~ `levels.bulk.device_time` by M23's plan; ✅ built by [F119](../../features/scan-pacing.md); a solid state device has none since F175 |
+| ~~`scans.trickle`~~ `levels.bulk.disk.trickle` since F175, a rotational device's alone | Bytes a second a ~~scan~~ Bulk scan reads even while ~~its shard is never idle~~ any shard has a foreground read in flight on its device | ~~Set by X18~~ 2 MiB a second ~~until X18 sets it~~, which X18 found never engaged beside a warm foreground; ✅ built by F119 |
+| ~~`scans.device_time`~~ `levels.bulk.device_time` since F175 | A device's busy time a second every shard's ~~scans~~ Bulk scans take of it together, at what their own reads have shown a byte costs; since F175 a solid state device's floor while its gate is shut, and since [F179](../../features/latency-levels-in-the-object-store.md) the object store's Bulk pieces' too | 75 ms a second, by M23's plan from [X18's record](table-reads-paced.md): about 32 MiB a second of a 970 EVO, the pace that held the cell's insert p99; ✅ built by [F128](../../features/device-time-pace.md) |
+| ~~`scans.device_reads`~~ `levels.bulk.depth` since F175 | ~~Scan~~ Bulk scan reads in flight on a device at once, every shard's together | ~~4~~ 16; ✅ built by F128, sixteen since O146, never under four since O155 |
 | ~~`scans.link_share`~~ `levels.bulk.link_share` since [F175](../../features/latency-levels-at-a-device.md) | The share of each link's speed every scan answer leaving by it takes together, ~~every level's~~ a Bulk scan's alone since [F177](../../features/latency-levels-at-a-link.md), paced by the kernel on each connection writing one; `null` for none ~~25%, provisional until the lab's sweep~~ 25%, chosen with the user from the lab's sweep on 2026-11-13 ([the record](link-pace.md#the-sweep)); ✅ built by [F147](../../features/scan-link-pace.md), the cure of [item 390](../../appendix/resolved/resident-scan-fills-the-link.md) |
+| `levels.bulk.hold` | How long a solid state device stays shut to Bulk after a Standard or Critical I/O was last in flight on it | 5 ms, settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25) on X43's figures; ✅ built by F175 |
 | ~~`scans.link_speed`~~ `networking.link_speed` since [F177](../../features/latency-levels-at-a-link.md) | The speed every link but loopback is taken to have, ~~in place of what its interface reports~~ at most, what its interface reports held to it since F177 | Read from each interface, a gigabit where one reports none; ✅ built by F147 |
 | `scans.stall_after` | How long a scan's answer may wait with none of it taken before its connection is ended, its answers' draws let go | 30 s; ✅ built with [item 380](../../appendix/resolved/unread-scan-answers-bounded.md), which a connection taking none for a second stands aside on its link by too |
 
@@ -362,7 +376,9 @@ there is no cache to bypass and none to absorb a scan; the scan's own budget is 
 ## What it costs
 
 A scan runs slower when its shards are busy, by design, and as slowly as its trickle when they never
-rest. The scan queue's cycles, the budget's bytes and a device's idle time are its price, and none of
+rest. Since [F175](../../features/latency-levels-at-a-device.md) that is a Bulk scan on a rotational device; on a
+solid state device a Bulk scan is held to its floor, the share, while the gate is shut, and a Standard or Critical scan
+is never held at its device. The scan queue's cycles, the budget's bytes and a device's idle time are its price, and none of
 them is another query's.
 
 ## What it breaks
@@ -374,9 +390,11 @@ ceiling, which is their change to make.
 
 - **No scan step holds a shard's loop longer than 100 µs.**
 - **Every buffer a scan holds is drawn from the scan budget** before it is allocated.
-- **A scan reads a device only in ~~its shard's~~ its device's idle time, under its device's ceiling, or within its
-  trickle.**
-- **A scan's answers leave a node at no more than their link's share**, every connection writing one
+- ~~**A scan reads a device only in its device's idle time, under its device's ceiling, or within its
+  trickle.**~~ Since [F175](../../features/latency-levels-at-a-device.md): **a Bulk scan reads a rotational device only
+  in its idle time under its ceiling, or within its trickle, and a solid state device only while its gate is open or
+  within its floor.** A Standard or Critical scan is never held at its device.
+- **A ~~scan's~~ Bulk scan's answers leave a node at no more than their link's share** (since [F177](../../features/latency-levels-at-a-link.md)), every connection writing one
   paced by the kernel to its part, and only by its own write relay
   ([F147](../../features/scan-link-pace.md)).
 - **Client scans never take a driver's admission.**

@@ -94,10 +94,15 @@ Two choices were made with the user on 2026-12-26
 - ~~**The object store's I/O carries none** until m40-objects gives its executors' queues their levels.~~ Since
   [F179](latency-levels-in-the-object-store.md) an object executor's Critical queue reads at Critical's priority and its background queue, where every Bulk
   piece runs, at Bulk's.
-- **A get parked on a load already in flight** waits for a read made at the level the load was started with
-  (F174's limitation).
+- **A get parked on a load already in flight** waits for a read made at the level the load was started with; its
+  answer is raised to the get's level since [Resolved #514](../appendix/resolved/waits-raised-to-their-waiters.md), its
+  read's SQE is not.
+- **The log's writes carry best effort 4 at nice 0, under a Critical read's best effort 0**, and its syncs carry none,
+  so on a scheduler that reads a level within its class System's log is not above Critical
+  ([item 539](../appendix/known-issues.md)).
 - **A task the scan's page or walk spawns into the running queue** runs at the scan queue's priority, Bulk's, after its
-  first poll as well as during it.
+  first poll as well as during it, ~~a page's read wave among them~~ but for a page's read wave, which takes its page's
+  priority since [Resolved #520](../appendix/resolved/standard-reads-at-their-level.md).
 
 ## Invariants to uphold
 

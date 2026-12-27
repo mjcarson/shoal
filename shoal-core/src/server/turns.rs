@@ -103,7 +103,17 @@ impl Drop for Turn<'_> {
 /// How long a lower level's head waits passed over by a higher level's waiters or draws before it is served next: F174's
 /// bound on a shard's inbox, so Bulk is never starved of a resource kept by level
 /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
+///
+/// ~~One overtake started the clock, which ran on until the head left its level's front~~: since
+/// [Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md) the head must be passed over
+/// for the bound with no gap as long as the bound between two overtakes, so one overtake forces nothing.
 pub const LEVEL_FORCED_AFTER: Duration = crate::server::shard::FORCED_EVERY;
+
+/// The longest a forced waiter holds every other level off: past it, still unserved, it is served as its level is and
+/// its clock starts again, so a forced Bulk draw with no room never locks out Standard and Critical until its room is
+/// given back ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md)); a draw's wait
+/// in a budget, so a draw it held off is held no longer than it would wait
+pub const LEVEL_FORCED_HOLD: Duration = crate::server::budget::DRAW_WAIT;
 
 /// How many levels a request may name, each a queue of a leveled resource's waiters
 const LEVELS: usize = LatencyLevel::ALL.len();
@@ -130,6 +140,33 @@ struct Served {
     level: usize,
     /// Whether it was passed over past its bound when chosen or since, so no higher level's waiter displaces it
     forced: bool,
+    /// When it was forced, if it is: it holds every other level off for [`LEVEL_FORCED_HOLD`] at most
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    forced_at: Option<Instant>,
+}
+
+/// A lower level's head passed over by a higher level's waiters or draws
+#[derive(Debug, Clone, Copy)]
+struct Passed {
+    /// The head's ticket
+    ticket: u64,
+    /// When it was first passed over in this run of overtakes
+    since: Instant,
+    /// When it was last passed over: a gap past the bound ends the run, and its clock starts again at the next
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    last: Instant,
+}
+
+/// Where a waiter stands in a leveled queue now
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It is the waiter served next, which alone takes the resource
+    Served,
+    /// A forced waiter of another level is served next and holds every other level off, for a bounded time this
+    /// waiter's own wait does not count ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    HeldOff,
+    /// It waits behind the waiter served next
+    Queued,
 }
 
 /// A leveled queue's state, kept under its lock
@@ -141,9 +178,9 @@ struct LeveledState {
     queues: [VecDeque<u64>; LEVELS],
     /// The waiter served next, if one is chosen
     served: Option<Served>,
-    /// Each level's head, and when it was first passed over by a higher level's waiter or draw, which stops when
-    /// that head leaves its level's front
-    passed: [Option<(u64, Instant)>; LEVELS],
+    /// Each level's head, and when it was first and last passed over by a higher level's waiter or draw, which stops
+    /// when that head leaves its level's front or goes the bound unpassed
+    passed: [Option<Passed>; LEVELS],
 }
 
 /// The waiters on one resource, served by their latency level and then in the order they came, a lower level's head
@@ -163,6 +200,8 @@ pub struct LeveledTurns {
     forced: [AtomicU64; LEVELS],
     /// How long a lower level's head waits passed over before it is forced
     forced_after: Duration,
+    /// How long a forced waiter holds every other level off at most (Resolved #517)
+    forced_hold: Duration,
 }
 
 impl Default for LeveledTurns {
@@ -180,12 +219,25 @@ impl LeveledTurns {
     /// * `forced_after` - How long a lower level's head waits passed over before it is served next
     #[must_use]
     pub fn new(forced_after: Duration) -> Self {
+        LeveledTurns::with_hold(forced_after, LEVEL_FORCED_HOLD)
+    }
+
+    /// No waiter, a lower level's head forced once it was passed over this long, and a forced waiter holding the rest
+    /// off this long at most, which a test sets apart from a draw's wait (Resolved #517)
+    ///
+    /// # Arguments
+    ///
+    /// * `forced_after` - How long a lower level's head waits passed over before it is served next
+    /// * `forced_hold` - How long a forced waiter holds every other level off at most
+    #[must_use]
+    pub fn with_hold(forced_after: Duration, forced_hold: Duration) -> Self {
         LeveledTurns {
             state: Mutex::new(LeveledState::default()),
             mask: AtomicU8::new(0),
             waiting: AtomicUsize::new(0),
             forced: std::array::from_fn(|_| AtomicU64::new(0)),
             forced_after,
+            forced_hold,
         }
     }
 
@@ -235,8 +287,7 @@ impl LeveledTurns {
         self.mask.load(Ordering::Acquire) & below != 0
     }
 
-    /// Count every lower level's head as passed over from now, if it was not already: a take at this level was
-    /// admitted while they waited
+    /// Count every lower level's head as passed over now: a take at this level was admitted while they waited
     ///
     /// # Arguments
     ///
@@ -244,16 +295,37 @@ impl LeveledTurns {
     /// * `now` - The time now
     pub fn overtook(&self, level: LatencyLevel, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // each lower level's head passed over from its first time, a head new at its front from now
+        // each lower level's head passed over now, its run of overtakes carried on or begun again (Resolved #517)
         for lower in (level.index() + 1)..LEVELS {
             let Some(&head) = state.queues[lower].front() else {
                 continue;
             };
-            if state.passed[lower].is_none_or(|(ticket, _)| ticket != head) {
-                state.passed[lower] = Some((head, now));
-            }
+            state.passed[lower] = Some(self.passed_now(state.passed[lower], head, now));
         }
         self.resolve(&mut state, now);
+    }
+
+    /// A head passed over now: its run carried on if it was passed over within the bound, else begun again now
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `passed` - Its level's run of overtakes so far, if any
+    /// * `head` - The head's ticket
+    /// * `now` - The time now
+    fn passed_now(&self, passed: Option<Passed>, head: u64, now: Instant) -> Passed {
+        match passed {
+            // the same head passed over again within the bound: the run goes on
+            Some(run) if run.ticket == head && now.saturating_duration_since(run.last) <= self.forced_after => {
+                Passed { last: now, ..run }
+            }
+            // a new head, or a gap past the bound: a run begins
+            _ => Passed {
+                ticket: head,
+                since: now,
+                last: now,
+            },
+        }
     }
 
     /// Whether no waiter holds a place, read without the lock
@@ -309,32 +381,52 @@ impl LeveledTurns {
     /// * `now` - The time now
     /// * `choose` - Whether to choose a waiter to serve next if none is
     fn bring_up(&self, state: &mut LeveledState, now: Instant, choose: bool) {
-        // each level's head passed over while a higher level holds a waiter, its clock stopped once it leaves the front
+        // a forced waiter still unserved past its hold is served as its level is from now, its clock begun again, so a
+        // forced draw with no room never holds the other levels off until its room is given back (Resolved #517)
+        if let Some(served) = state.served {
+            let held_out = served.forced_at.is_some_and(|at| now.saturating_duration_since(at) >= self.forced_hold);
+            if held_out && state.queues[served.level].front() == Some(&served.ticket) {
+                state.served = Some(Served {
+                    forced: false,
+                    forced_at: None,
+                    ..served
+                });
+                state.passed[served.level] = None;
+            }
+        }
+        // each level's head passed over while a higher level holds a waiter, its run ended once it leaves the front or
+        // goes the bound unpassed (Resolved #517)
         let mut higher = false;
         for level in 0..LEVELS {
             match state.queues[level].front().copied() {
                 None => state.passed[level] = None,
                 Some(head) => {
-                    if state.passed[level].is_some_and(|(ticket, _)| ticket != head) {
+                    if state.passed[level].is_some_and(|run| {
+                        run.ticket != head || now.saturating_duration_since(run.last) > self.forced_after
+                    }) {
                         state.passed[level] = None;
                     }
-                    if higher && state.passed[level].is_none() {
-                        state.passed[level] = Some((head, now));
+                    if higher {
+                        state.passed[level] = Some(self.passed_now(state.passed[level], head, now));
                     }
                     higher = true;
                 }
             }
         }
-        // which heads are forced, passed over the bound or longer
+        // which heads are forced, passed over the bound or longer with no gap as long as it
         let forced: [bool; LEVELS] = std::array::from_fn(|level| {
-            state.passed[level].is_some_and(|(_, since)| now.saturating_duration_since(since) >= self.forced_after)
+            state.passed[level].is_some_and(|run| now.saturating_duration_since(run.since) >= self.forced_after)
         });
         // the waiter served now: gone, forced from now, or displaced by a higher level's waiter while it is not forced
         if let Some(served) = state.served {
             if state.queues[served.level].front() != Some(&served.ticket) {
                 state.served = None;
             } else if !served.forced && forced[served.level] {
-                state.served = Some(Served { forced: true, ..served });
+                state.served = Some(Served {
+                    forced: true,
+                    forced_at: Some(now),
+                    ..served
+                });
                 self.forced[served.level].fetch_add(1, Ordering::Relaxed);
             } else if !served.forced && state.queues[..served.level].iter().any(|queue| !queue.is_empty()) {
                 state.served = None;
@@ -344,7 +436,7 @@ impl LeveledTurns {
         if choose && state.served.is_none() {
             let longest = (0..LEVELS)
                 .filter(|level| forced[*level])
-                .min_by_key(|level| state.passed[*level].map(|(ticket, since)| (since, ticket)));
+                .min_by_key(|level| state.passed[*level].map(|run| (run.since, run.ticket)));
             state.served = match longest {
                 Some(level) => {
                     self.forced[level].fetch_add(1, Ordering::Relaxed);
@@ -352,6 +444,7 @@ impl LeveledTurns {
                         ticket,
                         level,
                         forced: true,
+                        forced_at: Some(now),
                     })
                 }
                 None => (0..LEVELS).find_map(|level| {
@@ -359,11 +452,13 @@ impl LeveledTurns {
                         ticket,
                         level,
                         forced: false,
+                        forced_at: None,
                     })
                 }),
             };
         }
-        // the mask a take without waiting reads: the levels holding waiters, and whether a forced one waits
+        // the mask a take without waiting reads: the levels holding waiters, and whether a forced one waits, served
+        // or not yet
         let mut mask = 0u8;
         for level in 0..LEVELS {
             if !state.queues[level].is_empty() {
@@ -372,6 +467,9 @@ impl LeveledTurns {
             if forced[level] {
                 mask |= FORCED_BIT;
             }
+        }
+        if state.served.is_some_and(|served| served.forced) {
+            mask |= FORCED_BIT;
         }
         self.mask.store(mask, Ordering::Release);
     }
@@ -395,9 +493,27 @@ impl LeveledTurn<'_> {
     /// * `now` - The time now
     #[must_use]
     pub fn is_mine(&self, now: Instant) -> bool {
+        self.standing(now) == Standing::Served
+    }
+
+    /// Where this waiter stands now, the queue brought up to now first: served next, held off by a forced waiter of a
+    /// lower level, or queued ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time now
+    #[must_use]
+    pub fn standing(&self, now: Instant) -> Standing {
         let mut state = self.turns.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.turns.resolve(&mut state, now);
-        state.served.is_some_and(|served| served.ticket == self.ticket)
+        match state.served {
+            // this waiter alone takes
+            Some(served) if served.ticket == self.ticket => Standing::Served,
+            // a forced waiter below it holds it off, where it would otherwise displace that waiter
+            Some(served) if served.forced && self.level < served.level => Standing::HeldOff,
+            // anything else waits its turn
+            _ => Standing::Queued,
+        }
     }
 }
 
@@ -423,7 +539,7 @@ impl Drop for LeveledTurn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LeveledTurns, Turns};
+    use super::{LeveledTurns, Standing, Turns};
     use crate::shared::levels::LatencyLevel;
     use std::time::{Duration, Instant};
 
@@ -574,5 +690,70 @@ mod tests {
         assert_eq!(turns.forced(), 1);
         drop(bulk);
         assert!(critical.is_mine(past));
+    }
+    /// One take of a higher level forces nothing: a lower head is forced only once it has been passed over for its
+    /// bound with no gap as long as the bound, so a Critical take is still admitted after it
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    #[test]
+    fn one_overtake_forces_nothing() {
+        let bound = Duration::from_millis(10);
+        let turns = LeveledTurns::new(bound);
+        let start = Instant::now();
+        let bulk = turns.enter(LatencyLevel::Bulk, start);
+        // one Standard take past the Bulk waiter
+        turns.overtook(LatencyLevel::Standard, start);
+        // past the bound with no take since, nothing is forced, and every level above Bulk may take
+        let later = start + Duration::from_millis(11);
+        assert!(bulk.is_mine(later));
+        assert!(turns.admits(LatencyLevel::Critical) && turns.admits(LatencyLevel::Standard));
+        assert_eq!(turns.forced(), 0, "one overtake forced the Bulk head");
+        // a run of takes each within the bound of the last forces it once the run has lasted the bound
+        let mut at = later;
+        for _ in 0..3 {
+            turns.overtook(LatencyLevel::Standard, at);
+            at += Duration::from_millis(5);
+        }
+        assert!(bulk.is_mine(at));
+        assert_eq!(turns.forced(), 1, "a run of overtakes past the bound did not force the head");
+        assert!(!turns.admits(LatencyLevel::Critical));
+    }
+
+    /// A forced waiter holds every other level off for its hold at most: past it, still unserved, a higher waiter
+    /// displaces it, and it is forced again only by another run of overtakes; a waiter of a higher level it holds off
+    /// stands held off, one of its own level queued
+    /// ([Resolved #517](../../../docs/src/appendix/resolved/leveled-draws-keep-their-bound.md))
+    #[test]
+    fn a_forced_turn_holds_the_rest_off_for_its_hold_at_most() {
+        let (bound, hold) = (Duration::from_millis(10), Duration::from_millis(50));
+        let turns = LeveledTurns::with_hold(bound, hold);
+        let start = Instant::now();
+        let bulk = turns.enter(LatencyLevel::Bulk, start);
+        let behind = turns.enter(LatencyLevel::Bulk, start);
+        // a Standard waiter passes it over for the bound, then leaves, and the Bulk head is forced
+        let standard = turns.enter(LatencyLevel::Standard, start);
+        let forced_at = start + bound;
+        assert!(standard.is_mine(forced_at));
+        drop(standard);
+        assert!(bulk.is_mine(forced_at));
+        assert_eq!(turns.forced(), 1);
+        // a Critical waiter is held off by it, the Bulk waiter behind it only queued, and no take is admitted
+        let critical = turns.enter(LatencyLevel::Critical, forced_at);
+        assert_eq!(critical.standing(forced_at), Standing::HeldOff);
+        assert_eq!(behind.standing(forced_at), Standing::Queued);
+        assert!(!turns.admits(LatencyLevel::Critical));
+        // within its hold it keeps its turn
+        let within = forced_at + hold - Duration::from_millis(1);
+        assert!(bulk.is_mine(within) && !critical.is_mine(within));
+        // past its hold, still unserved, the Critical waiter displaces it
+        let past = forced_at + hold;
+        assert_eq!(critical.standing(past), Standing::Served);
+        assert_eq!(bulk.standing(past), Standing::Queued);
+        // and passed over by the Critical waiter for another bound it is forced again, served once that one is gone
+        let again = past + bound;
+        assert!(critical.is_mine(again));
+        assert!(!turns.admits(LatencyLevel::Critical), "a head forced again let a take past it");
+        drop(critical);
+        assert!(bulk.is_mine(again));
+        assert_eq!(turns.forced(), 2);
     }
 }

@@ -145,7 +145,7 @@ scans:                               # optional; what this node does for a scan'
   poll_budget: 40us                  # default; past this since its shard's last io poll a scan's step ends its poll, null for the timer alone (O224)
 levels:                              # optional; what each latency level takes of a device and a link (F175). see `### levels` below
   bulk:
-    hold: 5ms                        # default; a solid state device stays shut to Bulk this long after Standard or Critical I/O
+    hold: 5ms                        # default; a solid state device stays shut to Bulk this long after Standard or Critical I/O; above 0 and at most 1s (item 534)
     device_time: 75ms                # default; Bulk's floor while shut, a device's busy time a second (F128); a rotational device's share
     depth: 16                        # default; Bulk's reads in flight on a device at once, never under 4 (O146, O155)
     link_share: 25%                  # default; of each link's speed, every Bulk scan answer leaving by it together (F147, F177)
@@ -1099,7 +1099,11 @@ scan, a listing and an aggregate are Bulk unless they name a level, and an order
 Whether a device is rotational is what the kernel says of it, unless a root names its `media`
 (`storage.default.filesystem.latency_sensitive.media` or `throughput_sensitive.media`, or a table's own):
 `rotational` keeps today's pace on a device the kernel calls solid state, and `solid_state` gates one it calls
-rotational. Two roots on one device that name different media refuse the node's start by name.
+rotational. ~~Two roots on one device that name different media refuse the node's start by name.~~ Two roots on one
+device that name different media refuse the start of a node whose scans are on, by name. With `scans.enabled: false` a
+node makes no table pace, and the object store's own paces read the roots' media
+([F179](../features/latency-levels-in-the-object-store.md)): there the node starts, says so once at WARN, and drops
+every root's named media, so each object device's claim decides its pace.
 
 ### What to set these to
 

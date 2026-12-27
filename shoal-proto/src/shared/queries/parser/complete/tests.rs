@@ -371,3 +371,18 @@ fn an_at_expects_a_level_and_then_the_query() {
     // a word after AT that names no level leaves nothing to offer
     assert_eq!(at_end("AT soon ").expecting, Expecting::Nothing);
 }
+
+/// A query names its level once: after `AT <level>` the level is kept, and a second AT expects nothing
+/// ([Resolved #533](../../../../../../docs/src/appendix/resolved/m40-review-edges.md))
+#[test]
+fn an_at_is_offered_once() {
+    use crate::shared::levels::LatencyLevel;
+    // the level kept, beside the query's start it leaves expected
+    let context = at_end("AT CRITICAL ");
+    assert_eq!(context.level, Some(LatencyLevel::Critical));
+    assert_eq!(context.expecting, Expecting::Select);
+    // and a second AT after it is no part of a query
+    assert_eq!(at_end("AT CRITICAL AT ").expecting, Expecting::Nothing);
+    // a query that names none has none
+    assert_eq!(at_end("SELECT ").level, None);
+}

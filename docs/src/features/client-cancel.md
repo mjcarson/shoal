@@ -34,7 +34,9 @@ What was there:
   each bundle an id of its own ([Resolved #138](../appendix/resolved/stream-bundle-identity.md)).
 - **An attempt per arrival.** The shard coordinating a connection mints every bundle it routes an
   attempt from one counter that only rises ([F41](read-consistency.md)), carried on every query's
-  metadata, on every forward, and - once F75 passed it through - on every answer.
+  metadata, on every forward, and - once F75 passed it through - on every answer. ~~It is minted as the shard
+  handles the bundle.~~ Since [Resolved #511](../appendix/resolved/cancel-bounded-at-arrival.md) it is minted as the
+  shard drains the bundle from its channel, in arrival order, since a level's queue may handle a later bundle first.
 - **Streamed answers** ([F73](bodies-across-frames.md)): an answer longer than one data frame is
   an opener and data frames, which a client that left was sent to the last byte.
 - **A connection returned to the pool as soon as its frames are written**, so on the client
@@ -62,9 +64,11 @@ connection: nothing of theirs is written after it.
 
 A cancel applies to every arrival of its bundle on its connection that came before it. The read
 relay hands it to the shard coordinating the connection on that shard's own queue, behind every
-bundle the relay read before it, so when the shard handles it, its attempt counter bounds exactly
+bundle the relay read before it, so ~~when the shard handles it~~ when the shard drains it from that queue
+(Resolved #511, since F174's levels may handle a later bundle first), its attempt counter bounds exactly
 those arrivals: each has a lower attempt, and a bundle sent again under the same id afterwards - a
-retry, or a pinned identity - is minted a higher one. The cancel is recorded as that bound,
+retry, or a pinned identity - is minted a higher one. The cancel then waits at System in the shard's inbox, which
+changes nothing it covers. The cancel is recorded as that bound,
 `before`, and every check compares an attempt against it. Attempt zero, an answer whose attempt
 was not carried, is never covered.
 
@@ -249,10 +253,13 @@ without cancels, and prints what the members wrote and were spared.
 ## Invariants to uphold
 
 - **One shard coordinates every arrival on a connection, and its attempt counter only rises.** A
-  cancel's bound is that counter's value when the cancel is handled; a second coordinator, or a
-  counter that restarts, makes "before" mean nothing.
+  cancel's bound is that counter's value when the cancel is ~~handled~~ drained from the shard's channel, every
+  arrival before it minted as it was drained too (`Shard::arrival`, Resolved #511); a second coordinator, a
+  counter that restarts, or an attempt minted as a message is handled, makes "before" mean nothing.
 - **A client's cancel reaches its coordinator on the coordinator's own queue, behind the bundles
-  read before it.** Delivered any other way it could be handled before the arrival it names.
+  read before it.** Delivered any other way it could be ~~handled~~ drained before the arrival it names. Since
+  [Resolved #511](../appendix/resolved/cancel-bounded-at-arrival.md) it may be handled before them, so a forward of a
+  bundle its node already holds a cancel for is followed down its lane by the peer cancel (`flush_forwards`).
 - **Attempt zero is never covered.** A path that carries no attempt weakens a cancel; it must
   never stop a retry. Every reply that can be carried an attempt carries the coordinator's.
 - **A cancelled read is refused, never dropped, and a write is never refused by a cancel.** The

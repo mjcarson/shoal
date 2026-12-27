@@ -4444,3 +4444,28 @@ false` a node keeps no table pace and the object store's paces are its own, so a
 
 - **What it would be.** The object store's paces handed to the shard's figures whether scans are on or off.
 - **Why not yet.** Every lab node and M40's exit run with scans on.
+
+## A shard's admission of bundles by level
+
+Left by [F174](../features/latency-levels-in-the-shard.md), found on 2026-12-27. A shard takes its inbox's messages
+and runs its tasks by level, but the bounds that shed a client's query before it is queued or parked read no level.
+Each answers `Shedding` whatever level the query resolved to:
+
+- **The shard mesh's bound** ([Resolved #15](resolved/shard-mesh-admission.md)). A query routed to another shard of
+  its node whose queue already holds `networking.max_queued_queries` messages (65,536 unless set) is shed at once
+  (`shoal-core/src/server/shard.rs`). Since F174 that queue is the shard's channel and its inbox together, every
+  level's messages counted alike (`Comms::queued`).
+- **A table's parked queries** ([the remainder](resolved/backlog-bounds.md)). A query that would park on a partition
+  read while its table on that shard already holds `networking.max_parked_queries` (65,536 unless set) is shed
+  before it parks.
+- **A table's pending writes** (the same). On a standalone node a write arriving while its table holds
+  `networking.max_pending_writes` (65,536 unless set) waiting to be made durable is shed.
+
+So once Standard or Bulk queries have filled one of these bounds, a Critical query meets the same `Shedding` they do,
+and is not queued ahead of them.
+
+- **What it would be.** Each bound kept by level, or a part of it held back for Critical, so that what a lower level
+  fills never sheds a higher one, as [F178](../features/latency-levels-places-and-budget.md) keeps a shard's scan
+  places by level.
+- **Why not yet.** No test or lab run has shown a Critical query shed by one of them. M40's exit (`m40-exit`) is the
+  run that would show it.

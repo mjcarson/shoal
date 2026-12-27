@@ -284,7 +284,11 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         // the generation we get back is the newest one that has been compacted, not the
                         // one we are writing in, since the queries we are about to release can write to
                         // this partition and their intents would not be in an archive yet
-                        let mark_evict_msg = ::shoal::server::messages::ServerMsg::MarkEvictable { generation, table, partitions: vec![id] };
+                        //
+                        // its fence is the lowest level of the queries it follows, so it is taken after every one of
+                        // them even where a lower level's query waits behind higher work (Resolved #546)
+                        let behind = ::shoal::server::messages::released_behind(&unblocked);
+                        let mark_evict_msg = ::shoal::server::messages::ServerMsg::MarkEvictable { generation, table, partitions: vec![id], behind };
                         // convert our unblocked queries into shard messages
                         for (meta, unwrapped) in unblocked {
                             // wrap our query

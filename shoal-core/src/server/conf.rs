@@ -3008,8 +3008,19 @@ impl BulkLevel {
     ///
     /// When a rotational device's Bulk would read nothing, or nothing beside a read, or a trickle is
     /// past the ceiling every byte is drawn from too; when Bulk's floor of a device is none or past
-    /// every second, or no read may be in flight; or when a link's share is none or past all of it.
+    /// every second, or no read may be in flight; when a solid state device's hold is none or past a
+    /// second; or when a link's share is none or past all of it.
     pub fn check(&self) -> Result<(), String> {
+        // a hold of none opens a device to Bulk the instant a Standard I/O ends, before the next can begin, and one
+        // past a second shuts it to Bulk's floor for good under any load at all
+        // ([Resolved #534](../../../docs/src/appendix/resolved/m40-review-edges.md))
+        let hold = self.hold.0;
+        if hold.is_zero() || hold > std::time::Duration::from_secs(1) {
+            return Err(format!(
+                "levels.bulk.hold is {hold:?}; a solid state device stays shut to Bulk past its last Standard or \
+                 Critical I/O for above nothing and at most a second"
+            ));
+        }
         // a Bulk scan that may read nothing of a disk, or nothing beside a read, never ends
         let (ceiling, trickle) = (self.disk.ceiling, self.disk.trickle);
         if ceiling == 0 || trickle == 0 {
@@ -3548,6 +3559,23 @@ mod tests {
             let refused = bulk.check().expect_err("a floor that reads nothing was taken");
             assert!(refused.contains("levels.bulk.device_time") && !refused.contains("  "), "{refused}");
         }
+    }
+
+    /// A solid state device's hold of none or past a second is refused by name, and the default and a hold within a
+    /// second are taken ([Resolved #534](../../../docs/src/appendix/resolved/m40-review-edges.md))
+    #[test]
+    fn a_bulk_hold_of_none_or_past_a_second_is_refused() {
+        // none, and past a second
+        for hold in [std::time::Duration::ZERO, std::time::Duration::from_millis(1_001)] {
+            let refused = super::BulkLevel::default().hold(hold).check().expect_err("a hold no device serves by was taken");
+            assert!(refused.contains("levels.bulk.hold") && !refused.contains("  "), "{refused}");
+        }
+        // the default, and a second
+        super::BulkLevel::default().check().expect("the default hold");
+        super::BulkLevel::default()
+            .hold(std::time::Duration::from_secs(1))
+            .check()
+            .expect("a hold of a second");
     }
 
     /// A scan's poll ends 40 µs past its shard's last io poll unless named, a budget reads as a

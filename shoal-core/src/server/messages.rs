@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::request_body::RequestBody;
 use super::shard::ShardContact;
 use super::stage_profile::{StageStamps, Stamp};
-use super::shard::inbox::{Placement, QueueLevel};
+use super::shard::inbox::{LoadLevel, Placement, QueueLevel};
 use crate::server::database::ShoalDatabase;
 use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::protocol::read::{ReadLevel, SessionToken};
@@ -73,6 +73,22 @@ impl ReadPlan {
     pub fn needs_wait(&self) -> bool {
         self.level == ReadLevel::Quorum || !self.tokens.is_empty()
     }
+}
+
+/// The level a landed read's marking waits behind: the lowest of the queries it released, Standard if none is lower,
+/// so the marking is taken after every one of them replays and no partition is evicted under them
+/// ([Resolved #546](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+///
+/// # Arguments
+///
+/// * `released` - The queries the read released, each with its metadata
+#[must_use]
+pub fn released_behind<Q>(released: &[(QueryMetadata, Q)]) -> LatencyLevel {
+    // Standard, where the marking always waited, or a lower level a released query waits at
+    released
+        .iter()
+        .map(|(meta, _)| meta.latency)
+        .fold(LatencyLevel::Standard, |lowest, level| if level.index() > lowest.index() { level } else { lowest })
 }
 
 /// The metadata about a query from a client
@@ -483,7 +499,7 @@ where
     /// A client cancelled a bundle it sent on this connection
     ///
     /// Sent by a client relay to the shard coordinating its connection, on the same channel as
-    /// the bundles it read, so it arrives behind every arrival of the bundle it came after; a
+    /// the bundles it read, so it is drained behind every arrival of the bundle it came after; a
     /// peer relay sends one for a peer's cancel, naming the forwarded attempts it covers. The
     /// shard records it on the node's board, passes it to every node it forwarded shares of the
     /// bundle to, and tells the connection's write relay to stop
@@ -493,13 +509,10 @@ where
         client: Uuid,
         /// The bundle
         bundle: Uuid,
-        /// The attempt bound a peer named, or none for a client's cancel, which this shard's
-        /// own counter bounds
+        /// The attempt bound a peer named, or none for a client's cancel, which takes as its bound every attempt
+        /// the shard minted before it drained it
+        /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md))
         before: Option<u64>,
-        /// For a client's cancel, the lowest level its connection relayed before it, which it is fenced behind in its
-        /// inbox so it follows every bundle it might name; none for a peer's, whose bound is its own
-        /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
-        behind: Option<LatencyLevel>,
     },
     /// Tell this shard a client has gone away, so its channel can be dropped
     ///
@@ -753,8 +766,9 @@ where
         partition_id: u64,
         /// What the queries parked on it should answer with, if this was a failure at all
         error: Option<ResponseError>,
-        /// The level of the read that gave up, which this waits in its inbox at (F174)
-        latency: LatencyLevel,
+        /// The level of the read that gave up, whose answer this waits in its inbox at: the highest of everything
+        /// parked on it (F174, Resolved #513 and #514)
+        level: LoadLevel,
     },
     /// Some data has been flushed to storage
     ///
@@ -774,6 +788,10 @@ where
         generation: u64,
         table: D::TableNames,
         partitions: Vec<u64>,
+        /// The lowest level of the queries a landed read released before it, which it is taken after, so no partition
+        /// is listed for eviction before its released queries replay
+        /// ([Resolved #546](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+        behind: LatencyLevel,
     },
     /// Make this shard fail, for a test of what the cluster does about a dead shard
     ///
@@ -1301,8 +1319,10 @@ impl<D: ShoalDatabase> ServerMsg<D> {
     /// link's events, none of which a client sends, so no client puts a message ahead of every request. A connection's
     /// opening is System too, though the loop handles one as it drains it and never holds it. A request's message
     /// takes its request's level, and everything else is Standard, in the order it came, beside today's foreground:
-    /// a client's subscription and admin requests among it. A client's cancel and its connection's end are fences behind the lowest level the connection used,
-    /// so neither passes a bundle it sent before them
+    /// a client's subscription and admin requests among it. A cancel, a client's or a peer's, is System: its bound is
+    /// taken as it is drained, so where it waits changes nothing it covers
+    /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)). A connection's end is a
+    /// fence behind the lowest level the connection used, so it never passes a bundle it sent before it
     /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
     ///
     /// # Arguments
@@ -1332,13 +1352,21 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             | ServerMsg::HandedOff
             | ServerMsg::ReplicationVerb { .. }
             | ServerMsg::ReadVerb { .. } => Placement::At(QueueLevel::System),
-            // a peer's cancel names the attempts it covers, so where it waits changes nothing it covers
-            ServerMsg::Cancel { behind: None, .. } => Placement::At(QueueLevel::System),
-            // a client's cancel and its connection's end follow every bundle the connection sent before them
-            ServerMsg::Cancel {
-                behind: Some(level), ..
-            } => Placement::Fence(QueueLevel::of(*level)),
+            // the log's completions, which a write's answer and a sealed segment's resolution wait on, and whose
+            // handlers record a fact, so none waits behind the requests it answers
+            // ([Resolved #515](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+            ServerMsg::DataFlushed
+            | ServerMsg::WalSealed { .. }
+            | ServerMsg::SegmentCompacted { .. }
+            | ServerMsg::CheckpointWritten { .. } => Placement::At(QueueLevel::System),
+            // a cancel's bound is the attempts a peer named, or every one minted before a client's was drained, so
+            // where it waits changes nothing it covers (Resolved #511)
+            ServerMsg::Cancel { .. } => Placement::At(QueueLevel::System),
+            // a connection's end follows every bundle the connection sent before it
             ServerMsg::ClientGone { behind, .. } => Placement::Fence(QueueLevel::of(*behind)),
+            // a partition's marking follows every query its read released, so none is evicted before they replay
+            // (Resolved #546)
+            ServerMsg::MarkEvictable { behind, .. } => Placement::Fence(QueueLevel::of(*behind)),
             // a client's request at its level
             ServerMsg::Client { peer, latency, .. } => named(peer, *latency, RequestKind::Queries),
             ServerMsg::ScanFrame { client, page, .. } => named(client, page.latency, page.request_kind()),
@@ -1355,11 +1383,26 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             | ServerMsg::Gathered { meta, .. }
             | ServerMsg::Proposed { meta, .. }
             | ServerMsg::ReadReady { meta, .. } => Placement::At(QueueLevel::of(meta.latency)),
-            // a partition read at the level of the query that asked for it
-            ServerMsg::Partition(loaded) => Placement::At(QueueLevel::of(loaded.loaded.latency)),
-            ServerMsg::PartitionLoadFailed { latency, .. } => Placement::At(QueueLevel::of(*latency)),
-            // everything else beside today's foreground, in the order it came
-            _ => Placement::At(QueueLevel::Standard),
+            // a partition read's answer at the highest level waiting on it (Resolved #513 and #514)
+            ServerMsg::Partition(_) | ServerMsg::PartitionLoadFailed { .. } => {
+                Placement::At(self.load_level().unwrap_or(QueueLevel::Standard))
+            }
+            // everything else beside today's foreground, in the order it came, counted at no request's level
+            // ([Resolved #528](../../../docs/src/appendix/resolved/level-figures-attributed.md))
+            _ => Placement::Beside(QueueLevel::Standard),
+        }
+    }
+
+    /// The level a partition read's answer waits at now, which rises as requests park on the read; none for any
+    /// other message, whose level never changes once it is held
+    /// ([Resolved #513 and #514](../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    #[must_use]
+    pub fn load_level(&self) -> Option<QueueLevel> {
+        match self {
+            // the highest level anything parked on the read asked for so far
+            ServerMsg::Partition(loaded) => Some(loaded.loaded.level.answer()),
+            ServerMsg::PartitionLoadFailed { level, .. } => Some(level.answer()),
+            _ => None,
         }
     }
 
@@ -1528,23 +1571,25 @@ impl<D: ShoalDatabase> ServerMsg<D> {
                 table,
                 partition_id,
                 error,
-                latency,
+                level,
             } => ServerMsg::PartitionLoadFailed {
                 span: span.clone(),
                 error: error.clone(),
                 table: *table,
                 partition_id: *partition_id,
-                latency: *latency,
+                level: level.clone(),
             },
             ServerMsg::DataFlushed => ServerMsg::DataFlushed,
             ServerMsg::MarkEvictable {
                 generation,
                 table,
                 partitions,
+                behind,
             } => ServerMsg::MarkEvictable {
                 generation: *generation,
                 table: *table,
                 partitions: partitions.clone(),
+                behind: *behind,
             },
             // a failure is asked of one shard
             ServerMsg::Fail => return Err("A failure is asked of one shard"),
@@ -1686,9 +1731,10 @@ pub struct LoadedPartition {
     /// *linked* to this rather than parented to it - only the query that asked for the read is
     /// its child. See `PersistentTable::load_partition`.
     pub span: Span,
-    /// The level of the read, which its partition waits in the inbox at and its read ran in the task queue of
-    /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
-    pub latency: LatencyLevel,
+    /// The level of the read, whose task queue it ran in, and the level its partition waits in the inbox at: the
+    /// highest of everything parked on it ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md),
+    /// [Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    pub level: LoadLevel,
 }
 
 impl LoadedPartition {
@@ -1701,7 +1747,7 @@ impl LoadedPartition {
             partition_id: self.partition_id,
             data: self.data.try_clone()?,
             span: self.span.clone(),
-            latency: self.latency,
+            level: self.level.clone(),
         })
     }
 }

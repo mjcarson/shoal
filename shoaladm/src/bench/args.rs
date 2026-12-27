@@ -476,8 +476,9 @@ pub struct BenchRunArgs {
     /// window; once if not given (F171)
     #[clap(long)]
     pub event_repeat: Option<u32>,
-    /// The latency level the `scan` event's scan or listing runs at: critical, standard or bulk; its default, bulk,
-    /// if not given (F180)
+    /// The latency level the `scan` event's scan or listing runs at: critical, standard or bulk; if not given, the
+    /// default of what it reads, Bulk for a scan or a listing and Standard for an ordered scan
+    /// (F180, [Resolved #536](../../../docs/src/appendix/resolved/m40-review-edges.md))
     #[clap(long)]
     pub event_level: Option<LatencyLevel>,
     /// The node an event acts on: an inventory name, `leader`, or `last`

@@ -50,7 +50,7 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::{KeyEncodings, KeyNamesSupport};
-use crate::shared::levels::LatencyLevel;
+use crate::server::shard::inbox::{LoadLevel, QueueLevel};
 use crate::server::tables::walk::spec::HeldSpec;
 use crate::shared::queries::{
     ArchivedUnsortedWrite, ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery,
@@ -585,6 +585,9 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
     /// loop holds its batch, and this only stops the same read being asked for twice
     /// ([F40](../../../docs/src/features/replication.md)).
     loading: HashSet<u64>,
+    /// The level of each read in flight, which every query or apply that waits on it raises its answer to
+    /// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    load_levels: HashMap<u64, LoadLevel>,
     /// The partitions whose in-flight read was made stale by a snapshot install
     ///
     /// A read asked for before an install lands after it with the old generation's bytes; one
@@ -771,6 +774,7 @@ where
             max_parked_queries: conf.networking.max_parked_queries,
             row_bound: conf.row_bound(),
             loading: HashSet::new(),
+            load_levels: HashMap::new(),
             stale: HashSet::new(),
             pending_data: PendingGets::with_capacity(500),
             memory_usage: memory_usage.clone(),
@@ -871,11 +875,13 @@ where
             if self
                 .storage
                 // an unsorted partition is one row, never in pieces, so no read of one is a merge (O201)
-                // at the level of the read it replaces (F174)
-                .load_partition(self.table_name, partition_id, &read_span, false, loaded.latency, &self.loader_tx)
+                // at the level of the read it replaces, its answer still raised to what waits on it (F174, Resolved
+                // #513 and #514)
+                .load_partition(self.table_name, partition_id, &read_span, false, loaded.level.clone(), &self.loader_tx)
                 .await?
             {
                 self.loading.insert(partition_id);
+                self.load_levels.insert(partition_id, loaded.level);
                 return Ok(PartitionLoad::Idle);
             }
             return Ok(PartitionLoad::Failed(
@@ -883,6 +889,8 @@ where
                     .unwrap_or_default(),
             ));
         }
+        // nothing waits on its read any longer to raise it
+        self.load_levels.remove(&partition_id);
         // a resident copy of this partition always wins over what we just read
         match self.partitions.entry(loaded.partition_id) {
             hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
@@ -1028,6 +1036,8 @@ where
     ) -> Option<Vec<(QueryMetadata, UnsortedQuery<R>)>> {
         // a read an apply asked for gave up, whatever else was waiting on it
         self.loading.remove(&partition_id);
+        // and nothing waits on it any longer to raise it (Resolved #513 and #514)
+        self.load_levels.remove(&partition_id);
         // take the queries that were parked on this partition
         let mut blocked = self.blocked.take(&partition_id)?;
         // log how many queries this release let go: a read that failed is a warning, and a
@@ -1102,8 +1112,10 @@ where
             return Parking::Shed;
         }
         // if this partition already has blocked queries then a load is in flight
-        // for it, so queue behind that load rather than requesting it again
+        // for it, so queue behind that load rather than requesting it again, its answer raised to this query's level
+        // ([Resolved #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
         let Err(query) = self.blocked.join(partition_key, meta, query) else {
+            self.raise_load(partition_key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         };
         // a read a replicated apply asked for is in flight too, and its landing drains
@@ -1111,10 +1123,14 @@ where
         // that would land on the copy the first one made resident
         // ([Resolved #121](../../../../docs/src/appendix/resolved/resident-copy-collision.md))
         if self.loading.contains(&partition_key) {
-            // park this query behind the read the apply already requested
+            // park this query behind the read the apply already requested, which an apply's answer is already above
             self.blocked.park(partition_key, meta, query);
+            self.raise_load(partition_key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         }
+        // the read runs in the task queue of the query's level, and its answer waits at the highest level that parks
+        // on it (F174, Resolved #514)
+        let level = LoadLevel::new(meta.latency);
         // try to load this partition from disk if it exists
         let will_load = match self
             .storage
@@ -1125,8 +1141,7 @@ where
                 &meta.span,
                 // one row, never in pieces, so never a merge's (O201)
                 false,
-                // and the read runs in the task queue of the query's level (F174)
-                meta.latency,
+                level.clone(),
                 &self.loader_tx,
             )
             .await
@@ -1139,9 +1154,24 @@ where
         if !will_load {
             return Parking::Absent;
         }
-        // park this query until its partition has been loaded from disk
+        // park this query until its partition has been loaded from disk, its read's level kept for what parks after
         self.blocked.park(partition_key, meta, query);
+        self.load_levels.insert(partition_key, level);
         Parking::Parked
+    }
+
+    /// Raise the level a read in flight is answered at to a waiter's
+    /// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition whose read is in flight
+    /// * `level` - The level of what now waits on it
+    fn raise_load(&self, key: u64, level: QueueLevel) {
+        // a read this table asked for, raised if the waiter is above everything before it
+        if let Some(load) = self.load_levels.get(&key) {
+            load.raise(level);
+        }
     }
 
     /// Shed a query that would have parked past this table's bound
@@ -2707,18 +2737,22 @@ where
         partition_key: u64,
         span: &Span,
     ) -> Result<bool, ServerError> {
-        // a read already asked for, by an apply or by a query, is one to wait on
+        // a read already asked for, by an apply or by a query, is one to wait on, its answer raised to System, where the
+        // apply waits ([Resolved #513](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
         if self.loading.contains(&partition_key) || self.blocked.contains_key(&partition_key) {
+            self.raise_load(partition_key, QueueLevel::System);
             return Ok(true);
         }
+        let level = LoadLevel::apply();
         let will_load = self
             .storage
             // one row, never in pieces, so never a merge's (O201)
-            // an apply's, at Standard (F174)
-            .load_partition(self.table_name, partition_key, span, false, LatencyLevel::Standard, &self.loader_tx)
+            // an apply's, run at Standard and answered at System (F174, Resolved #513)
+            .load_partition(self.table_name, partition_key, span, false, level.clone(), &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);
+            self.load_levels.insert(partition_key, level);
         }
         Ok(will_load)
     }

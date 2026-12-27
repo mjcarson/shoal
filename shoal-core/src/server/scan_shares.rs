@@ -33,8 +33,9 @@
 //!
 //! **Each latency level shares its own places** ([F178](../../../docs/src/features/latency-levels-places-and-budget.md)):
 //! a shard keeps `scans.pages_in_flight` places for each of Critical, Standard and Bulk, each with a queue, a door and a
-//! [`FairShare`] of its own, so everything above holds within a level, and a page never waits for a place, nor is
-//! shed at a door, behind a lower level's pages. A principal's places at one level count nothing at another.
+//! [`FairShare`] of its own, so everything above but the budget's half holds within a level, and a page never waits
+//! for a place, nor is shed at a door, behind a lower level's pages. A principal's places at one level count nothing at
+//! another. A principal's unwritten answers are still one allowance across its levels (item 542).
 //!
 //! A node that authenticates nobody has one principal, [`ScanPrincipal::Anonymous`], since nothing
 //! tells its connections' tenants apart. ~~It is the one holder of the budget's half too~~ What its

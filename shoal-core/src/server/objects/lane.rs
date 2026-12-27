@@ -467,7 +467,7 @@ impl Lanes {
             // a frame larger than the bound never fits, and one that fits is queued now
             if frame.len() > link.link.bound() || link.link.has_room(frame.len()) {
                 // a reader's read is refused if its answer has not come by the lane's bound
-                let bounded = self.bound_of(request, &link);
+                let bounded = self.bound_of(request, level, &link);
                 let watched = bounded.is_some();
                 // registered before it is queued, so its answer always finds its waiter
                 link.waiters.borrow_mut().insert(
@@ -540,18 +540,23 @@ impl Lanes {
     /// then: a reader's read alone, by the lane's bound on one (item 316)
     ///
     /// A rebuild's, a move's and a scrub's reads come wrapped in their class and wait behind their
-    /// holder's foreground and their device's ceiling, and a write is decided by its row, so none
-    /// of them is bounded here.
+    /// holder's foreground and their device's ceiling, a client's Bulk read waits at its holder's floor as
+    /// they do ([Resolved #522](../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md)), and a
+    /// write is decided by its row, so none of them is bounded here.
     ///
     /// # Arguments
     ///
     /// * `request` - The request
+    /// * `level` - The level it is asked at
     /// * `link` - The link it is queued on
-    fn bound_of(&self, request: &ChunkRequest, link: &ChunkLink) -> Option<Bounded> {
-        // a bare read is a reader's
+    fn bound_of(&self, request: &ChunkRequest, level: LatencyLevel, link: &ChunkLink) -> Option<Bounded> {
+        // a bare read is a reader's, unless it is Bulk's and waits at its holder's floor
         let ChunkRequest::Read { chunk, offset, len, .. } = request else {
             return None;
         };
+        if level == LatencyLevel::Bulk {
+            return None;
+        }
         let bound = self.plan.as_ref()?.transport.object_read_timeout.duration();
         let queued = Instant::now();
         Some(Bounded {
@@ -832,8 +837,10 @@ impl Lanes {
             }
             // an apply or a discard runs on the apply queue, below the foreground and never
             // counted as it; the slice counts an apply while it runs (S13, F91), and its device counts
-            // it as a Standard write, since what a write leaves owing is never Bulk (F179)
-            request @ (ChunkRequest::Apply { .. } | ChunkRequest::Discard { .. }) => {
+            // it as a Standard write, since what a write leaves owing is never Bulk (F179); a reclamation's and a
+            // discard through a sequence too, as on their own node
+            // ([Resolved #527](../../../../docs/src/appendix/resolved/m40-review-edges.md))
+            request if super::executor::applies(&request) => {
                 let budget = self.budget.clone();
                 let slice = slice.clone();
                 let task = async move {
@@ -844,18 +851,45 @@ impl Lanes {
                 };
                 self.spawn_into(task, self.queues.applies, "an apply");
             }
-            // a Bulk request waits for its slice's gate in the background queue, its buffers drawn
-            // once it passes, and is counted at Bulk, never as the slice's foreground (F179)
+            // a Bulk request waits for its slice's gate in the background queue, and is counted at Bulk, never as
+            // the slice's foreground (F179); the body it crossed with, in memory already, drawn before it waits, so
+            // requests held at their floor hold their bodies inside the budget and one shed lets its body go at once
+            // ([Resolved #524](../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
             other if level == LatencyLevel::Bulk => {
                 let budget = self.budget.clone();
                 let slice = slice.clone();
                 let task = async move {
+                    // its body's bytes, or shed by name before it waits
+                    let draw = served_draws(&other);
+                    let permit = if draw > 0 {
+                        match budget.draw(draw, DRAW_WAIT).await {
+                            Ok(permit) => Some(permit),
+                            Err(error) => {
+                                replier(Answered::Reply(serve::refused(&error)));
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let held = super::executor::client_bulk_gate(&slice, super::executor::request_io(&other)).await;
-                    let replier: LaneReplier = Box::new(move |answer| {
-                        replier(answer);
+                    // served, a read shed for its buffers in its store having run nothing on its device, so its floor
+                    // is given back whole ([Resolved #523](../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
+                    let answer = serve::answer(&slice, other).await;
+                    let shed = matches!(
+                        &answer,
+                        Answered::Reply(ChunkReply::Refused {
+                            code: StoreCode::Budget,
+                            ..
+                        })
+                    );
+                    replier(answer);
+                    if shed {
+                        held.shed();
+                    } else {
                         drop(held);
-                    });
-                    serve_drawn(&budget, &slice, other, replier).await;
+                    }
+                    drop(permit);
                 };
                 self.spawn_into(task, self.queues.background, "a Bulk request");
             }

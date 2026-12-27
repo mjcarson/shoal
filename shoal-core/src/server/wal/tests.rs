@@ -582,6 +582,45 @@ fn a_wal_batch_is_standard_io_on_its_device() {
     });
 }
 
+/// A directly written WAL's segment preparations and seals are counted as Standard I/O on its device as its batches
+/// are, so a scan's Bulk reads give way to a mebibyte of zeros written ahead as they do to a batch
+/// ([Resolved #521](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+#[test]
+fn a_direct_wals_preparations_and_seals_are_standard_io() {
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = disk_dir();
+        let wal = ShardWal::open(&dir.path().join("wal"), 1 << 20, 4096).await.expect("failed to open");
+        let pace = std::sync::Arc::new(
+            crate::server::scans::TablePace::new(7, 1, 1 << 30, 1 << 30, Duration::from_millis(75), 16)
+                .with_gate(Duration::from_millis(5)),
+        );
+        wal.set_pace(pace.clone(), 0);
+        wal.set_mode(super::WalMode::Direct).expect("the mode was refused");
+        // durable appends on either side of a rotation, which seals one segment and opens a prepared one
+        let mut store = wal.store(GroupId(1));
+        for index in 1..=3 {
+            append_durably(&mut store, vec![normal(index, 50)]).await;
+        }
+        wal.rotate();
+        for index in 4..=6 {
+            append_durably(&mut store, vec![normal(index, 50)]).await;
+        }
+        // every batch counted, and the seal and at least one preparation beside them
+        let standard = pace.counted(crate::shared::levels::LatencyLevel::Standard);
+        let batches = wal.synced_batches();
+        assert!(standard >= batches + 2, "{standard} Standard I/Os counted for {batches} batches, a seal and a preparation");
+        assert_eq!(pace.counted(crate::shared::levels::LatencyLevel::Bulk), 0);
+        wal.close().await.expect("failed to close");
+        // none left in flight once the preparation running ahead is done
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pace.writes_in_flight() > 0 {
+            assert!(std::time::Instant::now() < deadline, "a preparation was left counted in flight");
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        }
+    });
+}
+
 /// A segment recovered at a restart is sealed by the first rotation, whether or not anything
 /// was appended to it first (item 187)
 ///

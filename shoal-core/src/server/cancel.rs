@@ -147,6 +147,25 @@ impl CancelBoard {
             .is_some_and(|entry| attempt < entry.before)
     }
 
+    /// The attempt bound recorded for a bundle, if a cancel of it is recorded
+    ///
+    /// One atomic load while nothing is recorded. A coordinator that forwards shares of a bundle
+    /// after taking its cancel reads it, so the cancel follows the forward
+    /// ([Resolved #511](../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection the bundle arrived on
+    /// * `bundle` - The bundle
+    #[must_use]
+    pub fn bound(&self, client: Uuid, bundle: Uuid) -> Option<u64> {
+        // an empty board holds no bound
+        if self.live.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.read().get(&(client, bundle)).map(|entry| entry.before)
+    }
+
     /// Whether any cancel is recorded, so a caller can skip a sweep
     #[inline]
     #[must_use]
@@ -257,6 +276,28 @@ mod tests {
         // and a lower one never lowers it
         board.record(client, bundle, 2, soon());
         assert!(board.covers(client, bundle, 7));
+    }
+
+    /// A bundle's bound is the one its cover is judged by, and nothing is bound before a cancel
+    #[test]
+    fn a_bound_is_what_its_cover_is_judged_by() {
+        let board = CancelBoard::default();
+        let (client, bundle) = (Uuid::new_v4(), Uuid::now_v7());
+        // an empty board binds nothing
+        assert_eq!(board.bound(client, bundle), None);
+        // a cancel's bound is recorded as it was given
+        board.record(client, bundle, 6, soon());
+        assert_eq!(board.bound(client, bundle), Some(6));
+        // a later cancel raises it, and a lower one leaves it
+        board.record(client, bundle, 9, soon());
+        board.record(client, bundle, 3, soon());
+        assert_eq!(board.bound(client, bundle), Some(9));
+        // another bundle, or the same bundle on another connection, is bound by nothing
+        assert_eq!(board.bound(client, Uuid::now_v7()), None);
+        assert_eq!(board.bound(Uuid::new_v4(), bundle), None);
+        // once its connection is forgotten, nothing is bound
+        board.forget_client(client);
+        assert_eq!(board.bound(client, bundle), None);
     }
 
     /// An entry past its deadline is swept, and one before it is kept

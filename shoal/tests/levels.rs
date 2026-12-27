@@ -20,9 +20,11 @@ use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::{Errors, LatencyLevel, PoolConfig, Routing, Shoal, StreamConfig};
 use shoal::server::conf::{Auth, Conf};
+use shoal::server::faults;
 use shoal::server::ShoalPool;
 use shoal::shared::auth::Credentials;
 use shoal::shared::grants::Privileges;
+use shoal::shared::identity::TableId;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
@@ -180,6 +182,8 @@ enum Sent {
     Unnamed,
     /// A get at Critical its principal may not name
     Refused,
+    /// A write of a row at Critical
+    Write,
 }
 
 /// Send one get and take the rank its answer arrived at
@@ -204,6 +208,24 @@ async fn ranked(
     } else {
         WarmGet::new(vec![key]).into()
     };
+    ranked_query(client, level, get, answered).await
+}
+
+/// Send one query and take the rank its answer arrived at
+///
+/// # Arguments
+///
+/// * `client` - The client to send through
+/// * `level` - The level the query names, if any
+/// * `get` - The query
+/// * `answered` - The count every answer takes its rank from
+async fn ranked_query(
+    client: Arc<Client>,
+    level: Option<LatencyLevel>,
+    get: LevelsDbQueryKinds,
+    answered: Arc<AtomicUsize>,
+) -> (usize, Result<(), Errors>) {
+    // the query at its level or none
     let outcome = match level {
         Some(level) => client.at(level).send_one(get).await.map(|_| ()),
         None => client.send_one(get).await.map(|_| ()),
@@ -246,11 +268,16 @@ async fn behind_a_held_queue(
     }
     // every one of them relayed to the shard long before the hold ends
     tokio::time::sleep_until((held + Duration::from_millis(HOLD_MS / 2)).into()).await;
-    // then each get the test sends ahead of them, in its order
+    // then each get the test sends ahead of them, in its order, or a write of the row they read
     for (sent, client, level) in then {
         let answered = answered.clone();
         tasks.spawn(async move {
-            let (rank, outcome) = ranked(client, level, 7, false, answered).await;
+            let (rank, outcome) = if sent == Sent::Write {
+                let write = Warm { id: 7, body: body("written") }.into();
+                ranked_query(client, level, write, answered).await
+            } else {
+                ranked(client, level, 7, false, answered).await
+            };
             (sent, rank, outcome)
         });
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -430,6 +457,346 @@ async fn a_critical_get_without_its_grant_waits_its_turn_and_is_refused() -> Res
         other => panic!("the reader's Critical get was not refused: {other:?}"),
     }
     assert!(refused >= queued * 9 / 10, "the reader's Critical get was answered {refused} of {}", ranks.len());
+    pool.exit()?;
+    Ok(())
+}
+
+/// The log's completions wait at System in a shard's inbox, never behind the requests whose answers wait on them
+/// (item 515)
+///
+/// A standalone write is answered once its log's flush lands, which the loop learns of by a `DataFlushed`; a cluster's
+/// sealed segment, a compacted one and a written checkpoint resolve what waits on them the same way. Before item 515
+/// each waited at Standard, the default of a message no request names, behind every Standard request queued before it.
+#[test]
+fn the_logs_completions_wait_at_system() {
+    use shoal::server::messages::ServerMsg;
+    // where each is placed, as its Debug form, whatever its principal may name
+    let placed = |msg: ServerMsg<LevelsDb>| format!("{:?}", msg.placement(|_| false));
+    assert_eq!(placed(ServerMsg::DataFlushed), "At(System)");
+    assert_eq!(placed(ServerMsg::WalSealed { generation: 1 }), "At(System)");
+    assert_eq!(
+        placed(ServerMsg::SegmentCompacted { table: LevelsDbTableNames::Warm, generation: 1 }),
+        "At(System)"
+    );
+}
+
+/// A Critical write's answer comes ahead of a held shard's queue of Standard gets on a standalone node (item 547,
+/// open; run by hand with `--ignored`)
+///
+/// One shard held while two thousand Standard gets queue behind it, then a write at Critical. The write is handled at
+/// Critical, at about the eightieth message of four thousand, and committed; its answer waits for its log's write and
+/// sync, whose completion the loop takes at System since item 515. It is still answered last: the log's write is a
+/// task of the loop's own task queue, which runs only once the loop suspends, and the loop never suspends while a
+/// message waits, so the write is not even issued until the queue is empty. The same held with twenty thousand gets,
+/// its completion the 40,080th message of 40,080.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "item 547: a write's log I/O waits until its shard's loop goes idle"]
+async fn a_critical_writes_answer_is_not_held_behind_the_standard_queue() -> Result<(), TestError> {
+    // one shard, so every get waits in its one queue
+    let temp_dir = utils::test_dir();
+    let mut pool = ShoalPool::<LevelsDb>::start(utils::build_single_shard_config(&temp_dir))?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = one_connection(&addr, None, true).await?;
+    warm_rows(&client).await?;
+    // the queue filled, then a write at Critical
+    let then = vec![(Sent::Write, client.clone(), Some(LatencyLevel::Critical))];
+    let ranks = behind_a_held_queue(&pool, &client, QUEUED, false, then).await?;
+    for (sent, rank, outcome) in &ranks {
+        assert!(outcome.is_ok(), "the {sent:?} query ranked {rank} failed: {outcome:?}");
+    }
+    let (written, _) = rank_of(&ranks, Sent::Write);
+    eprintln!("the Critical write was answered {written} of {}", ranks.len());
+    // ahead of nearly the whole queue
+    assert!(written < QUEUED / 20, "the Critical write was answered {written} of {}", ranks.len());
+    pool.exit()?;
+    Ok(())
+}
+
+/// The lock every test that holds a table's partition reads takes, since a hold is process wide
+static READS_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How many Bulk gets wait behind a busy shard's Standard level while a held read's answer is raised past them
+const BULK_BACKLOG: usize = 300;
+
+/// The ports of the cluster of one [`an_apply_parked_on_a_bulk_read_is_answered_at_system`] starts, under 32768
+const APPLY_PORTS: (u16, u16) = (24_831, 24_832);
+
+/// Hold the cold partitions' reads, send a Bulk get of one so it parks on its read, keep the shard busy at Standard,
+/// and queue a Bulk backlog behind it, giving back the cold get, the backlog and how many of the backlog were answered
+///
+/// # Arguments
+///
+/// * `pool` - The node, of one shard
+/// * `client` - The client every get goes through
+/// * `busy_ms` - How long the shard is kept busy
+async fn bulk_read_held_behind_a_backlog(
+    pool: &ShoalPool<LevelsDb>,
+    client: &Arc<Client>,
+    busy_ms: u64,
+) -> Result<(tokio::task::JoinHandle<Result<(), Errors>>, JoinSet<Result<(), Errors>>, Arc<AtomicUsize>), TestError> {
+    // nothing held by an earlier test in this binary, so the count below is this test's alone
+    assert_eq!(faults::partition_reads_waiting(), 0, "a partition read is held already");
+    // the cold partitions' reads held, and a Bulk get of one parked on its read, asked again while the partition is
+    // still resident, until the loop's eviction has let it go
+    faults::hold_partition_reads(TableId::of("Cold").0, true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cold = loop {
+        let cold = {
+            let client = client.clone();
+            tokio::spawn(async move { client.at(LatencyLevel::Bulk).send_one(ColdGet::new(vec![7])).await.map(|_| ()) })
+        };
+        // held on its read, or answered from memory
+        while faults::partition_reads_waiting() < 1 && !cold.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if faults::partition_reads_waiting() >= 1 {
+            break cold;
+        }
+        cold.await.expect("the Bulk get's task")?;
+        assert!(Instant::now() < deadline, "the cold partition never left memory");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // the shard kept busy at Standard, so Bulk is given a message only within its bound
+    pool.busy_shard(0, busy_ms)?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // and a Bulk backlog behind it, each get counted as it is answered
+    let answered = Arc::new(AtomicUsize::new(0));
+    let mut backlog = JoinSet::new();
+    for at in 0..BULK_BACKLOG {
+        let (client, answered) = (client.clone(), answered.clone());
+        let key = at as u64 % ROWS;
+        backlog.spawn(async move {
+            let outcome = client.at(LatencyLevel::Bulk).send_one(WarmGet::new(vec![key])).await.map(|_| ());
+            answered.fetch_add(1, Ordering::Relaxed);
+            outcome
+        });
+    }
+    // every one of them relayed to the shard
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok((cold, backlog, answered))
+}
+
+/// A Critical get parked on a Bulk get's partition read is answered at Critical, never behind the Bulk backlog
+/// (item 514)
+///
+/// A cold partition's read held while a Bulk get waits on it, the shard kept busy at Standard and three hundred Bulk
+/// gets queued behind it, then a Critical get of the same partition, which parks on the Bulk get's read. Once the read
+/// is let go its answer, raised to Critical by the get that parked on it, is taken at once: the Critical get is
+/// answered within a second, with most of the Bulk backlog still waiting. Before item 514 the answer waited at Bulk,
+/// behind the backlog, a message every ten milliseconds, seconds in all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_critical_get_parked_on_a_bulk_read_is_answered_at_critical() -> Result<(), TestError> {
+    // the cold partitions' reads are held process wide, so no other test holds them meanwhile
+    let _held = READS_HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // every loop evicting what it compacted, so after a start a partition is read from its archive
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 1;
+    // a cold partition written, and the node started again, so it is read from its archive
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf.clone()).await?;
+    client.send_one(Cold { id: 7, body: body("cold") }).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf).await?;
+    let client = Arc::new(client);
+    warm_rows(&client).await?;
+    // its read held behind a Bulk get, the shard busy and a Bulk backlog queued
+    let (cold, mut backlog, answered) = bulk_read_held_behind_a_backlog(&pool, &client, 8_000).await?;
+    let busy = Instant::now();
+    // a Critical get of the same partition, which parks on the read in flight
+    let critical = {
+        let client = client.clone();
+        tokio::spawn(async move { client.at(LatencyLevel::Critical).send_one(ColdGet::new(vec![7])).await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // the read let go, and the Critical get timed from then
+    faults::hold_partition_reads(TableId::of("Cold").0, false);
+    let released = Instant::now();
+    let outcome = critical.await.expect("the Critical get's task");
+    let took = released.elapsed();
+    let behind = answered.load(Ordering::Relaxed);
+    eprintln!("the Critical get was answered {took:?} after the read, {behind} of {BULK_BACKLOG} Bulk gets before it");
+    assert!(outcome.is_ok(), "the Critical get failed: {outcome:?}");
+    // at once, never behind the Bulk backlog
+    assert!(took < Duration::from_secs(1), "the Critical get waited {took:?} behind the Bulk backlog");
+    assert!(behind < BULK_BACKLOG / 2, "the Bulk backlog was answered first: {behind} of {BULK_BACKLOG}");
+    assert!(busy.elapsed() < Duration::from_secs(8), "the get outlasted the busy shard");
+    // and the Bulk get and the backlog answered too
+    cold.await.expect("the Bulk get's task")?;
+    while let Some(done) = backlog.join_next().await {
+        done.expect("a Bulk get's task")?;
+    }
+    pool.exit()?;
+    Ok(())
+}
+
+/// A Bulk get of a cold partition is answered while its shard is over its memory budget (item 546)
+///
+/// Every loop of a shard over its budget evicts what is listed as evictable. A landed read sends the queries it
+/// released back through the inbox, at their levels, and then the marking that lists its partition as evictable once
+/// they are done. Before item 546 the marking waited at Standard and a Bulk get's replay at Bulk, so the marking was
+/// taken first, the partition evicted before the get replayed, and the get asked for the same read again, forever:
+/// its shard spun on the one partition and the get was never answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_get_of_a_cold_partition_is_answered_over_the_memory_budget() -> Result<(), TestError> {
+    // no other test holds the cold partitions' reads meanwhile
+    let _held = READS_HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // every loop over its budget, so every loop evicts what is listed
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 1;
+    // a cold partition written, and the node started again, so it is read from its archive
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf.clone()).await?;
+    client.send_one(Cold { id: 7, body: body("cold") }).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf).await?;
+    // a Bulk get of it, and one at Standard beside it for comparison, each given ten seconds
+    for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
+        let started = Instant::now();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.at(level).send_one(ColdGet::new(vec![7])),
+        )
+        .await;
+        assert!(answer.is_ok(), "the {level:?} get was never answered over the memory budget");
+        answer.expect("an answer")?;
+        eprintln!("the {level:?} get was answered in {:?}", started.elapsed());
+    }
+    pool.exit()?;
+    Ok(())
+}
+
+/// A cluster of one's conf: a single shard, its control thread sharing cpu 0
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+fn cluster_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    use shoal::server::conf::Cluster as ClusterConf;
+    // a cluster of one on its own ports
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(APPLY_PORTS.0)
+        .control_port(APPLY_PORTS.1);
+    utils::build_single_shard_config(temp_dir).cluster(cluster)
+}
+
+/// Ask a cluster node for an admin change until it is applied
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The change
+fn admin(pool: &ShoalPool<LevelsDb>, kind: shoal::server::AdminKind) {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // asked at the version the node holds now, until it is applied or found applied already
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest { op, expected_version: version, kind: kind.clone() })
+            .expect("an admin answer");
+        match response.outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Write a row until the node admits writes, as a cluster's does once its groups lead
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `row` - The row
+async fn write_once_admitted<Q: Into<LevelsDbQueryKinds> + Clone>(client: &Client, row: Q) -> Result<(), TestError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // written, or refused while the node is not yet serving
+        match client.send_one(row.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                assert!(Instant::now() < deadline, "a write was never admitted: {error:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+/// A replicated apply parked on a Bulk get's partition read goes on at System, never behind the Bulk backlog
+/// (item 513)
+///
+/// A cluster of one. A cold partition's read held while a Bulk get waits on it, the shard kept busy at Standard and
+/// three hundred Bulk gets queued behind it, then an update of the same partition, whose apply waits on the Bulk get's
+/// read. Once the read is let go its answer, raised to System by the apply, is taken at once, and the update is
+/// answered within a second with most of the Bulk backlog still waiting. Before item 513 the answer waited at Bulk, so
+/// the apply, and every write behind it in its group, waited behind the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_apply_parked_on_a_bulk_read_is_answered_at_system() -> Result<(), TestError> {
+    // the cold partitions' reads are held process wide, so no other test holds them meanwhile
+    let _held = READS_HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    use shoal::server::replication::ReplicationVerb;
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir);
+    // a cold partition written once the cluster admits writes
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf.clone()).await?;
+    admin(&pool, shoal::server::AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    write_once_admitted(&client, Cold { id: 7, body: body("cold") }).await?;
+    // the log folded into archives, and the node started again, so it is read from its archive
+    tokio::task::block_in_place(|| -> Result<(), TestError> {
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    })?;
+    drop(client);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<LevelsDb>(conf).await?;
+    let client = Arc::new(client);
+    write_once_admitted(&client, Warm { id: 0, body: body("warm") }).await?;
+    warm_rows(&client).await?;
+    // its read held behind a Bulk get, the shard busy and a Bulk backlog queued
+    let (cold, mut backlog, answered) = bulk_read_held_behind_a_backlog(&pool, &client, 8_000).await?;
+    let busy = Instant::now();
+    // an update of the same partition, whose apply waits on the read in flight
+    let update = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let update = ColdUpdate {
+                partition_key: 7,
+                body: Some(body("updated")),
+            };
+            client.send_one(update).await.map(|_| ())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!update.is_finished(), "the update did not wait on the read: {:?}", update.await);
+    // the read let go, and the update timed from then
+    faults::hold_partition_reads(TableId::of("Cold").0, false);
+    let released = Instant::now();
+    let outcome = update.await.expect("the update's task");
+    let took = released.elapsed();
+    let behind = answered.load(Ordering::Relaxed);
+    eprintln!("the update was answered {took:?} after the read, {behind} of {BULK_BACKLOG} Bulk gets before it");
+    assert!(outcome.is_ok(), "the update failed: {outcome:?}");
+    // at once, never behind the Bulk backlog
+    assert!(took < Duration::from_secs(1), "the apply waited {took:?} behind the Bulk backlog");
+    assert!(behind < BULK_BACKLOG / 2, "the Bulk backlog was answered first: {behind} of {BULK_BACKLOG}");
+    assert!(busy.elapsed() < Duration::from_secs(8), "the update outlasted the busy shard");
+    // and the Bulk get and the backlog answered too
+    cold.await.expect("the Bulk get's task")?;
+    while let Some(done) = backlog.join_next().await {
+        done.expect("a Bulk get's task")?;
+    }
     pool.exit()?;
     Ok(())
 }

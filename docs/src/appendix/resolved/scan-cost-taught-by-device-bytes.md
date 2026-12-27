@@ -109,14 +109,17 @@ busy time, learned a cost, and then waited for their share.
 - **A cost a byte still overcharges large reads after small ones.** A cost learned from 4 KiB reads is their latency
   over 4 KiB, which a mebibyte's sequential read is charged at too. That is now 8 to 27 times less than before, but
   not gone. The cure is a cost of two parts, above.
-- **Small reads count a page against the byte ceiling and trickle.** Beside a busy foreground, the trickle's 2 MiB a
+- **Small reads count a page against the byte ceiling and trickle**, a rotational device's alone since
+  [F175](../../features/latency-levels-at-a-device.md), a solid state device having neither. Beside a busy foreground, the trickle's 2 MiB a
   second holds lone small reads to about 512 a second, where it held 150-byte records, counted as their own bytes, to
   about 14,000.
 - **The planner counts each partition's blocks apart**, so a wave of small records that lie together, which one run
   reads, is planned as many pages. That only binds on a device whose pace holds its scans back, and plans a shorter
   wave there.
-- **A learned cost outlives the scans that taught it.** [W43](../../future-work/scans/latency-levels.md) asks whether a
-  scan's pace should bind at all while nothing else uses its device.
+- **A learned cost outlives the scans that taught it.** ~~[W43](../../future-work/scans/latency-levels.md) asks whether a
+  scan's pace should bind at all while nothing else uses its device.~~ Since
+  [F175](../../features/latency-levels-at-a-device.md) it binds a Bulk scan on a solid state device only while the
+  device's gate is shut, and a Standard or Critical scan never; a rotational device's Bulk scans are held to it even alone.
 - **A device's wakes taught it too.** A solid state drive left idle between a page's reads answered its next in a disk
   seek's time, and on titan's mixed layout that taught the SSD forty times its cost. Since
   [Resolved #467](scan-cost-taught-by-device-wakes.md) a read that may be waking a device that is no rotational disk

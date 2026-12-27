@@ -175,6 +175,20 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   saturating cpu load a piece is charged more than the device's time.
 - **A device's slices on different executors share its one share**, but each has a floor permit of its own. Two slices
   of one device may each have a piece at its floor at once, both taking from the one share.
+- **Two roots on one device that name different media are refused only with scans on.** With `scans.enabled: true`
+  the node's paces are the scans' and its start is refused by name (`ScanResources::new`). With scans off the object
+  store makes its own (`own_paces`, `shoal-core/src/server/objects/mod.rs`): the node starts, says so once at WARN,
+  and drops every root's named media, the agreeing ones too, so each object device's claim decides its pace.
+- **A floor's turns are taken by polling**, not handed out in turn, so a rebuild's piece among many waiting Bulk
+  requests has no bound on its wait ([item 525](../appendix/known-issues.md)).
+- **With scans off, the object store's I/O never reaches the level figures**, its paces being its own
+  ([item 543](../appendix/known-issues.md)).
+- ~~**A client's Bulk read across the lane is bounded by the lane's bound on a reader**, its piece charged from its gate,
+  and its body held outside its holder's budget while it waits.~~ Since
+  [Resolved #522 to #524](../appendix/resolved/object-floor-after-the-draw.md) a Bulk read takes no reader's bound, a
+  piece's clock starts once it holds its buffers and a shed one is charged nothing, and a lane request draws its body
+  before it waits. A local rebuild's write is counted once, and a Bulk `Reclaim` or `DiscardThrough` across the lane runs
+  as an apply ([Resolved #526 and #527](../appendix/resolved/m40-review-edges.md)).
 - **No lab A/B was run.** M40's exit (`m40-exit`) measures the levels whole on the lab, a rebuild beside a Standard
   load among them.
 

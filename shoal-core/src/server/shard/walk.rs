@@ -1459,13 +1459,14 @@ impl QueuedPage {
 /// How many pages waiting on floors and barriers a shard holds for each place in its scan class
 const WAITING_PER_PLACE: usize = 4;
 
-/// A shard's scan pages waiting on their floors and barriers, in all and by principal (F152)
+/// A shard's scan pages waiting on their floors and barriers, in all and by principal (F152), each count a level's
+/// ([Resolved #518](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
 #[derive(Debug, Default)]
 pub(super) struct WaitingPages {
-    /// How many wait
-    pub(super) total: usize,
-    /// How many each principal has waiting, a principal with none not named
-    pub(super) by: HashMap<ScanPrincipal, usize>,
+    /// How many wait at each level, Critical's first
+    pub(super) total: [usize; LatencyLevel::ALL.len()],
+    /// How many each principal has waiting at each level, a principal and level with none not named
+    pub(super) by: HashMap<(ScanPrincipal, LatencyLevel), usize>,
 }
 
 /// Why a shard holds no more of a principal's pages waiting on their floors and barriers
@@ -1636,20 +1637,24 @@ impl Walks {
     /// it may: four for each place in its scan class in all, so a floor raised by hand costs its pages,
     /// never the class ([F152](../../../../docs/src/features/cluster-scan-pages.md)), and half of them a
     /// principal, so one never takes every waiting place another's pages need
-    /// ([Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md))
+    /// ([Resolved #405](../../../../docs/src/appendix/resolved/scan-waits-shared.md)); ~~in all~~ each level's
+    /// apart, as each level has its own places, so Bulk pages waiting never shed a Standard one
+    /// ([Resolved #518](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
     ///
     /// # Arguments
     ///
     /// * `principal` - Who the page is for
-    pub(super) fn waiting_full(&self, principal: &ScanPrincipal) -> Option<WaitingFull> {
+    /// * `level` - The page's level
+    pub(super) fn waiting_full(&self, principal: &ScanPrincipal, level: LatencyLevel) -> Option<WaitingFull> {
         let most = WAITING_PER_PLACE * self.scans.pages_in_flight.max(1);
         let waiting = self.waiting.borrow();
-        if waiting.total >= most {
+        if waiting.total[level.index()] >= most {
             return Some(WaitingFull::Shard);
         }
         // at least one a principal, however small the class
         let share = (most / 2).max(1);
-        (waiting.by.get(principal).copied().unwrap_or(0) >= share).then_some(WaitingFull::Principal)
+        let held = waiting.by.get(&(principal.clone(), level)).copied().unwrap_or(0);
+        (held >= share).then_some(WaitingFull::Principal)
     }
 
     /// The cpu this shard's executor is pinned to, if one

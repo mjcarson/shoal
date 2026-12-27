@@ -100,6 +100,9 @@ pub struct CompletionContext {
     pub word_end: usize,
     /// The word under the cursor, which is empty when the cursor follows whitespace
     pub word: String,
+    /// The latency level an `AT` before the query named, if one did, after which no second `AT` is offered
+    /// ([Resolved #533](../../../../../docs/src/appendix/resolved/m40-review-edges.md))
+    pub level: Option<LatencyLevel>,
 }
 
 /// A single token in the text before the word under the cursor
@@ -282,6 +285,7 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
         word_start: start,
         word_end: cursor,
         word: query[start..cursor].to_string(),
+        level: None,
     };
     // a cursor inside a string literal is typing data, not anything we can complete
     if in_string_literal(&query[..start]) {
@@ -297,10 +301,18 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             (Expecting::Select, Token::Ident(word)) if is_keyword(word, "SELECT") => {
                 Expecting::Star
             }
-            // an AT before it, naming the query's latency level (F173)
-            (Expecting::Select, Token::Ident(word)) if is_keyword(word, "AT") => Expecting::Level,
+            // an AT before it, naming the query's latency level (F173), once at most (Resolved #533)
+            (Expecting::Select, Token::Ident(word)) if is_keyword(word, "AT") && context.level.is_none() => {
+                Expecting::Level
+            }
             // the level it names, after which the query starts as it always does
-            (Expecting::Level, Token::Ident(word)) if LatencyLevel::parse(word).is_ok() => Expecting::Select,
+            (Expecting::Level, Token::Ident(word)) => match LatencyLevel::parse(word) {
+                Ok(level) => {
+                    context.level = Some(level);
+                    Expecting::Select
+                }
+                Err(_) => Expecting::Nothing,
+            },
             // the projection, which is either a star or the name of a projection
             (Expecting::Star, Token::Star) => Expecting::From,
             (Expecting::Star, Token::Ident(_)) => Expecting::From,
@@ -605,11 +617,11 @@ fn field_detail(role: FieldRole, type_name: Option<String>) -> String {
 #[cfg(feature = "shql-complete")]
 fn candidates<S: QuerySupport>(context: &CompletionContext) -> Vec<Suggestion> {
     match &context.expecting {
-        // the keywords and punctuation that hold a query together, and the AT that may name its level first
-        Expecting::Select => vec![
-            keyword_suggestion("SELECT", &context.word),
-            keyword_suggestion("AT", &context.word),
-        ],
+        // the keywords and punctuation that hold a query together, and the AT that may name its level first, unless
+        // one has (Resolved #533)
+        Expecting::Select => std::iter::once(keyword_suggestion("SELECT", &context.word))
+            .chain(context.level.is_none().then(|| keyword_suggestion("AT", &context.word)))
+            .collect(),
         // the latency levels an AT may name (F173)
         Expecting::Level => LatencyLevel::ALL
             .iter()

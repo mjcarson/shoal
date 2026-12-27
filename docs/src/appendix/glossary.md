@@ -484,8 +484,11 @@ on the lab's devices the levels order nothing.
 
 **Leveled inbox** — A shard's messages drained from its channel at each turn into a queue a level, System, Critical,
 Standard and Bulk, the highest level's head taken first and a lower level's within its bound, 10 ms and fifty holds
-(`LeveledInbox`, [F174](../features/latency-levels-in-the-shard.md)). A client's cancel and its connection's end are **fences** in it, behind every
-message the connection sent before them.
+(`LeveledInbox`, [F174](../features/latency-levels-in-the-shard.md)). ~~A client's cancel and its~~ A connection's end ~~are~~ is a
+**fence** in it, behind every message the connection sent before it, and so is a landed read's marking behind the
+queries it released; a client's cancel takes its bound as it is drained and waits at System
+([Resolved #511](resolved/cancel-bounded-at-arrival.md)). A partition read's answer waits at the highest level parked on
+it ([Resolved #514](resolved/waits-raised-to-their-waiters.md)).
 
 **Loaded** — A partition state: fully deserialized in memory, tagged with the generation it
 was last modified in.
@@ -521,7 +524,7 @@ another type ([O165](optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-
 **Kept look** — What the first look a walk's page took at a record found, kept with its bytes
 (`RecordBytes`): the archived type it validated as and its root's position. Set only by `RecordBytes::check`,
 which validates first, ~~and~~ unless the record is verified (since
-[O225](appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step): its read checked its checksum, so it is
+[O225](optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step): its read checked its checksum, so it is
 kept as its type with no validation), and kept by no copy, so every later look at it as that type, its table's span and fold, a
 fold over pieces and the page's encoder, reads it where it lies. A resident record shared with a page keeps its
 load's validation the same way (`SharedRecord`). A `Look` is a table's view of a record through what was kept
@@ -744,7 +747,7 @@ paced by nothing, and shut otherwise, when Bulk is held to its floor, F128's sha
 [F177](../features/latency-levels-at-a-link.md), a Standard or Critical scan's never paced) leaving a node by
 that link takes together, ~~`scans.link_share`~~ `levels.bulk.link_share` since F175, 25% unless set ([F147](../features/scan-link-pace.md)):
 the device's pace bounds what a scan reads, and this what it sends. A node reads each interface's
-speed at its start; each connection writing a scan's answer is paced by the kernel to its part, the
+speed at its start; each connection writing a ~~scan's~~ Bulk scan's answer is paced by the kernel to its part, the
 link's rate shared out among those streaming one there. Loopback is never paced, nor a connection whose peer is
 on the node's own host ([Resolved #423](resolved/own-host-scans-unpaced.md)). A link's speed is its interface's,
 capped by `networking.link_speed` (F177), and a paced connection's packets carry `TC_PRIO_BULK`.

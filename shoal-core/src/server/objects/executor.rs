@@ -409,17 +409,28 @@ async fn run(slice: &Rc<Slice>, op: Op) -> Result<Answer, StoreError> {
 ///
 /// * `op` - The operation
 pub(crate) fn is_apply(op: &Op) -> bool {
+    match op {
+        Op::Apply(..) | Op::Discard(..) => true,
+        Op::Chunk { request, .. } => applies(request),
+        _ => false,
+    }
+}
+
+/// Whether a chunk request is an apply or a discard of a committed write, which runs on the apply queue below the
+/// foreground whoever sends it, a lane's peer or its own node
+/// ([Resolved #527](../../../../docs/src/appendix/resolved/m40-review-edges.md))
+///
+/// # Arguments
+///
+/// * `request` - The request
+#[must_use]
+pub(crate) fn applies(request: &ChunkRequest) -> bool {
     matches!(
-        op,
-        Op::Apply(..)
-            | Op::Discard(..)
-            | Op::Chunk {
-                request: ChunkRequest::Apply { .. }
-                    | ChunkRequest::Discard { .. }
-                    | ChunkRequest::Reclaim { .. }
-                    | ChunkRequest::DiscardThrough { .. },
-                ..
-            }
+        request,
+        ChunkRequest::Apply { .. }
+            | ChunkRequest::Discard { .. }
+            | ChunkRequest::Reclaim { .. }
+            | ChunkRequest::DiscardThrough { .. }
     )
 }
 
@@ -504,16 +515,25 @@ pub(crate) struct AtFloor {
     pace: Arc<TablePace>,
     /// What it took of the share
     taken: u64,
-    /// When it passed its gate
+    /// When it passed its gate, or drew its buffers past it, which its time on its device is counted from
+    /// ([Resolved #523](../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
     started: std::time::Instant,
+    /// Whether it was shed before it ran, so its take is given back whole and its estimate left as it was (Resolved
+    /// #523)
+    shed: bool,
     /// Its slice's one floor permit
     _permit: FloorPermit,
 }
 
 impl Drop for AtFloor {
-    /// The piece is answered: its take settled by the time it took, and its slice's permit given back
+    /// The piece is answered: its take settled by the time it took, or given back whole if it was shed before it
+    /// ran, and its slice's permit given back
     fn drop(&mut self) {
-        self.pace.settle_floor(self.taken, self.started.elapsed());
+        if self.shed {
+            self.pace.refund_floor(self.taken);
+        } else {
+            self.pace.settle_floor(self.taken, self.started.elapsed());
+        }
     }
 }
 
@@ -521,7 +541,7 @@ impl Drop for AtFloor {
 #[derive(Default)]
 pub(crate) struct Passed {
     /// Its floor, if its gate was shut, settled as it drops
-    _floor: Option<AtFloor>,
+    floor: Option<AtFloor>,
     /// A scrub's one permit on its slice
     _scrubbing: Option<crate::server::devices::Scrubbing>,
 }
@@ -587,7 +607,7 @@ pub(crate) async fn bulk_gate(slice: &Rc<Slice>, bytes: u64, pass: Pass) -> Pass
                 pace.pace.count_take(true);
             }
             return Passed {
-                _floor: None,
+                floor: None,
                 _scrubbing: scrubbing,
             };
         }
@@ -624,10 +644,11 @@ pub(crate) async fn bulk_gate(slice: &Rc<Slice>, bytes: u64, pass: Pass) -> Pass
         }
         pace.pace.count_take(false);
         return Passed {
-            _floor: Some(AtFloor {
+            floor: Some(AtFloor {
                 pace: pace.pace.clone(),
                 taken,
                 started: std::time::Instant::now(),
+                shed: false,
                 _permit: permit,
             }),
             _scrubbing: scrubbing,
@@ -642,7 +663,28 @@ pub(crate) struct Gated {
     /// A rebuild's or a move's count, which a scrub waits out
     _recovering: Option<crate::server::devices::Recovering>,
     /// What it passed its gate with: its floor and a scrub's permit (F179)
-    _passed: Passed,
+    passed: Passed,
+}
+
+impl Gated {
+    /// Count its piece's time on its device from now, once the buffers it drew past its gate are held, so its wait
+    /// for them is never charged to its device's share nor taken as its floor's next estimate
+    /// ([Resolved #523](../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
+    pub(crate) fn drawn(&mut self) {
+        // its floor's clock, if its gate was shut
+        if let Some(floor) = self.passed.floor.as_mut() {
+            floor.started = std::time::Instant::now();
+        }
+    }
+
+    /// Let its piece go shed before it ran: its floor's take given back whole and its estimate left as it was
+    /// (Resolved #523)
+    pub(crate) fn shed(mut self) {
+        // its floor, if its gate was shut, given back as it drops
+        if let Some(floor) = self.passed.floor.as_mut() {
+            floor.shed = true;
+        }
+    }
 }
 
 /// Wait for a background or a scrub's request's gate, and answer the request as it is served with
@@ -682,7 +724,7 @@ pub(crate) async fn gate(slice: &Rc<Slice>, request: ChunkRequest) -> (ChunkRequ
                 served_as(ChunkRequest::Background(inner)),
                 Some(Gated {
                     _recovering: Some(held),
-                    _passed: passed,
+                    passed: passed,
                 }),
             )
         }
@@ -693,7 +735,7 @@ pub(crate) async fn gate(slice: &Rc<Slice>, request: ChunkRequest) -> (ChunkRequ
                 served_as(ChunkRequest::Scrub(inner)),
                 Some(Gated {
                     _recovering: None,
-                    _passed: passed,
+                    passed: passed,
                 }),
             )
         }
@@ -716,7 +758,7 @@ pub(crate) async fn client_bulk_gate(slice: &Rc<Slice>, kind: Option<IoKind>) ->
     }
     Gated {
         _recovering: None,
-        _passed: passed,
+        passed: passed,
     }
 }
 
@@ -827,9 +869,12 @@ fn take_piece(
         .as_ref()
         .filter(|_| level != LatencyLevel::Bulk && gated.is_none())
         .map(|slice| slice.state().foreground());
-    // and every piece is a write on its device at its level until it is answered (F179)
+    // and every piece is a write on its device at its level until it is answered (F179), but a background one,
+    // which its gate counted at Bulk already, as the lane counts it
+    // ([Resolved #526](../../../../docs/src/appendix/resolved/m40-review-edges.md))
     let io = slice
         .as_ref()
+        .filter(|_| gated.is_none())
         .and_then(|slice| slice.device_pace())
         .map(|pace| pace.io(level, IoKind::Write));
     // the answer goes back on the request's own channel, which has room for the one answer
@@ -1105,15 +1150,17 @@ async fn serve(
                 ..
             } = request;
             // a Bulk request's gate, before it draws anything, held until it is answered (F179)
-            let gated = match (&slice, bulk) {
+            let mut gated = match (&slice, bulk) {
                 (Some(slice), true) => Some(client_bulk_gate(slice, io).await),
                 _ => None,
             };
-            // the operation's buffers from the budget, or shed by name
+            // the operation's buffers from the budget, or shed by name, a shed Bulk request's floor given back whole
+            // (Resolved #523)
             let permit: Option<Permit> = if draw > 0 {
                 match budget.draw(draw, DRAW_WAIT).await {
                     Ok(permit) => Some(permit),
                     Err(error) => {
+                        gated.take().map(Gated::shed);
                         let _ = reply.send(Err(error)).await;
                         return;
                     }
@@ -1121,6 +1168,11 @@ async fn serve(
             } else {
                 None
             };
+            // a Bulk request's time on its device counted from now, its wait for its buffers no part of it (Resolved
+            // #523)
+            if let Some(gated) = gated.as_mut() {
+                gated.drawn();
+            }
             let answer = match slice {
                 Some(slice) => {
                     // in flight on its slice, which a background request waits out, unless it is Bulk
@@ -1149,6 +1201,11 @@ async fn serve(
                 }
                 None => Err(StoreError::UnknownSlice(id)),
             };
+            // a Bulk request shed for its buffers in its store ran nothing on its device: its floor given back whole
+            // (Resolved #523)
+            if matches!(answer, Err(StoreError::Budget { .. })) {
+                gated.take().map(Gated::shed);
+            }
             let _ = reply.send(answer).await;
             drop(permit);
             drop(gated);

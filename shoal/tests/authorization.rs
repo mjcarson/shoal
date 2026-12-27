@@ -258,6 +258,19 @@ async fn a_critical_request_without_its_grant_is_refused() -> Result<(), TestErr
     let options = shoal::client::SendOptions::new().latency(LatencyLevel::Critical);
     let refused = owner.send_one_with(LedgerGet::new(vec!["alice".to_string()]), &options).await;
     assert_eq!(refusal_of(refused).map(|(code, _)| code), Some(ErrorCode::Unauthorized));
+    // none of the three refusals counted or timed as a Critical answer, its principal never placed at Critical
+    // ([Resolved #529](../../docs/src/appendix/resolved/level-figures-attributed.md))
+    let mut critical_answers = 0;
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Queries)
+        .expect("the shards answered")
+    {
+        let shard: shoal::server::replication::QueryCounters =
+            serde_json::from_value(answer.expect("a shard's counters")).expect("counters read back");
+        // Critical's first
+        critical_answers += shard.level_answers[0];
+    }
+    assert_eq!(critical_answers, 0, "a refused Critical request was counted as a Critical answer");
     // Standard and Bulk need no grant of their own
     for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
         let response = owner.at(level).send_one(LedgerGet::new(vec!["alice".to_string()])).await?;

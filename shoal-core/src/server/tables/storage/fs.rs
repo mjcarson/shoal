@@ -54,6 +54,7 @@ use super::{
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
 use crate::server::replication::{ArchivedCut, LostArchive};
+use crate::server::shard::inbox::LoadLevel;
 use crate::server::stage_profile::StageDurability;
 #[cfg(feature = "stage-profile")]
 use crate::server::stage_profile::StageStamps;
@@ -1379,7 +1380,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         partition_id: u64,
         span: &Span,
         merge: bool,
-        latency: LatencyLevel,
+        level: LoadLevel,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // ask the archive map what it can say without a read: a partition it rules out hasn't been
@@ -1398,8 +1399,9 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                         span: span.clone(),
                         // a merge's pieces are decoded by the loader, a step each (O201)
                         merge,
-                        // and the read runs in its level's queue (F174)
-                        latency,
+                        // and the read runs in its level's queue, its answer at the level of what waits on it (F174,
+                        // Resolved #513 and #514)
+                        level,
                     })
                     .await?;
                 // return true to let our caller know we are loading this
@@ -1422,6 +1424,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     /// * `partition_id` - The partition
     /// * `span` - The span of the write asking for the decode
     /// * `pieces` - Every piece the table holds, as its validation found it
+    /// * `level` - The level the decoded copy waits at, raised by whatever parks on it (Resolved #513 and #514)
     /// * `loader_tx` - The channel to send the request on
     async fn decode_resident<N: TableNameSupport>(
         &self,
@@ -1429,6 +1432,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         partition_id: u64,
         span: &Span,
         pieces: Vec<crate::tables::partitions::CheckedRecord>,
+        level: LoadLevel,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // the pieces go to the loader by handle, nothing read
@@ -1439,6 +1443,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                 // the decode belongs in the trace of the write asking for it
                 span: span.clone(),
                 pieces,
+                // and its copy waits at the level of what waits on it
+                level,
             })
             .await?;
         Ok(true)

@@ -75,9 +75,12 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
   what they hold together.
 - **The level picks the places, not the table.** The acceptance test queues a Bulk page of the same table as the
   Standard one, and it still waits.
-- **A passed-over draw is served after F174's bound.** It is the bound a shard's inbox uses for a lower level's
-  message, so a Bulk draw passed over waits as a Bulk message does. A forced draw is never displaced, so it is served
-  at most one draw's time after it is forced.
+- **A passed-over draw is served after F174's bound,** passed over for the bound with no gap as long as it between two
+  overtakes ([Resolved #517](../appendix/resolved/leveled-draws-keep-their-bound.md)): one overtake forces nothing. It is the bound a
+  shard's inbox uses for a lower level's message, so a Bulk draw passed over waits as a Bulk message does. ~~A forced
+  draw is never displaced, so it is served at most one draw's time after it is forced.~~ A forced draw holds every other
+  level off for a draw's wait at most (`LEVEL_FORCED_HOLD`, 250 ms); past it, still with no room, it is served as its
+  level is, and no draw is shed for the time it held it off.
 - **The choice of who draws next is made by whoever asks next, never by the waiter that leaves.** A waiter dropped
   at one instant would otherwise choose by a clock that the next asker's no longer matches. The unit tests pass their
   own `now`, so each test decides exactly when a head is forced.
@@ -107,9 +110,18 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
   [F180](bench-latency-levels.md) a node's figures count each level's pages, queued pages and sheds apart, and the scan
   budget's forced draws a level (`LevelFigures::budget_forced`); `ScanPageFigures` still sum them.
 - **A forced Bulk draw holds back every `try_draw`, Critical's too,** for the time it takes to draw, a few
-  microseconds once room is there.
+  microseconds once room is there, and up to `LEVEL_FORCED_HOLD` (250 ms) while there is none
+  ([Resolved #517](../appendix/resolved/leveled-draws-keep-their-bound.md)), where before it held them until its room
+  was given back.
 - **Within the scan queue, a Standard page's task still runs beside Bulk pages' tasks.** Every page runs in the scan
   queue whatever its level (F174), and only its I/O carries its level (F175, F176).
+- ~~**Pages waiting on their floors and barriers share one cap a shard.**~~ Since
+  [Resolved #518](../appendix/resolved/standard-reads-at-their-level.md) each level has its own, as its places do, so Bulk
+  pages waiting never shed a Standard one.
+- **A principal's unwritten answers share one allowance across levels** (F148's half of the budget), so a Bulk export
+  whose answers its link's share holds can shed its own Standard page ([item 542](../appendix/known-issues.md)).
+- **Standard on a whole scan, a listing or an aggregate takes no grant,** and so takes Standard's places, apart from
+  Bulk's, by naming it ([item 537](../appendix/known-issues.md), its question Q64).
 
 ## Invariants to uphold
 

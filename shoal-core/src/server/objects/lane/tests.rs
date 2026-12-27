@@ -1348,6 +1348,151 @@ fn a_read_whose_answer_does_not_come_is_refused_at_its_bound() {
     store_b.stop();
 }
 
+/// A discard through a sequence named Bulk across the lane runs as an apply, as it does on its own node, and never
+/// waits at its holder's floor ([Resolved #527](../../../../../docs/src/appendix/resolved/m40-review-edges.md))
+#[test]
+fn a_bulk_discard_through_across_the_lane_runs_as_an_apply() {
+    let (root_a, root_b) = (dir(), dir());
+    let (store_a, store_b, holder, acceptor) = pair(root_a.path(), root_b.path(), 0, None);
+    let chunk = chunk_of(84);
+    let base = Label { sequence: 0, tag: 0x816 };
+    let slice = store_b.slice_state(holder.slice).expect("B serves its slice");
+    futures::executor::block_on(async {
+        // the chunk written whole to B's slice, on B's own store
+        let wrote = store_b
+            .send(holder, ChunkRequest::Write(piece(chunk, base, 0, bytes(CHUNK as usize), true)))
+            .await
+            .expect("sent");
+        assert_eq!(answer_of(wrote).await, ChunkReply::Done);
+    });
+    // B's slice busy and its one floor permit held, so nothing at its floor passes
+    let held = slice.foreground();
+    let floor = slice.try_floor().expect("the slice's floor permit");
+    let discard = ask_apart(&store_a.at(LatencyLevel::Bulk), holder, ChunkRequest::DiscardThrough { chunk, through: 0 });
+    let answered = discard.recv_timeout(Duration::from_secs(5));
+    drop(floor);
+    drop(held);
+    assert_eq!(
+        answered.expect("a Bulk discard through a sequence waited at its holder's floor"),
+        ChunkReply::Done
+    );
+    acceptor.join().expect("the acceptor ran");
+    store_a.stop();
+    store_b.stop();
+}
+
+/// A client's Bulk request across the lane draws the body it crossed with from its holder's budget before it waits at
+/// its floor, so requests held there hold their bodies inside the budget
+/// ([Resolved #524](../../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
+#[test]
+fn a_bulk_requests_body_is_drawn_before_it_waits_at_its_floor() {
+    let (root_a, root_b) = (dir(), dir());
+    let (store_a, store_b, holder, acceptor) = pair(root_a.path(), root_b.path(), 0, None);
+    let chunk = chunk_of(83);
+    let base = Label { sequence: 0, tag: 0x806 };
+    let staged = Label { sequence: 1, tag: 0x806 };
+    let slice = store_b.slice_state(holder.slice).expect("B serves its slice");
+    let used = || store_b.budgets().iter().map(|(used, _, _)| *used).sum::<u64>();
+    futures::executor::block_on(async {
+        // the chunk written whole to B's slice, on B's own store
+        let wrote = store_b
+            .send(holder, ChunkRequest::Write(piece(chunk, base, 0, bytes(CHUNK as usize), true)))
+            .await
+            .expect("sent");
+        assert_eq!(answer_of(wrote).await, ChunkReply::Done);
+    });
+    // B's slice busy and its one floor permit held, so a Bulk request from A waits at its floor
+    let held = slice.foreground();
+    let floor = slice.try_floor().expect("the slice's floor permit");
+    let new = vec![9u8; UNIT as usize];
+    let stage = ChunkRequest::StageUnits {
+        chunk,
+        makes: staged,
+        expects: vec![base],
+        length: CHUNK,
+        unit_bytes: UNIT,
+        units: vec![UnitBytes {
+            index: 1,
+            crc: crc64(&new),
+            bytes: new.clone().into(),
+        }],
+    };
+    let waiting = ask_apart(&store_a.at(LatencyLevel::Bulk), holder, stage);
+    // its body counted in B's budget while it waits there
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while used() < u64::from(UNIT) {
+        assert!(Instant::now() < deadline, "a Bulk request waiting at its floor held its body outside its holder's budget");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(waiting.try_recv().is_err(), "the Bulk request was answered while its floor was held");
+    // let go, it is served, and its draw given back
+    drop(floor);
+    drop(held);
+    assert_eq!(waiting.recv_timeout(Duration::from_secs(10)).expect("the Bulk request was answered"), ChunkReply::Done);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while used() > 0 {
+        assert!(Instant::now() < deadline, "a served Bulk request's draw was never given back");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    acceptor.join().expect("the acceptor ran");
+    store_a.stop();
+    store_b.stop();
+}
+
+/// A client's Bulk read across the lane waits at its holder's floor as a rebuild's read does, and is never refused at
+/// the lane's bound on a reader's answer while its holder still serves it
+/// ([Resolved #522](../../../../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
+#[test]
+fn a_bulk_read_across_the_lane_is_not_refused_at_a_readers_bound() {
+    let (root_a, root_b) = (dir(), dir());
+    // A waits half a second for a reader's answer
+    let transport = Transport {
+        object_read_timeout: crate::server::conf::cluster::DurationSpec(Duration::from_millis(500)),
+        ..Transport::default()
+    };
+    let (store_a, store_b, holder, acceptor) = pair_over(root_a.path(), root_b.path(), 0, None, transport);
+    let chunk = chunk_of(82);
+    let base = Label { sequence: 0, tag: 0x7f6 };
+    let read = ChunkRequest::Read {
+        chunk,
+        offset: 0,
+        len: CHUNK,
+        labels: vec![base],
+    };
+    futures::executor::block_on(async {
+        // the chunk written whole to B's slice, and read once across the lane to open it
+        let wrote = store_b
+            .send(holder, ChunkRequest::Write(piece(chunk, base, 0, bytes(CHUNK as usize), true)))
+            .await
+            .expect("sent");
+        assert_eq!(answer_of(wrote).await, ChunkReply::Done);
+        let mut last = None;
+        for _ in 0..20 {
+            let reply = store_a.ask_holder(holder, read.clone()).await;
+            if matches!(reply, ChunkReply::Bytes { .. }) {
+                last = None;
+                break;
+            }
+            last = Some(reply);
+        }
+        assert!(last.is_none(), "the setup's read across the lane was never answered: {last:?}");
+    });
+    // B's answers held past A's bound, as a holder whose floor holds a Bulk read holds its answer
+    crate::server::objects::faults::hold_answers(holder.slice, true);
+    let bulk = ask_apart(&store_a.at(LatencyLevel::Bulk), holder, read.clone());
+    let early = bulk.recv_timeout(Duration::from_millis(1500));
+    crate::server::objects::faults::hold_answers(holder.slice, false);
+    assert!(early.is_err(), "a Bulk read was answered {early:?} while its answer was held, a reader's bound past");
+    match bulk.recv_timeout(Duration::from_secs(10)) {
+        Ok(ChunkReply::Bytes { label, .. }) => assert_eq!(label, base),
+        Ok(other) => panic!("a Bulk read held past a reader's bound was answered {other:?}"),
+        Err(_) => panic!("a Bulk read was still waiting after its answer was let go"),
+    }
+    acceptor.join().expect("the acceptor ran");
+    store_a.stop();
+    store_b.stop();
+}
+
 /// A read of a slice on its own node counts in that slice's queue from the moment it chooses the
 /// slice, not only once the slice's executor takes it from its mailbox. Under load sixteen reads of
 /// a pool of copies on disks each chose while their slice's executor had taken none of them, so each

@@ -840,6 +840,18 @@ where
         if buckets.contains(&table.as_str()) && !ctx.dataset.objects.iter().any(|objects| objects.bucket == *table) {
             bail!("the scan event lists {table} but the dataset describes none of its objects: give it a {table}.yaml");
         }
+        // its level through the admin walk only where the walk would read it: a listing's pages and an ordered
+        // scan's go through a client whatever the path, as the arm's driver is built
+        // ([Resolved #536](../../../docs/src/appendix/resolved/m40-review-edges.md))
+        if let Some(level) = spec.event_level {
+            let listed = !served.contains(&table.as_str()) && buckets.contains(&table.as_str());
+            let ordered = tables
+                .iter()
+                .any(|source| source.scan().table == *table && !source.placements().is_empty());
+            if let Some(why) = walked_event_level(spec.scan_path, level, listed, ordered) {
+                bail!(why);
+            }
+        }
     }
     // an ordered arm's table is one of the dataset's that declares an order, whose preload wrote a placement
     // value for it to read (F168)
@@ -2636,6 +2648,28 @@ where
     Ok(run)
 }
 
+/// Why the scan event's level is refused, if it is: the admin walk would read its table, and no walk is a client's
+/// request to name a level; a listing's or an ordered scan's pages go through a client whatever the path
+/// ([F180](../../../docs/src/features/bench-latency-levels.md),
+/// [Resolved #536](../../../docs/src/appendix/resolved/m40-review-edges.md))
+///
+/// # Arguments
+///
+/// * `path` - The path the spec scans by
+/// * `level` - The event's level
+/// * `listed` - Whether the event lists a bucket
+/// * `ordered` - Whether the event's table declares an order its preload writes rows of
+fn walked_event_level(path: ScanPath, level: shoal::client::LatencyLevel, listed: bool, ordered: bool) -> Option<String> {
+    // only a table the walk reads goes without the level
+    (path == ScanPath::Walk && !listed && !ordered).then(|| {
+        format!(
+            "--event-level {} names a level for the scan event, whose table the admin walk (--scan-path walk) reads \
+             and no client request names; scan through client pages (--scan-path pages)",
+            level.name()
+        )
+    })
+}
+
 /// Whether a table is the one the run's paced stream drives, which the main load leaves alone
 ///
 /// # Arguments
@@ -2887,6 +2921,21 @@ fn preload_bundle(bundles: &[usize], widest_row: u64) -> usize {
 mod tests {
     use super::*;
     use shoal::serde_json::json;
+
+    /// The scan event's level through the admin walk is refused only where the walk reads its table: a listing and an
+    /// ordered scan go through a client whatever the path, and client pages always do
+    /// ([Resolved #536](../../../docs/src/appendix/resolved/m40-review-edges.md))
+    #[test]
+    fn a_scan_events_level_is_refused_only_where_the_walk_reads_its_table() {
+        let level = shoal::client::LatencyLevel::Standard;
+        // a table the walk reads
+        let refused = walked_event_level(ScanPath::Walk, level, false, false).expect("a walked table's level was taken");
+        assert!(refused.contains("--event-level standard") && !refused.contains("  "), "{refused}");
+        // a listing, an ordered scan, or any table through client pages
+        assert_eq!(walked_event_level(ScanPath::Walk, level, true, false), None);
+        assert_eq!(walked_event_level(ScanPath::Walk, level, false, true), None);
+        assert_eq!(walked_event_level(ScanPath::Pages, level, false, false), None);
+    }
 
     /// An answer from two current members, one on a build with query figures and one without
     fn answer() -> crate::cluster::stats::StatsModel {

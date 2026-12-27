@@ -1339,12 +1339,13 @@ fn judge_group<D: ShoalDatabase>(
     })
 }
 
-/// A page counted waiting on its floors and barriers, in all and by its principal, until it is dropped
+/// A page counted waiting on its floors and barriers, in all and by its principal, at its level, until it is dropped
+/// ([Resolved #518](../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
 struct Waiting {
     /// Its shard's count of pages waiting
     count: std::rc::Rc<std::cell::RefCell<super::walk::WaitingPages>>,
-    /// Who the page is for
-    principal: ScanPrincipal,
+    /// Who the page is for, and its level
+    held: (ScanPrincipal, LatencyLevel),
 }
 
 impl Waiting {
@@ -1354,25 +1355,34 @@ impl Waiting {
     ///
     /// * `count` - Its shard's count of pages waiting
     /// * `principal` - Who the page is for
-    fn hold(count: std::rc::Rc<std::cell::RefCell<super::walk::WaitingPages>>, principal: ScanPrincipal) -> Self {
+    /// * `level` - The page's level
+    fn hold(
+        count: std::rc::Rc<std::cell::RefCell<super::walk::WaitingPages>>,
+        principal: ScanPrincipal,
+        level: LatencyLevel,
+    ) -> Self {
         {
             let mut waiting = count.borrow_mut();
-            waiting.total += 1;
-            *waiting.by.entry(principal.clone()).or_default() += 1;
+            waiting.total[level.index()] += 1;
+            *waiting.by.entry((principal.clone(), level)).or_default() += 1;
         }
-        Waiting { count, principal }
+        Waiting {
+            count,
+            held: (principal, level),
+        }
     }
 }
 
 impl Drop for Waiting {
-    /// The page waits no longer, a principal with none left forgotten
+    /// The page waits no longer, a principal with none left at its level forgotten
     fn drop(&mut self) {
         let mut waiting = self.count.borrow_mut();
-        waiting.total = waiting.total.saturating_sub(1);
-        if let Some(held) = waiting.by.get_mut(&self.principal) {
+        let level = self.held.1.index();
+        waiting.total[level] = waiting.total[level].saturating_sub(1);
+        if let Some(held) = waiting.by.get_mut(&self.held) {
             *held = held.saturating_sub(1);
             if *held == 0 {
-                waiting.by.remove(&self.principal);
+                waiting.by.remove(&self.held);
             }
         }
     }
@@ -3277,16 +3287,18 @@ where
         // and so is one past what the shard holds waiting, which a floor raised by hand would fill, or
         // past its principal's half of them, so one tenant never takes every waiting place (#405), a
         // connection the tenant on a node that authenticates nobody (#401)
-        if let Some(full) = self.walks.waiting_full(&call.holder) {
+        if let Some(full) = self.walks.waiting_full(&call.holder, latency) {
             self.walks.client.shed_waiting += 1;
             let (why, cause) = match full {
                 super::walk::WaitingFull::Shard => (
-                    "this shard holds as many scan pages waiting on their floors and barriers as it may".to_owned(),
+                    format!(
+                        "this shard holds as many scan pages waiting on their floors and barriers as it may, at {latency}"
+                    ),
                     super::walk::ShedCause::Full,
                 ),
                 super::walk::WaitingFull::Principal => (
                     format!(
-                        "{} holds its share of this shard's scan pages waiting on their floors and barriers",
+                        "{} holds its share of this shard's scan pages waiting on their floors and barriers, at {latency}",
                         call.holder
                     ),
                     super::walk::ShedCause::Share,
@@ -3298,7 +3310,7 @@ where
             return Err(WalkRefusal::new(ErrorCode::Internal, "a standalone node's page waited on a group"));
         };
         // counted waiting until its task ends, however it ends, in all and by its holder
-        let waiting = Waiting::hold(self.walks.waiting.clone(), call.holder.clone());
+        let waiting = Waiting::hold(self.walks.waiting.clone(), call.holder.clone(), latency);
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // its first draw goes back while it waits, and is drawn again in its turn once it is done
@@ -4114,16 +4126,21 @@ where
     /// * `client` - The connection
     /// * `span` - The page's span
     /// * `page` - The page
+    /// * `attempt` - This attempt at the page, minted as the shard drained it, which a cancel of it is bounded by
+    ///   (F75, [Resolved #511](../../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md))
     #[instrument(name = "Shard::handle_scan_frame", skip_all, fields(%client, page = %page.page))]
-    pub(super) async fn handle_scan_frame(&mut self, client: Uuid, span: Span, page: ScanPage) {
+    pub(super) async fn handle_scan_frame(&mut self, client: Uuid, span: Span, page: ScanPage, attempt: u64) {
         // a connection that has gone has nobody to answer
         let Some(reply_tx) = self.client_map.get(&client).cloned() else {
             return;
         };
-        // this attempt at the page, which a cancel of it is bounded by (F75)
-        let attempt = self.next_attempt;
-        self.next_attempt += 1;
         let id = page.page;
+        // a page its client cancelled while it waited at its level is never served, as a page read when its cancel
+        // came stops at its next step: the cancel's answer, already written, is its one answer (Resolved #511)
+        if self.comms.cancels().covers(client, id, attempt) {
+            self.walks.client.cancelled += 1;
+            return;
+        }
         // what is refused here is answered here, once, by name
         let table = match self.judge_scan(client, &page) {
             Ok(table) => table,

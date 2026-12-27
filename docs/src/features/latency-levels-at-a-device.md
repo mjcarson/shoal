@@ -94,7 +94,11 @@ Two choices were made with the user on 2026-12-26:
   table's own) overrides the kernel's probe for that root's device.
   - `Storage::named_media()` lists every root that names one, and `Paces::with_media` maps each to its device before
     any pace is made.
-  - Two roots on one device that name different media are refused by name at the start.
+  - Two roots on one device that name different media are refused by name at the start of a node whose scans are on
+    (`ScanResources::new`). With `scans.enabled: false` a node makes no table pace and no root's media is checked
+    for its tables; since [F179](latency-levels-in-the-object-store.md) the object store's own paces read them, and
+    there such a pair is said once at WARN and every root's named media dropped, each object device's claim deciding
+    its pace.
   - Left out, the probe decides, and `SHOAL_TEST_ROTATIONAL=1` makes every unnamed device rotational, as before.
 - **shoaladm** passes an inventory's `levels` map through to every node's file as it passes `scans`, and the wizard
   keeps it across an edit.
@@ -138,7 +142,14 @@ Two choices were made with the user on 2026-12-26:
   table's device leaves the gate open.~~ Since [F179](latency-levels-in-the-object-store.md) every object I/O is counted at its level on its device's
   pace, in a slot of its executor's own, and the object store's Bulk pieces consult the same gate.
 - **I/O outside the paths in the table is not counted**: a start's load and compaction of its intent logs, a
-  snapshot's install, a restore. None of them runs beside a scan's foreground in the lab's workloads.
+  snapshot's install, a restore, and a snapshot's cut's reads, which run beside the log on a cluster (left uncounted by
+  [Resolved #521](../appendix/resolved/standard-reads-at-their-level.md), which counts the log's preparations and seals:
+  counting the cut shuts the gate for every snapshot, which wants an A/B). None of the others runs beside a scan's
+  foreground in the lab's workloads.
+- **A root whose device the probe cannot read is gated as solid state**, with no ceiling, a rotational disk under btrfs,
+  ZFS, NFS or overlay among them ([item 541](../appendix/known-issues.md)). A root's `media` names it.
+- **Two roots on one device that name different media are refused only with scans on**; with scans off the object
+  store warns and drops them ([F179](latency-levels-in-the-object-store.md#limitations)).
 - **A Standard or Critical page is bounded by nothing at its device**: no place and no depth, only its own page's
   reads and `scans.pages_in_flight`.
 - ~~**No SQE carries its level's I/O priority yet.** That is [m40-ioprio](../future-work/scans/latency-levels.md#a-device).~~

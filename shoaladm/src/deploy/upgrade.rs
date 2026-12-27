@@ -385,6 +385,10 @@ impl Deployment {
         if rollback {
             return Ok(());
         }
+        // the wire its grants are judged from: the one they were last made at, or the one active before this upgrade
+        // activates anything if that is lower or no record says (Resolved #419, #530)
+        let activated_before = u8::try_from(model.activated_wire).unwrap_or(u8::MAX);
+        let seeded_from = super::ops::grants_from(record.seeded_through, activated_before);
         match (activation_target(&model), activate) {
             (Some(wire), true) => self.activate(&shoal, model.version, wire).await?,
             (Some(wire), false) => {
@@ -402,18 +406,20 @@ impl Deployment {
                 }
             }
         }
-        // the inventory's grants of `scan` and `critical`, which a bootstrap below their wire versions,
-        // or one whose activation or grants failed part way, committed without them, made whole as far
-        // as the activated wire allows: a grant of what is held changes nothing, so this is safe again
-        // and again (Resolved #419, F173)
+        // the inventory's grants of `scan` and `critical`, which a bootstrap below their wire versions, or one whose
+        // activation or grants failed part way, committed without them, granted for each version crossed since they
+        // were last made (Resolved #419, F173), ~~made whole on every activation~~, which undid a revoke made since;
+        // nothing crossed since grants nothing ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
         if activate {
             let model = crate::cluster::poll(&shoal)
                 .await
                 .map_err(|error| eyre!(error))?;
-            if model.activated_wire >= u64::from(shoal::shared::protocol::SCAN_WIRE_VERSION) {
-                let activated = u8::try_from(model.activated_wire).unwrap_or(u8::MAX);
-                self.grant_seeded_scans(&shoal, activated).await?;
-            }
+            let activated = u8::try_from(model.activated_wire).unwrap_or(u8::MAX);
+            self.grant_seeded_scans(&shoal, seeded_from, activated).await?;
+            // made through this wire, which the next activation grants on from
+            let mut record = self.state.record()?;
+            record.seeded_through = Some(activated);
+            self.state.save(&record)?;
         }
         // and the schema, when this build's appends to the one the cluster committed and every
         // member runs it: an extension is the same boundary as an activation, so it is asked

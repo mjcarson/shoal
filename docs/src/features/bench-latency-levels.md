@@ -48,8 +48,12 @@ the percentiles are over roughly the last ten seconds, as F65's are.
   (`LatencyLevel::or_default`). A bundle that names none is counted at Standard, a client's scan page at Bulk.
 - **An answer is counted at a level through its bundle's clock.** `QueryMeter::arrived` keeps the bundle's level in its
   `BundleClock`, and `answered` bumps that level's count and its latency bucket beside its kind's
-  (`QueryCounters::level_answers`, `level_latency`). Every frame is clocked (`LATENCY_SAMPLE_EVERY` is 1), so every
-  answer written is counted. One a cancel left unwritten is counted at none, as at its kind.
+  (`QueryCounters::level_answers`, `level_latency`). Every frame is clocked (`LATENCY_SAMPLE_EVERY` is 1), so ~~every
+  answer written is counted~~ every answer written is counted at its level while its frame has a clock. A shard keeps
+  at most `MAX_CLOCKS` (65,536) clocks at once (`shoal-core/src/server/shard/meter.rs`): a frame that arrives past
+  that, or an empty one, gets none, and its answers are counted at their kind but neither counted nor timed at any
+  level. One a cancel
+  left unwritten is counted at none, as at its kind.
 - **The node's own figures are read by every shard alike**, and `LevelsFigures::absorb` takes them once, by the
   largest, as `ScanFigures::absorb` takes the budget's. A shard's own counts are summed.
 - **`LeveledTurns::forced` is one count a level** (`forced_at`). `forced()` stays their sum, which `Budget::forced`
@@ -62,7 +66,7 @@ the percentiles are over roughly the last ten seconds, as F65's are.
 | Flag | Spec field | What it does |
 | --- | --- | --- |
 | `--levels critical,standard,bulk` | `levels` | Every arm once a level, its id naming it before its event |
-| `--event-level <level>` | `event_level` | The `scan` event's scan or listing at the level, Bulk if not given |
+| `--event-level <level>` | `event_level` | The `scan` event's scan or listing at the level; if not given, ~~Bulk~~ the default of what it reads, Bulk for a scan or a listing and Standard for an ordered scan ([Resolved #536](../appendix/resolved/m40-review-edges.md)) |
 | `--paced-level <level>` | `paced.level` | The paced stream's gets and inserts at the level, Standard if not given |
 
 - **An arm at a level is named by it** before its event: `read100/b1/at-critical/none`, `get100/s4k/c4/at-bulk/none`,
@@ -80,7 +84,9 @@ the percentiles are over roughly the last ten seconds, as F65's are.
   (`Objects::latency`). An endpoint with no levels refuses a level by name, never sending it as another.
 - **A preload, a read back and a get pass name no level.** What they measure is not the arm's.
 - **Refused before anything runs:** a level for a scan arm, or the event's level, through the admin walk
-  (`--scan-path walk`), which no client request is; `--event-level` beside no `scan` event; a level named twice;
+  (`--scan-path walk`), which no client request is, the event's only where the walk reads its table: a listing's and an
+  ordered scan's pages go through a client whatever the path, and the bench, which knows the schema, refuses it, not
+  the spec ([Resolved #536](../appendix/resolved/m40-review-edges.md)); `--event-level` beside no `scan` event; a level named twice;
   `--paced-level` without `--paced`; and `--levels` for `shoaladm bench s3`, since no S3 operation names one.
 
 **A capture keeps each member's figures by level** (`ServerSample::levels`, by the name the stats view gives the
@@ -119,11 +125,16 @@ the member started, so an arm's is its last sample less its first.
 - **`shoal-bench` names no level.** It is being retired ([todos](../appendix/todos.md#retiring-shoal-bench)).
 - **The bench's wizard names no level** ([todos](../appendix/todos.md#latency-levels-in-the-bench-wizard)), and **the
   stats view shows none** ([todos](../appendix/todos.md#levels-in-the-stats-view)).
-- **An admin walk names no level.** A scan arm at a level, and the event's level, need `--scan-path pages` or `count`.
+- **An admin walk names no level.** A scan arm at a level needs `--scan-path pages` or `count`, and so does the
+  event's level where the walk would read its table, not a listing's nor an ordered scan's (Resolved #536).
 - **No S3 endpoint names a level**, and `shoaladm bench s3` refuses `--levels`.
 - **A device's figures need scans on.** With `scans.enabled: false` a node keeps no table pace, and the object store's
   own paces are not read, so `device_ios`, `gate_open` and `gate_shut` read zero.
-- **`held` counts only messages that waited**, and **System's takes are not reported.**
+- **`held` counts only messages that waited**, ~~and every message at its level~~ and only those a request's level
+  placed ([Resolved #528](../appendix/resolved/level-figures-attributed.md)); a Critical bundle refused for its grant is
+  counted at Standard (#529). **System's takes are not reported.**
+- **shoal-bench's store pages draw an object arm and its twins at each level as one point**
+  ([item 544](../appendix/known-issues.md)).
 - **Pages are a client's.** A driver's or an operator's walk is not counted at a level.
 - **A capture's figures lag.** The bench samples every two seconds, and a node reports its figures every two, so an
   arm's first and last samples can carry up to about four seconds of the arms beside it.

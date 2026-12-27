@@ -133,7 +133,10 @@ level in its preamble's free byte 33, which a build before it writes as zero and
 
 **Critical takes a grant**, a privilege `critical` on a table or a bucket that `read` and `write` never imply ~~and
 `all` holds~~ and `all` never holds either: it is granted by name alone ([Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)), so it stays rare, which is
-what keeps the latency ring effective. It is judged where the request is admitted, beside its table's grant. Standard and Bulk take none: a client may always ask for less. A
+what keeps the latency ring effective. It is judged where the request is admitted, beside its table's grant. Standard and Bulk take none: ~~a client may always ask for less~~ a client may always ask for less,
+though for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more: M40's review filed it
+as [item 537](../../appendix/known-issues.md), and whether it should take a grant is
+[Q64](contract.md#questions-to-answer). A
 request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
 misconfigured finds out (settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
 as they do now.
@@ -151,8 +154,10 @@ node that asks no authentication, is held to nothing.
   run of higher ones or a bounded time, as the second inbox is today (once every 10 ms and fifty holds). The
   inbox-to-inbox channels stay one a pair of shards, so nothing in the shards' channel layout changes. As built
   ([F174](../../features/latency-levels-in-the-shard.md)), a message's level is read from what it already carries (`ServerMsg::placement`, a routed query's
-  `QueryMetadata::latency`), a client's cancel and its connection's end are fences behind the lowest level the
-  connection used, and a connection's opening is handled as it is drained, never held.
+  `QueryMetadata::latency`), ~~a client's cancel and~~ its connection's end ~~are fences~~ is a fence behind the lowest level the
+  connection used, a client's cancel takes its bound as it is drained and waits at System
+  ([Resolved #511](../../appendix/resolved/cancel-bounded-at-arrival.md)), and a connection's opening is handled as it
+  is drained, never held.
 - **The tasks a request spawns** (a gather's waits, a read barrier, a page's task, a partition's load, an object
   operation) are spawned into its level's queue: Critical's new queue above today's, Standard's today's loop and medium
   queues, Bulk's today's scan queue. A queue costs a few hundred bytes and a heap entry; a request costs nothing more
@@ -451,6 +456,9 @@ question is kept with its answer.
   Every sync, the syncs past a rate, or none where the WAL has a device of its own
   ([X44](host-settings-priced.md))? **Settled**: every sync, as Standard I/O; a WAL on a device of its own counts its
   syncs there.
+- **A grant for Standard where the default is Bulk** ([Q64](contract.md#questions-to-answer)), opened by M40's review
+  (2026-12-27, [item 537](../../appendix/known-issues.md)): a whole scan, a listing or an aggregate at Standard takes
+  Standard's places, no device's gate and no link's share, with no grant. Open; Q63's answer stands meanwhile.
 
 ## Related
 

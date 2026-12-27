@@ -14,7 +14,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::client::{SendOptions, Shoal};
+use shoal::client::{LatencyLevel, SendOptions, Shoal};
 use shoal::server::conf::Networking;
 use shoal::shared::protocol::auth::AuthMechanisms;
 use shoal::shared::protocol::cancel::{self, CLIENT_CAP_CANCEL};
@@ -176,6 +176,24 @@ fn framed(id: Uuid, queries: Vec<<TestDbClient as QuerySupport>::QueryKinds>) ->
         .expect("a request preamble")
         .to_vec();
     frame.extend_from_slice(&body);
+    frame
+}
+
+/// A bundle framed as a client writes it, naming a latency level in its header's flags
+/// ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+///
+/// # Arguments
+///
+/// * `id` - The bundle's id
+/// * `queries` - What it carries
+/// * `level` - The level it names
+fn leveled(id: Uuid, queries: Vec<<TestDbClient as QuerySupport>::QueryKinds>, level: LatencyLevel) -> Vec<u8> {
+    // the frame as any bundle is framed
+    let mut frame = framed(id, queries);
+    // and the level's two bits beside whatever else its header's flags carry
+    let bits = LatencyLevel::flags(Some(level)).bits().to_le_bytes();
+    frame[2] |= bits[0];
+    frame[3] |= bits[1];
     frame
 }
 
@@ -487,6 +505,118 @@ async fn a_retry_after_a_cancel_is_answered() -> Result<(), TestError> {
     // the first arrival was refused and the retry was not
     let counted = cancels(&pool)?;
     assert_eq!(counted.refused, 1, "{counted:?}");
+    Ok(())
+}
+
+/// A retry sent after a cancel at a higher level than a bundle before it is answered in full (item 511)
+///
+/// The connection sends a Bulk bundle, then a Standard one, its cancel, and the Standard one again under the same
+/// id, while its one shard is held. A cancel covers only the arrivals before it, whatever order the levels take them
+/// in: the cancel is acknowledged, the first arrival's read refused, and the retry answered after the
+/// acknowledgement. Before item 511 the cancel was fenced behind the lowest level its connection had used, Bulk, and
+/// bounded by the attempts minted by the time it was handled, so the retry, taken at Standard ahead of it, was minted
+/// below its bound and cancelled with the bundle it retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_at_a_higher_level_after_a_cancel_is_answered() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (pool, addr) = start(&temp_dir, 1, Networking::default()).await?;
+    small_rows(&addr).await?;
+    let (mut sock, _) = raw(&addr, CLIENT_CAPS, None).await?;
+    // a Bulk bundle, then a Standard one, its cancel and the Standard one again, while the shard is held
+    pool.hold_shard(0, 500)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let bulk = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    let get = |key: &str| vec![TestRecordGet::new(vec![key.to_owned()]).into()];
+    let mut frames = leveled(bulk, get("k01"), LatencyLevel::Bulk);
+    frames.extend_from_slice(&leveled(id, get("k03"), LatencyLevel::Standard));
+    frames.extend_from_slice(&cancel_of(id));
+    frames.extend_from_slice(&leveled(id, get("k03"), LatencyLevel::Standard));
+    sock.write_all(&frames).await?;
+    // every frame up to the acknowledgement
+    let before = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_until(&mut sock, |frame| frame.acknowledges(id)),
+    )
+    .await
+    .expect("the cancel was never acknowledged")?;
+    // then the retry's answer, which a cancel that covered it never lets come
+    let after = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_until(&mut sock, |frame| frame.kind == MessageType::Response && frame.id == id),
+    )
+    .await;
+    let counted = cancels(&pool)?;
+    let after = after.unwrap_or_else(|_| {
+        panic!("the retry was cancelled with the bundle it retried; before the acknowledgement {before:?}, the server's cancels {counted:?}")
+    })?;
+    // nothing of the id was answered ahead of the acknowledgement, and the Bulk bundle was answered
+    assert!(
+        !before.iter().any(|frame| frame.kind == MessageType::Response && frame.id == id),
+        "an arrival of the id was answered before its cancel: {before:?}"
+    );
+    // and the Bulk bundle answered, ahead of the retry or after it
+    if !before
+        .iter()
+        .chain(after.iter())
+        .any(|frame| frame.kind == MessageType::Response && frame.id == bulk)
+    {
+        read_until(&mut sock, |frame| frame.kind == MessageType::Response && frame.id == bulk).await?;
+    }
+    // the first arrival was refused, the retry not
+    assert_eq!(counted.refused, 1, "{counted:?}");
+    Ok(())
+}
+
+/// A cancel is taken ahead of every connection's Bulk backlog (item 512)
+///
+/// One shard kept busy at Standard, so its Bulk level is given a turn only within its bound, while three hundred
+/// Bulk gets from another client wait behind it. A connection then sends a Bulk bundle and its cancel: the cancel is
+/// acknowledged at once. Before item 512 a cancel was fenced behind the lowest level its connection had used, Bulk,
+/// where it waited behind every older Bulk message of every connection, one a forced turn, seconds in all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_is_taken_ahead_of_every_connections_bulk_backlog() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (pool, addr) = start(&temp_dir, 1, Networking::default()).await?;
+    small_rows(&addr).await?;
+    let (mut sock, _) = raw(&addr, CLIENT_CAPS, None).await?;
+    let flood = std::sync::Arc::new(Shoal::<TestDbClient>::new(&addr).await?);
+    // the shard busy at Standard, its level never empty, and a Bulk backlog behind it
+    pool.busy_shard(0, 8_000)?;
+    let busy = Instant::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut backlog = tokio::task::JoinSet::new();
+    for n in 0..300 {
+        let flood = flood.clone();
+        backlog.spawn(async move {
+            flood
+                .at(LatencyLevel::Bulk)
+                .send_one(TestRecordGet::new(vec![format!("k{:02}", n % GETS)]))
+                .await
+                .map(|_| ())
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // a Bulk bundle and its cancel, the cancel timed to its acknowledgement
+    let id = Uuid::now_v7();
+    let mut frames = leveled(id, vec![TestRecordGet::new(vec!["k05".to_owned()]).into()], LatencyLevel::Bulk);
+    frames.extend_from_slice(&cancel_of(id));
+    let sent = Instant::now();
+    sock.write_all(&frames).await?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        read_until(&mut sock, |frame| frame.acknowledges(id)),
+    )
+    .await
+    .expect("the cancel was never acknowledged")?;
+    let took = sent.elapsed();
+    eprintln!("the cancel was acknowledged in {took:?}, {:?} into the busy shard", busy.elapsed());
+    // at once, never behind the Bulk backlog
+    assert!(took < Duration::from_millis(1_000), "the cancel waited {took:?} behind the Bulk backlog");
+    assert!(busy.elapsed() < Duration::from_secs(8), "the cancel outlasted the busy shard");
+    while let Some(done) = backlog.join_next().await {
+        done.expect("a Bulk get's task panicked")?;
+    }
     Ok(())
 }
 

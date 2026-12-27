@@ -5792,7 +5792,9 @@ impl PendingWalk {
     fn map_pace_beside(&self, pace: &PagePace) -> Option<PagePace> {
         // the device the map lies on, by its number, against the one the page's records are read from
         let maps = self.archived.inner.as_ref()?.0.maps_pace()?.clone();
-        (maps.device() != pace.device().device()).then(|| PagePace::reporting(maps, pace.watch()))
+        // at the page's level, so a Standard or Critical page's map reads are never paced as Bulk's
+        // ([Resolved #519](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+        (maps.device() != pace.device().device()).then(|| PagePace::reporting(maps, pace.watch()).at(pace.read_at()))
     }
 
     /// The read alignment of the page's archive map, whose whole blocks a read of it takes of its device (item 449)

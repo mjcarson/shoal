@@ -818,6 +818,73 @@ fn a_bulk_object_read_waits_for_its_floor_beside_standard_ones() {
     pool.exit().expect("the node stops");
 }
 
+/// A rebuild's write of a whole chunk on its own node is counted once at Bulk on its device, as it is across the lane
+/// ([Resolved #526](../../docs/src/appendix/resolved/m40-review-edges.md))
+#[test]
+fn a_local_rebuilds_write_is_counted_once_at_bulk() {
+    use shoal::server::objects::Holder;
+    use shoal::shared::levels::LatencyLevel;
+    use shoal::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest};
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |conf| conf);
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let (_, slice) = pool
+        .device_slice(pool.devices()[0].slices[0].id)
+        .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
+    let holder = Holder {
+        node: store.node(),
+        slice: slice.id,
+    };
+    // one rebuild's write of a whole chunk, on the node that holds its slice
+    let before = pace.counted(LatencyLevel::Bulk);
+    let request = ChunkRequest::Background(Box::new(ChunkRequest::Write(whole_piece(200, label(2)))));
+    let reply = futures::executor::block_on(store.ask_holder(holder, request));
+    assert_eq!(reply, ChunkReply::Done);
+    assert_eq!(pace.counted(LatencyLevel::Bulk), before + 1, "a rebuild's write was counted more than once at Bulk");
+    pool.exit().expect("the node stops");
+}
+
+/// A client's Bulk read held to its floor and then shed for its buffers gives its floor's take back whole and leaves
+/// the floor's estimate as it was: nothing of its device's share is charged for a piece that never ran, and its shed
+/// is never taken as how long a piece takes
+/// ([Resolved #523](../../docs/src/appendix/resolved/object-floor-after-the-draw.md))
+#[test]
+fn a_bulk_read_shed_for_its_buffers_takes_nothing_of_its_floor() {
+    use shoal::shared::levels::LatencyLevel;
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    // a budget of 1 MiB, which a read of 8 MiB never fits
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |mut conf| {
+        conf.resources = conf.resources.object_memory("1MiB").expect("a size");
+        conf
+    });
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let (_, slice) = pool
+        .device_slice(pool.devices()[0].slices[0].id)
+        .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
+    futures::executor::block_on(async {
+        store.stage_whole(slice.id, whole(1, label(1), CHUNK)).await.expect("staged");
+        store.apply(slice.id, chunk(1), label(1)).await.expect("applied");
+    });
+    // a foreground request in flight on the slice, so a Bulk read waits at its floor
+    let held = slice.foreground();
+    let (_, floor_before) = pace.gate_takes();
+    let estimate = pace.floor_estimate();
+    let read = futures::executor::block_on(store.at(LatencyLevel::Bulk).read(slice.id, chunk(1), 0, 8 << 20, label(1)));
+    assert!(matches!(read, Err(StoreError::Budget { .. })), "{read:?}");
+    // held to its floor, then shed: its estimate as it was, and its take given back whole
+    assert_eq!(pace.gate_takes().1, floor_before + 1, "the Bulk read was not held to its floor");
+    assert_eq!(pace.floor_estimate(), estimate, "a shed read's time was taken as its floor's next estimate");
+    assert_eq!(pace.floor_time(), 0, "a shed read's time was counted as a floor piece's");
+    drop(held);
+    pool.exit().expect("the node stops");
+}
+
 /// An operation that cannot draw its buffers is refused with a code its caller can retry on, and
 /// nothing grows (S13)
 #[test]

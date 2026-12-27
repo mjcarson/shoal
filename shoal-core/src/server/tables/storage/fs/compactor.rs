@@ -2260,6 +2260,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             generation,
             table: self.table_name,
             partitions,
+            // no query waits on a compaction's marking, which waits where it always did (Resolved #546)
+            behind: crate::shared::levels::LatencyLevel::Standard,
         };
         // send our mark evictable shard message
         self.shard_local_tx.send(msg).await?;

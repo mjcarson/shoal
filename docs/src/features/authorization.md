@@ -82,13 +82,16 @@ auth:
   level needs on its table or bucket, beside the privilege its work needs. It is granted by name alone: `all` is read,
   write and scan, never `critical` (decided with the user under Q63, 2026-12-25), and the two together are written
   `[all, critical]`. A request at Critical without it is refused `Unauthorized` by name (*owner may not read Ledger at
-  critical: it holds all on it*), never lowered; Standard and Bulk need nothing. A cluster commits no grant naming it
+  critical: it holds all on it*), never lowered; Standard and Bulk need nothing, ~~since a client may always ask for less~~
+  though Standard asks for more than a whole scan's, a listing's or an aggregate's default, Bulk, and escapes every Bulk
+  limit with no grant: filed as [item 537](../appendix/known-issues.md), its question Q64. A cluster commits no grant naming it
   before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
   the activation. Since [F174](latency-levels-in-the-shard.md) it also decides a connection's place at its shard: a
   principal holding `critical` on any table or bucket, an admin, or anyone on a node that asks no authentication *may
   name Critical*, and only such a principal's Critical bundles wait as Critical in a shard's inbox or have a Critical
   connection's relays in Critical's queue (`Access::names_critical`). It is judged once, when the connection is
-  accepted.
+  accepted, by its principal and not by the table a message names, so a grant or revoke since is half seen until the
+  connection is recycled ([item 538](../appendix/known-issues.md)).
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
   principal holds on a table is its grant on that name and its grant on `*` together. Since

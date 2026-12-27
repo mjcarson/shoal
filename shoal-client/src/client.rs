@@ -3445,14 +3445,13 @@ async fn checkout(
             .zip(targets)
             .any(|((_, streamed), at)| *at == target && *streamed)
     };
-    // every node a run goes to, once each, in the bundle's order
-    for at in 0..targets.len() {
-        let Some(node) = targets[at] else {
-            continue;
-        };
-        if conns.iter().any(|(target, _)| *target == Some(node)) {
-            continue;
-        }
+    // every node a run goes to, once each, ~~in the bundle's order~~ in node order, so two bundles that reach the same
+    // nodes never each hold a connection the other waits for, as two Critical bundles on pools of two did
+    // ([Resolved #531](../../../docs/src/appendix/resolved/critical-checkout-in-order.md))
+    let mut nodes: Vec<NodeId> = targets.iter().flatten().copied().collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    for node in nodes {
         let set_apart = apart(&targets, Some(node));
         let conn = match router {
             Some(router) => node_conn(router, node, set_apart, critical, pool, bulk_pool, critical_pool).await,

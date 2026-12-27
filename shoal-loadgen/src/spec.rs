@@ -1016,13 +1016,9 @@ impl BenchSpec {
                     level.name()
                 ));
             }
-            if self.scan_path == ScanPath::Walk {
-                problems.push(format!(
-                    "--event-level {} names a level for the scan event, which the admin walk (--scan-path walk) cannot; \
-                     scan through client pages (--scan-path pages)",
-                    level.name()
-                ));
-            }
+            // ~~nor through the admin walk~~ the walk is refused by the bench where it would read the event's table,
+            // which only the schema says: a listing's and an ordered scan's pages go through a client whatever the
+            // path, and so name its level ([Resolved #536](../../docs/src/appendix/resolved/m40-review-edges.md))
         }
         // two arms at one level would be one arm
         let mut named = self.levels.clone();
@@ -2019,9 +2015,10 @@ mod tests {
         assert_eq!(back.levels, vec![LatencyLevel::Bulk]);
     }
 
-    /// A level is refused where no request could name it: a scan arm's or the scan event's through the admin walk,
-    /// the event's level beside no scan event, and a level named twice
-    /// ([F180](../../docs/src/features/bench-latency-levels.md))
+    /// A level is refused where no request could name it: a scan arm's through the admin walk, the event's level
+    /// beside no scan event, and a level named twice; the event's level through the walk is left to the bench, which
+    /// knows whether its table is walked ([F180](../../docs/src/features/bench-latency-levels.md),
+    /// [Resolved #536](../../docs/src/appendix/resolved/m40-review-edges.md))
     #[test]
     fn a_level_with_the_admin_walk_is_refused() {
         // a scan arm at a level through client pages is fine
@@ -2047,7 +2044,7 @@ mod tests {
             ..walk.clone()
         };
         assert!(table.problems().is_empty(), "{:?}", table.problems());
-        // the event's level beside no scan event, or through the walk, is refused
+        // the event's level beside no scan event is refused
         let no_event = BenchSpec {
             event_level: Some(LatencyLevel::Standard),
             ..table.clone()
@@ -2058,11 +2055,8 @@ mod tests {
             event_table: Some("Item".to_string()),
             ..no_event.clone()
         };
-        assert!(
-            walked_event.problems().iter().any(|problem| problem.contains("--event-level standard")),
-            "{:?}",
-            walked_event.problems()
-        );
+        // but not through the walk, since a listing's or an ordered scan's pages name it whatever the path
+        assert!(walked_event.problems().is_empty(), "{:?}", walked_event.problems());
         // and a level named twice
         let twice = BenchSpec {
             levels: vec![LatencyLevel::Bulk, LatencyLevel::Critical, LatencyLevel::Bulk],

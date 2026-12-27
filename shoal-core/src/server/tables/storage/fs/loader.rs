@@ -14,7 +14,7 @@ use crate::server::database::ShoalDatabase;
 use crate::server::messages::{LoadedPartition, LoadedPartitionKinds, ServerMsg};
 use crate::server::tables::partitions::{CheckRefused, CheckedRecord, DecodedPieces, PartitionRead};
 use crate::server::{ServerError, ShoalError};
-use crate::shared::levels::LatencyLevel;
+use crate::server::shard::inbox::LoadLevel;
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::ResponseError;
 use crate::storage::fs::{ArchiveMap, CheckFn, FragmentFoldFn, Loadable};
@@ -380,7 +380,8 @@ async fn fold_fragments(
 /// * `table_map` - The archive map for that table
 /// * `span` - The span of the query that asked for this read
 /// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
-/// * `latency` - The level of the query that asked for it, which its outcome waits in the shard's inbox at (F174)
+/// * `level` - The level of the query that asked for it, and the level its outcome waits in the shard's inbox at,
+///   raised by whatever parks on it (F174, Resolved #513 and #514)
 /// * `shard_local_tx` - The channel to send this reads outcome on
 #[instrument(name = "loader::read_partition", parent = &span, skip_all)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -390,12 +391,12 @@ async fn read_partition<D: ShoalDatabase>(
     table_map: Arc<ArchiveMap>,
     span: Span,
     merge: bool,
-    latency: LatencyLevel,
+    level: LoadLevel,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) -> AsyncSender<ServerMsg<D>> {
     // a foreground read of the table's archives, counted in flight on their device at its query's
     // level until it is read, so a scan's Bulk reads of the device give way to it (F119, F175)
-    let foreground = table_map.foreground_read(latency);
+    let foreground = table_map.foreground_read(level.read());
     // a test may hold the read in flight, keeping the device busy
     crate::server::faults::wait_partition_reads(table_map.table_name()).await;
     // try to read this partition from disk
@@ -419,8 +420,9 @@ async fn read_partition<D: ShoalDatabase>(
                 // the shard side of this read links the queries it releases to it, so the
                 // read has to travel with its own span rather than only be covered by one
                 span: Span::current(),
-                // and its level, which it waits in the shard's inbox at (F174)
-                latency,
+                // and its level, the highest of what waits on it, which it waits in the shard's inbox at (F174,
+                // Resolved #513 and #514)
+                level,
             },
         }),
         // this read failed, so tell our shard to release the queries waiting on it
@@ -450,8 +452,8 @@ async fn read_partition<D: ShoalDatabase>(
                 error: client_error(&error, &table, partition_id),
                 table,
                 partition_id,
-                // at the level of the read that gave up (F174)
-                latency,
+                // at the level of what waits on the read that gave up (F174, Resolved #513 and #514)
+                level,
             }
         }
     };
@@ -515,6 +517,7 @@ async fn decode_held(table_map: &ArchiveMap, pieces: Vec<CheckedRecord>) -> Part
 /// * `table_map` - The archive map for that table
 /// * `span` - The span of the write that asked for this decode
 /// * `pieces` - The partition's pieces, by handle, as their validation found them
+/// * `level` - The level the decoded copy waits at, the highest of what waits on it (Resolved #513 and #514)
 /// * `shard_local_tx` - The channel to send the decode's outcome on
 #[instrument(name = "loader::decode_partition", parent = &span, skip_all)]
 async fn decode_partition<D: ShoalDatabase>(
@@ -523,6 +526,7 @@ async fn decode_partition<D: ShoalDatabase>(
     table_map: Arc<ArchiveMap>,
     span: Span,
     pieces: Vec<CheckedRecord>,
+    level: LoadLevel,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) -> AsyncSender<ServerMsg<D>> {
     // each piece decoded a step at a time
@@ -534,8 +538,8 @@ async fn decode_partition<D: ShoalDatabase>(
             partition_id,
             data,
             span: Span::current(),
-            // a write's decode, at a write's default level (F174)
-            latency: LatencyLevel::Standard,
+            // at the level of what waits on it, a write's or an apply's (F174, Resolved #513 and #514)
+            level,
         },
     });
     // tell our shard how this decode went, which can only fail if our shard is already gone
@@ -609,7 +613,8 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query that asked for this read
     /// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
-    /// * `latency` - The level of the query that asked for it, whose task queue the read runs in (F174)
+    /// * `level` - The level of the query that asked for it, whose task queue the read runs in, and the level its
+    ///   answer waits at (F174, Resolved #513 and #514)
     #[instrument(name = "Fsloader::spawn_task", parent = &span, skip_all, err(Debug))]
     async fn spawn_task(
         &mut self,
@@ -617,7 +622,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
         partition_id: u64,
         span: Span,
         merge: bool,
-        latency: LatencyLevel,
+        level: LoadLevel,
     ) -> Result<(), ServerError> {
         // get the archive map for this table, cloned so the task can own it and this
         // borrow can be dropped before anything is awaited
@@ -638,6 +643,8 @@ impl<D: ShoalDatabase> FsLoader<D> {
         // this is `spawn_task`'s own span rather than the one it was handed, so a reader sees
         // the read under the request that asked for it rather than beside it
         let read_span = Span::current();
+        // the queue of the level that asked for the read, which the read keeps however its answer is raised
+        let queue = crate::server::level_queues::queue_for(level.read(), self.medium_priority);
         let task = glommio::spawn_local_into(
             async move {
                 // try to load this partition from disk
@@ -647,13 +654,13 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     table_map,
                     read_span,
                     merge,
-                    latency,
+                    level,
                     shard_local_tx,
                 )
                 .await
             },
             // in its level's queue: Critical's, Standard's (this loader's own), or Bulk's (F174)
-            crate::server::level_queues::queue_for(latency, self.medium_priority),
+            queue,
         )?;
         // add this task to our task set
         self.tasks.push(task);
@@ -669,6 +676,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `partition_id` - The partition
     /// * `span` - The span of the write that asked for the decode
     /// * `pieces` - The partition's pieces, by handle
+    /// * `level` - The level the decoded copy waits at (Resolved #513 and #514)
     #[instrument(name = "Fsloader::spawn_decode", parent = &span, skip_all, err(Debug))]
     async fn spawn_decode(
         &mut self,
@@ -676,6 +684,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
         partition_id: u64,
         span: Span,
         pieces: Vec<CheckedRecord>,
+        level: LoadLevel,
     ) -> Result<(), ServerError> {
         // get the archive map for this table, whose decode the task deserializes with
         let table_map = self.table_map.get_table_map(table_name)?;
@@ -695,6 +704,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     table_map,
                     decode_span,
                     pieces,
+                    level,
                     shard_local_tx,
                 )
                 .await
@@ -717,14 +727,15 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `partition_id` - The partition that could not be read
     /// * `span` - The span of the query that asked for the read that never started
     /// * `error` - What the queries parked on that partition should answer with
-    /// * `latency` - The level of the read, which this waits in the shard's inbox at (F174)
+    /// * `level` - The level of the read, whose answer this waits in the shard's inbox at (F174, Resolved #513 and
+    ///   #514)
     async fn report_failure(
         &self,
         table: D::TableNames,
         partition_id: u64,
         span: Span,
         error: Option<ResponseError>,
-        latency: LatencyLevel,
+        level: LoadLevel,
     ) {
         // build the failure message for this partition
         let msg = ServerMsg::PartitionLoadFailed {
@@ -732,7 +743,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
             table,
             partition_id,
             error,
-            latency,
+            level,
         };
         // tell our shard, which can only fail if our shard is already gone
         if let Err(error) = self.shard_local_tx.send(msg).await {
@@ -759,11 +770,11 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     partition_id,
                     span,
                     merge,
-                    latency,
+                    level,
                 } => {
                     // try to spawn this task, under the span of the query that asked for it
                     if let Err(error) = self
-                        .spawn_task(table_name, partition_id, span.clone(), merge, latency)
+                        .spawn_task(table_name, partition_id, span.clone(), merge, level.clone())
                         .await
                     {
                         // this read never started, so nothing else is going to tell our shard
@@ -779,7 +790,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
                         // a read that never started is not a partition that is missing, so
                         // this is always a failure the client hears about
                         let failure = client_error(&error, &table_name, partition_id);
-                        self.report_failure(table_name, partition_id, span, failure, latency)
+                        self.report_failure(table_name, partition_id, span, failure, level)
                             .await;
                     }
                 }
@@ -789,10 +800,11 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     partition_id,
                     span,
                     pieces,
+                    level,
                 } => {
                     // try to spawn this task, under the span of the write that asked for it
                     if let Err(error) = self
-                        .spawn_decode(table_name, partition_id, span.clone(), pieces)
+                        .spawn_decode(table_name, partition_id, span.clone(), pieces, level.clone())
                         .await
                     {
                         // this decode never started, so nothing else is going to tell our shard about
@@ -803,9 +815,9 @@ impl<D: ShoalDatabase> FsLoader<D> {
                             partition_id,
                             error = ?error,
                         );
-                        // release the writes waiting on this partition, telling them why, at a write's level
+                        // release the writes waiting on this partition, telling them why, at the level of what waits on it
                         let failure = client_error(&error, &table_name, partition_id);
-                        self.report_failure(table_name, partition_id, span, failure, LatencyLevel::Standard)
+                        self.report_failure(table_name, partition_id, span, failure, level)
                             .await;
                     }
                 }

@@ -129,7 +129,8 @@ levels:
 
 - **The lab's NICs read no priority.** Every lab host runs `fq_codel`, which has no bands, so Bulk's lowered
   priority orders nothing there. The share does the work, as it did.
-- **A Standard scan of resident rows may fill its link.** That is what a Standard request is under W43. What it
+- **A Standard scan of resident rows may fill its link.** That is what a Standard request is under W43, and a whole
+  scan, a listing or an aggregate is Standard by naming it, with no grant ([item 537](../appendix/known-issues.md)). What it
   costs another Standard request beside it is M40's exit's to measure (`m40-exit`).
 - **A client of an older build keeps one scan pool.** A Standard page and a Bulk one may share a connection, and
   the Standard page is paced while the Bulk answer streams. A client from before F173 names no level, so its ordered

@@ -25,18 +25,23 @@ step.
 second that its node's scans may take of it together (~~`scans.device_time`~~ `levels.bulk.device_time` since
 [F175](latency-levels-at-a-device.md), 75 ms unless set; on a solid state device Bulk's floor while its gate is shut). It
 holds a tenth of that at once. A scan's read takes its device time from the share before it is
-issued, at what a byte of the device costs. On the lab's devices that is about 32 MiB a second of a
-970 EVO, 115 MiB of the Optane (which ~~the byte ceiling holds to 100~~ a solid state device's byte ceiling of 256
+issued, at what a byte of the device costs. Since F175 only a Bulk read takes it: a rotational device's always, a
+solid state device's only while its gate is shut, and a Standard or Critical read never. Since
+[F179](latency-levels-in-the-object-store.md) the object store's Bulk pieces take from the same share while their
+device is shut to Bulk, one piece at its floor a slice, each taking the time the device's last floor piece took and settling
+it by its own once answered. On the lab's devices that is about 32 MiB a second of a
+970 EVO, 115 MiB of the Optane (which ~~the byte ceiling holds to 100~~ ~~a solid state device's byte ceiling of 256
 MiB leaves to its share since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
-where 100 held it) and under one of a disk.
+where 100 held it~~ no byte ceiling holds since F175, a solid state device having none) and under one of a disk.
 
 **What a byte costs is learned from the scans' own reads.** A device is busy for its scans while any
 scan read is in flight on it. Reads in flight together are counted once, as a device counts its own
 busy time. Each window of a mebibyte or more the scans read sets what a byte cost (`TablePace::cost`):
 the first window sets it outright, and every later window moves it a quarter of the way toward its
 own figure. That figure is counted at most four times the cost it moves (`LEARN_RISE`), so one window
-raises the cost at most 1.75 times and can lower it a quarter of the way. Until the first window is
-read, the byte ceiling alone paces.
+raises the cost at most 1.75 times and can lower it a quarter of the way. ~~Until the first window is
+read, the byte ceiling alone paces.~~ Until the first window is read, a rotational device's byte ceiling alone paces,
+and since F175 a solid state device's shut gate holds Bulk to its depth alone.
 
 **A read that may be waking its device teaches nothing ~~ever~~ unless its wake answered awake** ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md),
 [#488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md)).
@@ -72,8 +77,10 @@ where X18 measured 2.3.
 
 **A read taken in as few asks as its buckets allow.** A read's take (`PagePace::take`) is three
 things, taken all or none: its device time from the share, its bytes from the ceiling, and, while a
-foreground read is in flight, its bytes from the trickle too. It is taken in chunks every bucket
-holds whole. The chunk and its time are sized from one reading of the cost (`TablePace::next_chunk`),
+foreground read is in flight, its bytes from the trickle too. Since F175 that is a Bulk read's take on a rotational
+device. On a solid state device a Bulk read takes nothing while the gate is open, and its device time alone while it
+is shut (`TablePace::take_gated`); a Standard or Critical read takes nothing (`PagePace::take` returns at once). It
+is taken in chunks every bucket holds whole. The chunk and its time are sized from one reading of the cost (`TablePace::next_chunk`),
 again at every ask, and most reads take one chunk. Each chunk waits exactly until it is due. Two
 cases ask again sooner:
 
@@ -93,7 +100,8 @@ step:
 
 - **A wave holds at most what its device gives its scans in a second** (`TablePace::second_bytes`):
   the ceiling, the trickle while a foreground read is in flight, and the share at what a byte has
-  shown it costs. A wave holds at least one partition.
+  shown it costs; since F175 a solid state device's share alone while its gate is shut, and no bound while it is
+  open. A wave holds at least one partition.
 - **A page that has waited a second for its device** (`PACED_BOUND`, the merge's waits and its
   readers' together) **and ~~holds a partition~~ has covered a key ends short** at the last ~~partition it
   handed out~~ key it covered, handed out or found to hold no live row
@@ -107,7 +115,8 @@ step:
 
 The byte ceiling and the trickle are F119's, unchanged, and the share never lifts either. The
 ceiling bounds the scans whatever a byte is learned to cost, and the trickle bounds them while a
-foreground read is in flight. A node's scan figures carry its scans' busy time on their devices
+foreground read is in flight. Since F175 both are a rotational device's alone (`levels.bulk.disk`): on a solid state
+device the share is a Bulk read's only bound, and only while the gate is shut. A node's scan figures carry its scans' busy time on their devices
 (`ScanFigures::busy_us`), so a capture can show the share a scan took. Since
 [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)'s figures
 (2026-11-08) it says beside it what a byte costs its dearest device (`cost_ps`), and how many scan reads
@@ -115,8 +124,9 @@ waited for a place among their device's reads in flight and how many pages' take
 with how long (`read_waits`, `read_wait_us`, `take_waits`, `take_wait_us`), so a capture can read where a
 scan's pace held it. Since [Resolved #488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md) it counts
 the reads its devices took for wakes and those of them whose wake answered awake and taught (`wake_reads`,
-`wake_reads_taught`), every device's summed. An inventory's `scans:` passes
-both new settings through to every node's file as written
+`wake_reads_taught`), every device's summed. ~~An inventory's `scans:` passes
+both new settings through to every node's file as written~~ Since F175 both settings are `levels.bulk`'s, and an
+inventory's `levels:` passes them through to every node's file as written
 ([the shoaladm page](../operations/shoaladm.md#scan-settings)).
 
 ## Design choices
@@ -135,8 +145,9 @@ both new settings through to every node's file as written
 - **The byte ceiling stays the bound.** A cost learned on a cold device, or beside a foreground that
   slowed every read, can be wrong either way, and the ceiling bounds the scans whatever the cost
   says. Since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)
-  its default is by what the kernel says of the device's disk, 256 MiB a solid state one and 100 MiB a rotational
-  one, never by the cost a byte, which a wrong cost would lift with the share.
+  its default is by what the kernel says of the device's disk, ~~256 MiB a solid state one and 100 MiB a rotational
+  one~~ since F175 100 MiB a rotational one and none for a solid state one, never by the cost a byte, which a wrong
+  cost would lift with the share.
 - **A group a take, never a read alone.** A read paced alone goes out alone once the share binds,
   so the share would be spent on one read's latency after another, the most a device can be shown
   to cost a byte. A group of the reads the device holds in flight spends it as the device spends its
@@ -201,10 +212,13 @@ both new settings through to every node's file as written
 
 ## Limitations
 
-- **The share binds on an idle device too**: a scan alone takes 75 ms a second of a device nothing else uses. M27's exit
+- ~~**The share binds on an idle device too**~~ **The share binds on an idle rotational device too**: a scan alone takes
+  75 ms a second of a device nothing else uses. M27's exit
   measured it, an ordered read of whole rows alone keeping the 970 EVOs busy 73 and 80 ms a second
-  ([M27's exit](../future-work/scans/m27-exit.md)). [W43](../future-work/scans/latency-levels.md) proposes a request's
-  latency level in its place, the share a floor at the lowest level while a higher one uses the device; not built.
+  ([M27's exit](../future-work/scans/m27-exit.md)). [W43](../future-work/scans/latency-levels.md) ~~proposes~~ proposed a request's
+  latency level in its place, the share a floor at the lowest level while a higher one uses the device; ~~not built~~
+  built as [F175](latency-levels-at-a-device.md): a solid state device's share binds only while its gate is shut, and
+  an ordered page, Standard by default, is never held by it.
 - ~~**A cost is learned from a read's own records' span** and never from an ordered page's index reads
   (item 449).~~ A read is charged and teaches the whole blocks it touches, each at least 4 KiB, and an ordered page's
   index reads hold places and teach too, since [Resolved #449](../appendix/resolved/scan-cost-taught-by-device-bytes.md). **A cost a byte
@@ -217,7 +231,8 @@ both new settings through to every node's file as written
   copy of the pace learned about 156,000 ps a byte on a 970 EVO against 3,200 with none, and read 0.5 MiB a second
   ([X43](../future-work/scans/latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth),
   [O250](../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)).
-- **A scan alone is held to its share too.** The idle check cannot tell a node with no foreground
+- **A scan alone is held to its share too**, since F175 on a rotational device alone: a Bulk scan alone on a solid
+  state device finds its gate open and reads up to its depth paced by nothing. The idle check cannot tell a node with no foreground
   from one whose foreground is warm, where X18 found the cell's tails came from. So on a 970 EVO a
   scan alone reads about 32 MiB a second, where F119's reached the 100 MiB ceiling, and W12's rate
   budget is judged against the share's rate
@@ -254,7 +269,8 @@ both new settings through to every node's file as written
   that is about ten seconds, each wave 75 ms of the disk's time. The bench gives a tablet up once it
   has gone a minute without an answer, so a disk holds about sixty pages in flight before that.
 - **The idle check is F119's**: it counts foreground reads in flight only, and sees neither flushes
-  nor writes.
+  nor writes. Since F175 that is a rotational device's trickle alone: a solid state device's gate counts a WAL's
+  batches and syncs, an intent log's writes and syncs, a merge and an order index's commit and merge as Standard I/O.
 - ~~**Not yet judged on the lab.**~~ **Judged at M23's exit** (2026-10-31,
   [its record](../future-work/scans/m23-exit.md)): beside a whole scan of `Big` the cell's read p99
   rose 7%, inside W7's budget, so the plan's third choice is not needed for it. The insert clause by
@@ -266,8 +282,11 @@ both new settings through to every node's file as written
 
 ## Invariants to uphold
 
-- **Before a scan read is issued, it takes its device time from its share and its bytes from the
-  ceiling, and from the trickle as well while a foreground read is in flight.**
+- ~~**Before a scan read is issued, it takes its device time from its share and its bytes from the
+  ceiling, and from the trickle as well while a foreground read is in flight.**~~ Since F175: **before a Bulk read of
+  a rotational device is issued, it takes its device time from its share and its bytes from the ceiling, and from the
+  trickle as well while a Standard or Critical read is in flight; a Bulk read of a solid state device takes its device
+  time alone, and only while the gate is shut; a Standard or Critical read takes nothing.**
 - **No take holds more than a bucket's burst**, so no single read passes a bucket's bound. A chunk
   and its time are sized from one reading of the cost, again at every ask.
 - **Only a window of a mebibyte or more moves the cost, and one window raises it at most 1.75 times.**
@@ -295,7 +314,7 @@ both new settings through to every node's file as written
   nothing more, its merge ends at its next step, and it is counted as given up, never as answered or
   refused ([Resolved #355](../appendix/resolved/scan-pages-served-in-turn.md)).
 - **A read holds its place from before it is issued until its last byte is read**, on every way out.
-- **The byte ceiling bounds the share whatever a byte is learned to cost.**
+- **The byte ceiling bounds the share whatever a byte is learned to cost**, a rotational device's since F175.
 
 ## Performance
 
@@ -361,3 +380,5 @@ their noise.
   whose waits this cuts
 - [W7's device pace](../future-work/scans/isolation.md#device) and
   [Q34](../future-work/scans/contract.md#questions-to-answer)
+- [F175](latency-levels-at-a-device.md), which makes this share Bulk's floor while a solid state device's gate is
+  shut, and [F179](latency-levels-in-the-object-store.md), whose object store's Bulk pieces take from it too

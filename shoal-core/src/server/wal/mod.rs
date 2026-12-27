@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{event, Level};
 
 use crate::server::replication::{DataConfig, Remembered};
-use crate::server::scans::{IoKind, TablePace};
+use crate::server::scans::{HeldIo, IoKind, TablePace};
 use crate::shared::levels::LatencyLevel;
 use crate::shared::identity::{GroupId, ShardAddr};
 use crate::shared::placement_state::PlacementState;
@@ -1500,25 +1500,48 @@ async fn open_held(
     if mode == WalMode::Buffered || batch.base != 0 {
         return Ok(Held::Buffered(open_segment(&path).await?));
     }
-    // the preparation started for this generation, or one now
+    // the preparation started for this generation, or one now, a preparation's writes and sync counted as
+    // Standard I/O on its device as a batch's are (Resolved #521)
     match prepared.take() {
         Some((generation, task)) if generation == batch.generation => task.await?,
         // one for another generation is left to finish first, so no two write one path at once
         Some((_, task)) => {
             let _ = task.await;
+            let _io = standard_write(inner);
             direct::prepare(&path, capacity).await?;
         }
-        None => direct::prepare(&path, capacity).await?,
+        None => {
+            let _io = standard_write(inner);
+            direct::prepare(&path, capacity).await?;
+        }
     }
     let segment = direct::DirectSegment::open(&path, capacity, mode == WalMode::Shared).await?;
-    // the next generation prepared while this one fills
+    // the next generation prepared while this one fills, counted in flight until its task ends
     let next = batch.generation + 1;
     let next_path = dir.join(segment_name(next));
+    let io = standard_write(inner);
     *prepared = Some((
         next,
-        glommio::spawn_local(async move { direct::prepare(&next_path, capacity).await }),
+        glommio::spawn_local(async move {
+            let prepared = direct::prepare(&next_path, capacity).await;
+            drop(io);
+            prepared
+        }),
     ));
     Ok(Held::Direct(segment))
+}
+
+/// Count a write of the segments on their device as Standard I/O, in flight until the guard drops, so a scan's Bulk
+/// reads of the device give way to it as they do to a batch; none where the node paces nothing there
+/// ([Resolved #521](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+///
+/// # Arguments
+///
+/// * `inner` - The store
+fn standard_write(inner: &Rc<RefCell<WalInner>>) -> Option<HeldIo> {
+    // the pace cloned out, so no borrow is held across the I/O the guard counts
+    let pace = inner.borrow().pace.clone();
+    pace.map(|(pace, slot)| pace.io_held(slot, LatencyLevel::Standard, IoKind::Write))
 }
 
 /// The writer task: write and sync one batch at a time, sealing segments as it crosses them
@@ -1543,8 +1566,13 @@ async fn writer(inner: Rc<RefCell<WalInner>>) {
             .is_some_and(|(generation, _)| *generation != batch.generation)
         {
             let (sealed, old) = file.take().expect("checked above");
-            // durable, and a prepared segment cut to its frames, before anything is judged by it
-            if let Err(error) = old.seal().await {
+            // durable, and a prepared segment cut to its frames, before anything is judged by it, counted as
+            // Standard I/O on its device while it is, as a batch is
+            // ([Resolved #521](../../../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+            let io = standard_write(&inner);
+            let seal = old.seal().await;
+            drop(io);
+            if let Err(error) = seal {
                 fail_batch(&inner, batch, error);
                 continue;
             }
@@ -1647,9 +1675,12 @@ async fn seal_unheld(inner: &Rc<RefCell<WalInner>>, dir: &Path, before: u64) -> 
         .map(|segment| segment.generation)
         .collect();
     for generation in unsealed {
-        // what it holds is on disk before anything is judged by it
+        // what it holds is on disk before anything is judged by it, its sync counted as Standard I/O on its
+        // device (Resolved #521)
         let file = open_segment(&dir.join(segment_name(generation))).await?;
+        let held = standard_write(inner);
         let synced = file.fdatasync().await.map_err(io);
+        drop(held);
         let _ = file.close().await;
         synced?;
         // sealed, and said so, the way the writer seals a file it held

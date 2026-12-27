@@ -879,12 +879,21 @@ go through `shoal`.**
   handled as it came and reads no clock. `ServerMsg::placement` says where each waits. **No client message is
   System**: `Subscribe` and `Admin` are Standard. **A connection's opening (`NewClient`) is never held**, handled as
   it is drained, or a forced lower turn could take its first bundle before it, judged by no grant. **A client's
-  `Cancel` and its `ClientGone` are fences** behind the lowest level the connection used: every message a client
+  `ClientGone` is a fence** behind the lowest level the connection used: every message a client
   connection's read relay sends goes through its `RelayTx`, which keeps it; a peer lane's `ClientGone` waits behind
-  Bulk, and a peer's `Cancel` (`behind: None`) is System. A client's message waits as Critical only for a principal
+  Bulk. **A client's `Cancel` is no fence, and waits at System as a peer's does** (Resolved #511 and #512): every
+  bundle, object operation and scan page it may cover is minted its attempt by `Shard::arrival` as the shard drains
+  it from its channel, in arrival order, and the cancel takes its bound there too, so a retry sent after it at any
+  level is never covered, and a page still queued when its cancel is handled is answered Cancelled. A cancel so
+  handled before its bundle follows the bundle's forward: `flush_forwards` reads `CancelBoard::bound` as it queues a
+  forward and sends the peer cancel right behind it (`send_peer_cancel`), as `forward_cancel` does for shares already owed. A landed read's
+  `MarkEvictable { behind }` is a fence behind the lowest level it released (#546), the log's completions are System
+  (#515), a partition read's answer waits at the highest level parked on it (`LoadedPartition::level`, a `LoadLevel`,
+  moved up by `LeveledInbox::raise` while held; #513, #514), and every other internal message waits `Beside`
+  Standard, counted at no level (#528). A client's message waits as Critical only for a principal
   that may name Critical (`NewClient::critical`, judged at the handshake by `CriticalGate::admits`: no principal, an
   admin, or `critical` on any table or bucket). A routed query's steps take `QueryMetadata::latency`, which the
-  coordinator resolves (`or_default`), and a partition read's answer carries it back (`LoadedPartition::latency`).
+  coordinator resolves (`or_default`), and a partition read's answer carries it back (~~`LoadedPartition::latency`~~ `LoadedPartition::level`, the highest level parked on the read).
   **`Comms::queued` counts what the inbox holds** (`Comms::held`), and the loop's idle and flush checks ask the inbox
   beside the channel. `CriticalPriority` (2,000 shares, 50 µs) runs a Critical request's tasks (`Shard::spawn_at`),
   and the scan queue a Bulk one's; the one `FsLoader` runs in Critical's queue and spawns each read by level through

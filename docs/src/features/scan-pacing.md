@@ -7,14 +7,17 @@
 > page names refuse a node's start, naming their new keys.
 
 A node now keeps a **pace for every device its tables' archives are on**, shared by every shard on
-that device, and **every archived record a scan's page reads is paced by it**: taken from the
-device's ceiling, `scans.ceiling`, while no shard has a foreground read in flight on the device, and
-from its trickle, `scans.trickle`, as well while one does. Every partition read a get or a write
+that device, and ~~**every archived record a scan's page reads is paced by it**~~ since
+[F175](latency-levels-at-a-device.md) **every archived record a Bulk scan's page reads is paced by it**, a Standard or
+Critical page's by nothing: taken from the device's ceiling, ~~`scans.ceiling`~~ `levels.bulk.disk.ceiling` since
+F175, while no shard has a foreground read in flight on the device, and from its trickle, ~~`scans.trickle`~~
+`levels.bulk.disk.trickle`, as well while one does; since F175 a rotational device's alone. Every partition read a get or a write
 makes is counted in flight on its device from before it asks for a byte until its last is read. So a
 scan reads a device as fast as its ceiling allows while the device has nothing else to read, slows
 to its trickle the moment a get needs it, and never stops altogether. Unless named, the ceiling is
-~~100 MiB a second~~ 256 MiB a second of a device the kernel calls solid state and 100 MiB of a rotational disk
+~~100 MiB a second~~ ~~256 MiB a second of a device the kernel calls solid state and~~ 100 MiB of a rotational disk
 since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
+a solid state device having none since F175,
 and the trickle 2 MiB, ~~both provisional until X18~~ kept by M23 as the bounds
 under a share of each device's busy time, 75 ms a second, since [F128](device-time-pace.md). A driver's page
 reads as fast as it always did.
@@ -45,10 +48,10 @@ is never idle cannot starve it for ever ([W7](../future-work/scans/isolation.md#
 
 `TablePace` (`shoal-core/src/server/scans.rs`) is one device's pace:
 
-- **a ceiling**, `scans.ceiling`, the bytes a second every shard's scans read of the device
-  together;
-- **a trickle**, `scans.trickle`, the bytes a second they read of it while any shard has a
-  foreground read in flight on it;
+- **a ceiling**, ~~`scans.ceiling`~~ `levels.bulk.disk.ceiling` since [F175](latency-levels-at-a-device.md), the bytes
+  a second every shard's ~~scans~~ Bulk scans read of the device together, a rotational device's alone since F175;
+- **a trickle**, ~~`scans.trickle`~~ `levels.bulk.disk.trickle` since F175, the bytes a second they read of it while
+  any shard has a foreground read, since F175 a Standard or Critical one, in flight on it, a rotational device's alone;
 - **a slot a shard** counting that shard's foreground reads in flight on the device, each slot on a
   cache line of its own.
 
@@ -85,6 +88,10 @@ alone, each on a pace of its own of the one device. A ~~credit~~ chunk is taken:
 | No shard has a foreground read in flight on it | The ceiling alone; with none there, the page waits as long as the ceiling needs |
 | A shard has one | The trickle and the ceiling both; the trickle's bytes given back if the ceiling has none. With no trickle to take, the page asks again in a millisecond, by when the read may be done |
 
+Since [F175](latency-levels-at-a-device.md) this table is a Bulk page's on a rotational device alone. A Bulk page on a
+solid state device takes nothing while the device's gate is open, and its device time from F128's share alone while
+it is shut (`TablePace::take`, `take_gated`). A Standard or Critical page takes nothing of any device.
+
 A resident partition the page holds whole, and a deleted one's shadow, read nothing and wait for
 nothing. The answer says how long the page's reads waited (`WalkAnswer::paced_us`, a part of
 `read_us`, left out at zero, which a driver's page always is), and the bench keeps it by member
@@ -94,16 +101,22 @@ beside the wait for a capture ([F115](bench-scans.md)).
 
 | Setting | Means | Default |
 | --- | --- | --- |
-| `scans.ceiling` | Bytes a second every shard's scans read of one device together, named for every device | ~~100 MiB~~ by what the kernel says of the device's disk since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device): 256 MiB a solid state one, 100 MiB a rotational one. ~~Provisional until [X18](../future-work/scans/spikes.md#x18-table-reads-paced-by-idle-time)~~ the bound under the share since [F128](device-time-pace.md) |
-| `scans.trickle` | Bytes a second they read of it while a foreground read is in flight on it | 2 MiB, ~~provisional until X18~~ kept by F128 |
+| ~~`scans.ceiling`~~ `levels.bulk.disk.ceiling` since [F175](latency-levels-at-a-device.md) | Bytes a second every shard's ~~scans~~ Bulk scans read of one ~~device~~ rotational device together, ~~named for every device~~ | ~~100 MiB~~ ~~by what the kernel says of the device's disk since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device): 256 MiB a solid state one, 100 MiB a rotational one~~ 100 MiB, a rotational device's alone since F175; a solid state device has none. ~~Provisional until [X18](../future-work/scans/spikes.md#x18-table-reads-paced-by-idle-time)~~ the bound under the share since [F128](device-time-pace.md) |
+| ~~`scans.trickle`~~ `levels.bulk.disk.trickle` since F175 | Bytes a second they read of ~~it~~ a rotational device while a ~~foreground~~ Standard or Critical read is in flight on it | 2 MiB, ~~provisional until X18~~ kept by F128 |
 
-Both are sizes (`50MiB`, `512KiB`). A node that answers scans refuses to start with either at zero,
+Both are sizes (`50MiB`, `512KiB`). A node ~~that answers scans~~ refuses to start with either at zero,
 since a scan reading at none would never end, or with a trickle past its ceiling, since every
-trickled byte is drawn from the ceiling too. With no ceiling named, the trickle is held to the
-smaller of the two a device could get, a rotational disk's (O208).
+trickled byte is drawn from the ceiling too; since F175 every node does, scans on or off (`BulkLevel::check`).
+~~With no ceiling named, the trickle is held to the
+smaller of the two a device could get, a rotational disk's (O208).~~ Since F175 the ceiling is a rotational device's
+alone, 100 MiB unless named, and the trickle is held to it. The old keys, `scans.ceiling` and `scans.trickle`, refuse
+a node's start by name, each naming its new key.
 
-Since F128 two more settings join them: `scans.device_time`, the share of each device's busy time a
-second (75 ms), and `scans.device_reads`, the scan reads in flight on a device at once (~~four~~ sixteen since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate), never fewer than four since [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)).
+Since F128 two more settings join them: ~~`scans.device_time`~~ `levels.bulk.device_time` since F175, the share of
+each device's busy time a second (75 ms), a solid state device's floor while its gate is shut, and
+~~`scans.device_reads`~~ `levels.bulk.depth` since F175, the ~~scan~~ Bulk reads in flight on a device at once (~~four~~ sixteen since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate), never fewer than four since [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)).
+Since F175 `levels.bulk.hold` joins them: how long a solid state device stays shut to Bulk after a Standard or
+Critical I/O was last in flight on it, 5 ms unless set.
 
 ## Design choices
 
@@ -115,7 +128,8 @@ on the device; on the lab, where a node's archives are on one root, it is the no
 **Every scan byte draws the ceiling, trickled ones too.** The ceiling then bounds the scans' share
 of the device whatever the mix of idle and busy time, which matters because the idle check sees
 reads, never a commit's flush. A trickle credit the ceiling cannot match is given back, so neither
-bucket loses bytes nothing read.
+bucket loses bytes nothing read. Since [F175](latency-levels-at-a-device.md) that holds for a Bulk byte of a
+rotational device alone; a solid state device has no ceiling, and its gate counts a commit's flush.
 
 **A tenth of a second at most in either bucket.** The object store's ceiling holds a second's
 worth. A scan that waited out a busy second would then read 100 MiB at the device's speed, and
@@ -168,17 +182,23 @@ The two are kept apart, and the limitation is recorded.
 
 ## Limitations
 
-- **Only a scan's pages are paced.** A driver's page, an operator's walk, compaction and a backup's
+- ~~**Only a scan's pages are paced.**~~ **Only a Bulk scan's pages are paced** since
+  [F175](latency-levels-at-a-device.md), a Standard or Critical page never, and since
+  [F179](latency-levels-in-the-object-store.md) the object store's Bulk pieces consult the same pace. A driver's page, an operator's walk, compaction and a backup's
   copy read as fast as they did.
-- **The idle check sees reads, not writes.** A commit's flush and a compaction's writes are not
+- ~~**The idle check sees reads, not writes.** A commit's flush and a compaction's writes are not
   counted; the ceiling is what bounds a scan's share beside them, and X18 measures the write p99
-  beside it ([W7](../future-work/scans/isolation.md#device)).
+  beside it ([W7](../future-work/scans/isolation.md#device)).~~ Since [F175](latency-levels-at-a-device.md) a solid
+  state device's gate counts a WAL's batches and syncs, an intent log's writes and syncs, a merge and an order
+  index's commit and merge as Standard I/O. **A rotational device's trickle still binds beside a read alone.**
 - **A device is its device number.** A btrfs subvolume or a stack of device-mapper targets can give
   one disk two numbers, and so two paces; and a table root on a pool device's disk is paced apart
   from that device's recovery ceiling.
-- **A device's ceiling knows only whether its disk is rotational** (O208). The probe tells a disk
+- ~~**A device's ceiling knows only whether its disk is rotational** (O208). The probe tells a disk
   from a solid state device and nothing finer, so an Optane and a 970 EVO take one default, 256 MiB;
-  the 970 EVO's share holds it far under that.
+  the 970 EVO's share holds it far under that.~~ Since [F175](latency-levels-at-a-device.md) a solid state device has
+  no ceiling. **Whether a device is gated knows only whether its disk is rotational**: the probe tells a disk from a
+  solid state device and nothing finer, and a root's `media` overrides it.
 - ~~**The index pages a page's view reads are not paced**; they are read before its steps, in its read
   task, as F117 left them. M23's plan step reads them.~~ Since
   [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md) they are: a scan page's
@@ -205,7 +225,7 @@ The two are kept apart, and the limitation is recorded.
   process (`ShoalPool::scan_paces`).
 - **A page waiting on a busy device wakes a thousand times a second**, a few microseconds each, ~~while
   it waits~~ since F128 only while the trickle holds it.
-- **Every page waiting on a device shares its trickle**, and a page's answer has the admin read's
+- **Every page waiting on a device shares its trickle**, a rotational device's since F175, and a page's answer has the admin read's
   deadline, 11 s (`ADMIN_TIMEOUT`). With every shard of a six shard node holding its two scan pages
   on one busy device, a page of the default mebibyte gets a twelfth of 2 MiB a second and takes
   about six seconds; one of the 4 MiB a scan's page may ask for would pass the deadline, be answered
@@ -216,14 +236,19 @@ The two are kept apart, and the limitation is recorded.
 
 ## Invariants to uphold
 
-- **Every byte a scan's page reads of an archive is taken from its device's ceiling before it is
+- ~~**Every byte a scan's page reads of an archive is taken from its device's ceiling before it is
   read, and from its trickle too while any shard has a foreground read in flight on the device**,
-  and since F128 its device time from the device's share.
+  and since F128 its device time from the device's share.~~ Since [F175](latency-levels-at-a-device.md): **every byte
+  a Bulk page reads of an archive on a rotational device is taken from its device's ceiling before it is read, from
+  its trickle too while a Standard or Critical read is in flight on the device, and its device time from the
+  device's share**; on a solid state device a Bulk byte takes nothing while the gate is open and its device time
+  alone while it is shut; a Standard or Critical page's byte takes nothing.
 - **One pace a device**, shared by every shard of the node whose tables' archives are on it.
 - **A foreground read is counted from before it asks its device for a byte until its last is read**,
   on every way out, and never while its outcome waits to be sent.
 - **A get's read touches only its own shard's slot.**
-- **While scans are answered the trickle is never zero and never past the ceiling.**
+- ~~**While scans are answered the trickle is never zero and never past the ceiling.**~~ **On every node, scans on
+  or off, a rotational device's trickle is never zero and never past its ceiling** (F175).
 - **A driver's page is never paced** ~~until M23 decides how the drivers read~~: M23 moved the drivers
   onto the rebuilt walk unpaced, their pace the object store's ([F129](drivers-on-the-rebuilt-walk.md)).
 - **A device's pages take from its pace in the order they came**, the head of its queue alone asking
@@ -233,8 +258,8 @@ The two are kept apart, and the limitation is recorded.
 
 ## Performance
 
-On a query's path: a get or a write that reads a partition from its archive makes two relaxed atomic
-operations on its own shard's cache line, and one load of the test hold's flag. A read of a resident
+On a query's path: a get or a write that reads a partition from its archive makes ~~two~~ four since F175, two at its
+start and two at its end, relaxed atomic operations on its own shard's cache line, and one load of the test hold's flag. A read of a resident
 partition, and every query on a node that answers no scans, does nothing new.
 
 On a scan's: a lock of its device's bucket every ~~64 KiB~~ chunk since F128, and a millisecond's
@@ -283,7 +308,7 @@ and a rotational disk's stays 100.
 | `every_shard_on_a_device_shares_its_pace` (same) | Every shard asking for one device is handed one pace, a path not made yet its parent's |
 | `a_page_waits_for_its_trickle_while_a_read_is_in_flight` (same) | A page's ~~credits~~ chunks come at the trickle while a read is in flight, at once while none is, and only a page that waited says so |
 | `a_ceiling_holds_no_more_than_its_burst` (`shoal-core/src/server/devices/mod.rs`) | A bucket made with less than a second's worth holds no more, a request past it takes all of it, and a refund is held again up to it; `a_ceiling_lets_its_rate_through_and_no_more` holds the object store's ceiling unchanged |
-| ~~`a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing`~~ `a_disks_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` since [F175](latency-levels-at-a-device.md), a rotational device's alone (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name; since O208 no ceiling named by default, a named one every device's, and a trickle past a disk's refused |
+| ~~`a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing`~~ `a_disks_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` since [F175](latency-levels-at-a-device.md), a rotational device's alone (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name; ~~since O208 no ceiling named by default, a named one every device's, and a trickle past a disk's refused~~ since F175 a disk's 100 MiB and 2 MiB and a 5 ms hold by default, and an unknown key under `levels.bulk` refused |
 | ~~`a_devices_ceiling_follows_what_the_kernel_says_of_it`~~ `a_devices_pace_follows_what_is_known_of_its_disk` since F175 (`shoal-core/src/server/scans.rs`) | ~~O208: a device's pace takes 256 MiB on a solid state disk and 100 MiB on a rotational one unless a ceiling is named for every device~~ Since F175 a solid state device's pace is gated with no ceiling, and a rotational one's keeps 100 MiB unless `levels.bulk.disk.ceiling` names another |
 | `scan_pages_add_and_summarize_by_member` (`shoal-loadgen/src/window.rs`) | The bench keeps a page's paced time by member and summarizes it |
 
@@ -299,4 +324,4 @@ for the evidence; [F88](recovery-and-moves.md) for the object store's ceiling it
 [F117](scan-class.md) and [F118](scan-budget.md) for the queue and the budget a scan's page reads
 under; [X18](../future-work/scans/spikes.md#x18-table-reads-paced-by-idle-time) for the measurement
 that sets its defaults; [F128](device-time-pace.md) for the share of a device's time that bounds it
-since M23.
+since M23; [F175](latency-levels-at-a-device.md) for the gate by level that replaced this pace on a solid state device.

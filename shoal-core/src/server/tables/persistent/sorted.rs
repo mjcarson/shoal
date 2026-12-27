@@ -54,7 +54,7 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::KeyEncodings;
-use crate::shared::levels::LatencyLevel;
+use crate::server::shard::inbox::{LoadLevel, QueueLevel};
 use crate::shared::queries::{
     SortSelect, SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
 };
@@ -649,6 +649,9 @@ where
     /// copy held in place replaces it only if it was asked of that copy, where any other read landing on one is
     /// compared with it and dropped.
     decoding: HashSet<u64>,
+    /// The level of each read or decode in flight, which every query or apply that waits on it raises its answer to
+    /// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    load_levels: HashMap<u64, LoadLevel>,
     /// The partitions whose in-flight read was made stale by a snapshot install
     ///
     /// A read asked for before an install lands after it with the old generation's bytes; one
@@ -1372,6 +1375,7 @@ where
             row_bound: conf.row_bound(),
             loading: HashSet::new(),
             decoding: HashSet::new(),
+            load_levels: HashMap::new(),
             stale: HashSet::new(),
             memory_usage: memory_usage.clone(),
             lru: lru.clone(),
@@ -1466,11 +1470,13 @@ where
             let merge = self.merges_on_load(partition_id) || held;
             if self
                 .storage
-                // at the level of the read it replaces (F174)
-                .load_partition(self.table_name, partition_id, &read_span, merge, loaded.latency, &self.loader_tx)
+                // at the level of the read it replaces, its answer still raised to what waits on it (F174, Resolved
+                // #513 and #514)
+                .load_partition(self.table_name, partition_id, &read_span, merge, loaded.level.clone(), &self.loader_tx)
                 .await?
             {
                 self.loading.insert(partition_id);
+                self.load_levels.insert(partition_id, loaded.level);
                 return Ok(PartitionLoad::Idle);
             }
             return Ok(PartitionLoad::Failed(
@@ -1478,6 +1484,8 @@ where
                     .unwrap_or_default(),
             ));
         }
+        // nothing waits on its read any longer to raise it
+        self.load_levels.remove(&partition_id);
         // whether this is the decode a write asked of a copy held in place, which replaces that copy (O227)
         let held = self.decoding.remove(&partition_id);
         // overlay any existing loaded partition data on this newly loaded partition
@@ -1807,6 +1815,8 @@ where
     ) -> Option<Vec<(QueryMetadata, SortedQuery<R>)>> {
         // a read an apply asked for gave up, whatever else was waiting on it
         self.loading.remove(&partition_id);
+        // and nothing waits on it any longer to raise it (Resolved #513 and #514)
+        self.load_levels.remove(&partition_id);
         // and a decode a write asked of a copy held in place, which leaves that copy as it was, evictable
         // again (O227)
         if self.decoding.remove(&partition_id) {
@@ -1899,8 +1909,10 @@ where
             return Parking::Shed;
         }
         // if this partition already has blocked queries then a load is in flight
-        // for it, so queue behind that load rather than requesting it again
+        // for it, so queue behind that load rather than requesting it again, its answer raised to this query's level
+        // ([Resolved #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
         let Err(query) = self.blocked.join(partition_key, meta, query) else {
+            self.raise_load(partition_key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         };
         // a read a replicated apply asked for is in flight too, and its landing drains
@@ -1908,10 +1920,14 @@ where
         // that would land on the copy the first one made resident
         // ([Resolved #121](../../../../docs/src/appendix/resolved/resident-copy-collision.md))
         if self.loading.contains(&partition_key) {
-            // park this query behind the read the apply already requested
+            // park this query behind the read the apply already requested, which an apply's answer is already above
             self.blocked.park(partition_key, meta, query);
+            self.raise_load(partition_key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         }
+        // the read runs in the task queue of the query's level, and its answer waits at the highest level that parks
+        // on it (F174, Resolved #514)
+        let level = LoadLevel::new(meta.latency);
         // try to load this partition from disk if it exists
         let will_load = match self
             .storage
@@ -1923,8 +1939,7 @@ where
                 // a merge under rows held over the archive has its pieces decoded by the loader (O201), and so
                 // does a write's read (O227)
                 self.merges_on_load(partition_key) || decode,
-                // and the read runs in the task queue of the query's level (F174)
-                meta.latency,
+                level.clone(),
                 &self.loader_tx,
             )
             .await
@@ -1941,9 +1956,24 @@ where
             self.mark_absent_from_disk(partition_key);
             return Parking::Absent;
         }
-        // park this query until its partition has been loaded from disk
+        // park this query until its partition has been loaded from disk, its read's level kept for what parks after
         self.blocked.park(partition_key, meta, query);
+        self.load_levels.insert(partition_key, level);
         Parking::Parked
+    }
+
+    /// Raise the level a read or decode in flight is answered at to a waiter's
+    /// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition whose read is in flight
+    /// * `level` - The level of what now waits on it
+    fn raise_load(&self, key: u64, level: QueueLevel) {
+        // a read this table asked for, raised if the waiter is above everything before it
+        if let Some(load) = self.load_levels.get(&key) {
+            load.raise(level);
+        }
     }
 
     /// Whether a partition is held in place in more than one piece, which a write has the loader decode a step at a
@@ -1970,7 +2000,8 @@ where
     ///
     /// * `key` - The partition
     /// * `span` - The span of the write asking for it, which the decode hangs off
-    async fn ask_decode(&mut self, key: u64, span: &Span) -> Result<bool, ServerError> {
+    /// * `level` - The level its copy waits at, raised by whatever waits on it (Resolved #513 and #514)
+    async fn ask_decode(&mut self, key: u64, span: &Span, level: LoadLevel) -> Result<bool, ServerError> {
         // each held piece by handle, as its validation found it
         let pieces = match self.partitions.get(&key) {
             Some(MaybeLoaded::Accessible(read)) => read.pieces().iter().map(ValidatedArchive::checked_again).collect(),
@@ -1979,13 +2010,14 @@ where
         // the loader decodes them, if this engine has one to
         if !self
             .storage
-            .decode_resident(self.table_name, key, span, pieces, &self.loader_tx)
+            .decode_resident(self.table_name, key, span, pieces, level.clone(), &self.loader_tx)
             .await?
         {
             return Ok(false);
         }
-        // its landing replaces the held copy, which nothing evicts until then
+        // its landing replaces the held copy, which nothing evicts until then, and what waits on it raises it
         self.decoding.insert(key);
+        self.load_levels.insert(key, level);
         self.lru.borrow_mut().pop(&(self.table_name, key));
         Ok(true)
     }
@@ -2015,16 +2047,19 @@ where
         if may_shed && self.blocked.len() >= self.max_parked_queries {
             return Parking::Shed;
         }
-        // a read or decode of this partition in flight already is waited on, which replays this write as it lands
+        // a read or decode of this partition in flight already is waited on, which replays this write as it lands,
+        // its answer raised to this write's level (Resolved #514)
         let Err(query) = self.blocked.join(key, meta, query) else {
+            self.raise_load(key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         };
         if self.loading.contains(&key) {
             self.blocked.park(key, meta, query);
+            self.raise_load(key, QueueLevel::of(meta.latency));
             return Parking::Parked;
         }
-        // the held pieces handed to the loader, decoded a step each
-        match self.ask_decode(key, &meta.span).await {
+        // the held pieces handed to the loader, decoded a step each, at this write's level
+        match self.ask_decode(key, &meta.span, LoadLevel::new(meta.latency)).await {
             Ok(true) => {
                 // park this write until the decoded copy has replaced the held one
                 self.blocked.park(key, meta, query);
@@ -4002,25 +4037,29 @@ where
         partition_key: u64,
         span: &Span,
     ) -> Result<bool, ServerError> {
-        // a read already asked for, by an apply or by a query, is one to wait on
+        // a read already asked for, by an apply or by a query, is one to wait on, its answer raised to System, where the
+        // apply waits ([Resolved #513](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
         if self.loading.contains(&partition_key) || self.blocked.contains_key(&partition_key) {
+            self.raise_load(partition_key, QueueLevel::System);
             return Ok(true);
         }
         // a partition held in place in pieces has the loader decode the pieces it holds, a step each, with nothing
         // read ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
-        if self.held_in_pieces(partition_key) && self.ask_decode(partition_key, span).await? {
+        if self.held_in_pieces(partition_key) && self.ask_decode(partition_key, span, LoadLevel::apply()).await? {
             self.loading.insert(partition_key);
             return Ok(true);
         }
         // every apply writes, so its read has its pieces decoded by the loader, a step each, as a merge's are
         // (O201, O227)
+        let level = LoadLevel::apply();
         let will_load = self
             .storage
-            // an apply's, at Standard (F174)
-            .load_partition(self.table_name, partition_key, span, true, LatencyLevel::Standard, &self.loader_tx)
+            // an apply's, run at Standard and answered at System (F174, Resolved #513)
+            .load_partition(self.table_name, partition_key, span, true, level.clone(), &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);
+            self.load_levels.insert(partition_key, level);
         } else {
             self.mark_absent_from_disk(partition_key);
         }

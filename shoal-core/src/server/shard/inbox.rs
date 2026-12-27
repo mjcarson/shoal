@@ -15,11 +15,17 @@
 //! **Within a level, messages are taken in the order they came.** A message of a higher level may be taken ahead of an
 //! older one of a lower level, which is the point; nothing else is reordered.
 //!
-//! **A fence follows every older message its connection sent.** A client's cancel bounds its bundles by the attempts
-//! minted when it is handled, and its connection's end drops the principal every bundle is judged by, so either one
-//! handled ahead of an older bundle of the same connection would miss it or let it through unjudged. A fence is queued
-//! at the lowest level its connection used, behind that level's older messages, and is taken only once no older
-//! message waits at a higher level.
+//! **A fence follows every older message its connection sent.** A connection's end drops the principal every bundle
+//! is judged by, so one handled ahead of an older bundle of the same connection would let it through unjudged. A fence
+//! is queued at the lowest level its connection used, behind that level's older messages, and is taken only once no
+//! older message waits at a higher level. ~~A client's cancel is a fence too.~~ A client's cancel is not: it takes
+//! its bound as it is drained, every arrival being minted its attempt then, so it waits at System and covers exactly
+//! what its connection sent before it, wherever that waits
+//! ([Resolved #511](../../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)).
+//!
+//! **A partition read's answer waits at the highest level waiting on it.** A request that parks on a read another
+//! asked for raises its answer to its own level, and a replicated apply raises it to System, whether the answer is
+//! still being read or already held here ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md)).
 //!
 //! **A connection's opening is never held here.** The loop handles a `NewClient` the moment it drains one, since a
 //! lower level's bound may take a message ahead of a higher level's, and a bundle handled before its connection's
@@ -35,7 +41,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -105,6 +111,108 @@ impl QueueLevel {
             QueueLevel::Bulk => "bulk",
         }
     }
+
+    /// The level its discriminant names, Bulk for anything past it
+    ///
+    /// # Arguments
+    ///
+    /// * `rank` - The discriminant, System's 0 the highest
+    const fn of_rank(rank: u8) -> Self {
+        match rank {
+            0 => QueueLevel::System,
+            1 => QueueLevel::Critical,
+            2 => QueueLevel::Standard,
+            _ => QueueLevel::Bulk,
+        }
+    }
+}
+
+thread_local! {
+    /// Whether a partition read's answer was raised on this shard's thread since the loop last looked, so an answer
+    /// already held in its inbox is moved up before the next message is taken (Resolved #514)
+    static RAISED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a partition read's answer was raised on this thread since the last time this was asked
+///
+/// One thread-local read and write while nothing was raised.
+#[must_use]
+pub fn take_raised() -> bool {
+    // read and clear it together
+    RAISED.with(|raised| raised.replace(false))
+}
+
+/// The level a partition read runs at and the level its answer waits at in its shard's inbox, which every request
+/// that parks on the read raises to its own
+///
+/// The read runs in the task queue of the request that asked for it, and keeps it. Its answer waits at the highest
+/// level of anything waiting on it: a Critical get parked on a Bulk get's read is answered as Critical, and a replicated
+/// apply's read, or one an apply waits on, as System, so no apply waits behind the requests it serves
+/// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md)). Shared between
+/// the table that waits on the read and the loader's task that sends its answer, which reads it as it sends; an answer
+/// already held in the inbox is moved up by [`LeveledInbox::raise`].
+#[derive(Debug, Clone)]
+pub struct LoadLevel {
+    /// The level of the request that asked for the read, whose task queue it runs in
+    read: LatencyLevel,
+    /// The queue level its answer waits at, as a [`QueueLevel`]'s discriminant, only ever raised
+    answer: Arc<AtomicU8>,
+}
+
+impl LoadLevel {
+    /// The level of a read a request asked for, its answer waiting at that request's level until another raises it
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The level of the request asking for the read
+    #[must_use]
+    pub fn new(read: LatencyLevel) -> Self {
+        LoadLevel {
+            read,
+            answer: Arc::new(AtomicU8::new(QueueLevel::of(read) as u8)),
+        }
+    }
+
+    /// The level of a read a replicated apply asked for: run in Standard's task queue, as an apply's read always ran,
+    /// and answered at System, where the apply waits
+    #[must_use]
+    pub fn apply() -> Self {
+        LoadLevel {
+            read: LatencyLevel::Standard,
+            answer: Arc::new(AtomicU8::new(QueueLevel::System as u8)),
+        }
+    }
+
+    /// The level whose task queue the read runs in
+    #[must_use]
+    pub fn read(&self) -> LatencyLevel {
+        self.read
+    }
+
+    /// The level the read's answer waits at, the highest anything waiting on it asked for
+    #[must_use]
+    pub fn answer(&self) -> QueueLevel {
+        QueueLevel::of_rank(self.answer.load(Ordering::Relaxed))
+    }
+
+    /// Raise the level the read's answer waits at to a waiter's, saying whether it rose
+    ///
+    /// A level no higher than the answer's already changes nothing. One that rises is noted on this thread, so the
+    /// loop moves an answer already held in its inbox up before it takes its next message.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level of the waiter
+    pub fn raise(&self, level: QueueLevel) -> bool {
+        // the higher of the two, System's discriminant the least
+        let was = self.answer.fetch_min(level as u8, Ordering::Relaxed);
+        let rose = (level as u8) < was;
+        // noted where the loop looks before it takes its next message
+        if rose {
+            RAISED.with(|raised| raised.set(true));
+        }
+        rose
+    }
 }
 
 /// Where a message waits in the inbox
@@ -114,6 +222,9 @@ pub enum Placement {
     At(QueueLevel),
     /// In its level's queue as a fence: taken only once no older message waits at a higher level
     Fence(QueueLevel),
+    /// In its level's queue, taken in turn, placed there by no request's level, so counted at none
+    /// ([Resolved #528](../../../../docs/src/appendix/resolved/level-figures-attributed.md))
+    Beside(QueueLevel),
 }
 
 impl Placement {
@@ -121,7 +232,7 @@ impl Placement {
     #[must_use]
     pub const fn level(self) -> QueueLevel {
         match self {
-            Placement::At(level) | Placement::Fence(level) => level,
+            Placement::At(level) | Placement::Fence(level) | Placement::Beside(level) => level,
         }
     }
 }
@@ -133,6 +244,8 @@ struct Held<M> {
     seq: u64,
     /// Whether it is a fence
     fence: bool,
+    /// Whether a request's level placed it, so it is counted at that level once it is taken (Resolved #528)
+    counted: bool,
     /// The message
     msg: M,
 }
@@ -240,11 +353,18 @@ impl<M> LeveledInbox<M> {
         // its place among every message drained
         let seq = self.next_seq;
         self.next_seq += 1;
-        let (level, fence) = match placement {
-            Placement::At(level) => (level, false),
-            Placement::Fence(level) => (level, true),
+        // a fence, and a message no request's level placed, counted at no level (Resolved #528)
+        let (level, fence, counted) = match placement {
+            Placement::At(level) => (level, false, true),
+            Placement::Fence(level) => (level, true, false),
+            Placement::Beside(level) => (level, false, false),
         };
-        self.queues[level as usize].push_back(Held { seq, fence, msg });
+        self.queues[level as usize].push_back(Held {
+            seq,
+            fence,
+            counted,
+            msg,
+        });
         // counted here and where every shard reads it
         self.len += 1;
         self.shared.fetch_add(1, Ordering::Relaxed);
@@ -308,8 +428,9 @@ impl<M> LeveledInbox<M> {
         self.bounds[chosen].passed_since = None;
         self.len -= 1;
         self.shared.fetch_sub(1, Ordering::Relaxed);
-        // counted at the level a request named, System's never (F180)
-        if let Some(level) = QueueLevel::ALL[chosen].request_level() {
+        // counted at the level a request named, System's never (F180), and only where a request's level placed it
+        // (Resolved #528)
+        if let Some(level) = QueueLevel::ALL[chosen].request_level().filter(|_| held.counted) {
             self.held[level.index()] += 1;
             self.forced[level.index()] += u64::from(forced);
         }
@@ -320,6 +441,42 @@ impl<M> LeveledInbox<M> {
                 forced,
             },
         ))
+    }
+
+    /// Move every held message whose level has risen since it was held up to the queue of its level now, in its order
+    /// there (Resolved #514)
+    ///
+    /// Asked only once a partition read's answer was raised, since it walks every queue below System. A message moved
+    /// takes its place among the messages of its new level by when it was drained, so nothing there is reordered, and
+    /// a level whose head it was starts its bound's clock again for the head behind it.
+    ///
+    /// # Arguments
+    ///
+    /// * `level_now` - The level a held message waits at now, if it can rise; none for one that cannot
+    pub fn raise(&mut self, level_now: impl Fn(&M) -> Option<QueueLevel>) {
+        // every level below System, since nothing rises past it
+        for from in 1..QueueLevel::COUNT {
+            let mut at = 0;
+            while at < self.queues[from].len() {
+                // a message whose level now is higher than the queue it waits in
+                let to = match level_now(&self.queues[from][at].msg) {
+                    Some(to) if (to as usize) < from => to as usize,
+                    _ => {
+                        at += 1;
+                        continue;
+                    }
+                };
+                // taken out, its level's clock started again if it was the head
+                let held = self.queues[from].remove(at).expect("a message at an index the queue holds");
+                if at == 0 {
+                    self.bounds[from].passed_since = None;
+                }
+                // and put among its new level's messages in the order they were drained
+                let queue = &mut self.queues[to];
+                let place = queue.partition_point(|other| other.seq < held.seq);
+                queue.insert(place, held);
+            }
+        }
     }
 
     /// Note how long a message taken ahead of a higher level held the loop, which spaces that level's next forced one
@@ -427,7 +584,7 @@ impl<S: ShoalDatabase> RelayTx<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LeveledInbox, Lowest, Placement, QueueLevel, Taken, FORCED_DUTY, FORCED_EVERY};
+    use super::{take_raised, LeveledInbox, LoadLevel, Lowest, Placement, QueueLevel, Taken, FORCED_DUTY, FORCED_EVERY};
     use crate::shared::levels::LatencyLevel;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -633,5 +790,104 @@ mod tests {
         let (held, forced) = inbox.held();
         assert_eq!(held, [2, 1, 1], "two Critical, one Standard and one Bulk taken");
         assert_eq!(forced, [0, 0, 1], "the Bulk message alone was forced");
+    }
+    /// Only a message a request's level placed is counted at that level once taken: a scan's internal step beside
+    /// today's foreground and a connection's fence are counted at none
+    /// ([Resolved #528](../../../../docs/src/appendix/resolved/level-figures-attributed.md))
+    #[test]
+    fn only_a_requests_message_is_counted_at_its_level() {
+        let (mut inbox, _) = inbox();
+        inbox.push("scan-served", Placement::Beside(QueueLevel::Standard));
+        inbox.push("client-gone", Placement::Fence(QueueLevel::Standard));
+        inbox.push("get", Placement::At(QueueLevel::Standard));
+        while inbox.pop(Instant::now).is_some() {}
+        let (held, forced) = inbox.held();
+        assert_eq!(held[LatencyLevel::Standard.index()], 1, "{held:?}");
+        assert_eq!(forced, [0; LatencyLevel::ALL.len()]);
+    }
+
+    /// A message whose level rose while it was held is moved up, among its new level's messages in the order every
+    /// message came, and the rest keep their places
+    /// ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md))
+    #[test]
+    fn a_raised_message_moves_up_in_the_order_it_came() {
+        let (mut inbox, _) = inbox();
+        let now = Instant::now();
+        // a read's answer held at Bulk between two Critical messages, and a Standard one and another Bulk beside it
+        inbox.push("critical-old", Placement::At(QueueLevel::Critical));
+        inbox.push("bulk-old", Placement::At(QueueLevel::Bulk));
+        inbox.push("answer", Placement::At(QueueLevel::Bulk));
+        inbox.push("standard", Placement::At(QueueLevel::Standard));
+        inbox.push("critical-new", Placement::At(QueueLevel::Critical));
+        // a Critical get parked on the read raises its answer to Critical
+        inbox.raise(|msg| (*msg == "answer").then_some(QueueLevel::Critical));
+        // taken between the Critical messages, by when it came, ahead of the Standard one and the other Bulk one
+        assert_eq!(take_all(&mut inbox, now), vec!["critical-old", "answer", "critical-new", "standard", "bulk-old"]);
+    }
+
+    /// A message whose level did not rise, or would fall, stays where it waits
+    #[test]
+    fn a_message_never_moves_down_or_sideways() {
+        let (mut inbox, _) = inbox();
+        let now = Instant::now();
+        inbox.push("standard", Placement::At(QueueLevel::Standard));
+        inbox.push("answer", Placement::At(QueueLevel::Standard));
+        inbox.push("bulk", Placement::At(QueueLevel::Bulk));
+        // a level no higher than its own, and one lower, change nothing
+        inbox.raise(|msg| match *msg {
+            "answer" => Some(QueueLevel::Standard),
+            "standard" => Some(QueueLevel::Bulk),
+            _ => None,
+        });
+        assert_eq!(take_all(&mut inbox, now), vec!["standard", "answer", "bulk"]);
+    }
+
+    /// A read's answer level only rises, to the highest waiter's, an apply's read's waits at System, and a rise is
+    /// noted once for the loop to move a held answer
+    #[test]
+    fn a_reads_answer_level_only_rises() {
+        // nothing noted from an earlier test on this thread
+        let _ = take_raised();
+        let level = LoadLevel::new(LatencyLevel::Bulk);
+        assert_eq!((level.read(), level.answer()), (LatencyLevel::Bulk, QueueLevel::Bulk));
+        // a Standard waiter raises it, noted once
+        assert!(level.raise(QueueLevel::Standard));
+        assert_eq!(level.answer(), QueueLevel::Standard);
+        assert!(take_raised(), "a rise is noted");
+        assert!(!take_raised(), "and taken once");
+        // a lower waiter changes nothing and notes nothing, and every clone shares the level
+        let shared = level.clone();
+        assert!(!shared.raise(QueueLevel::Bulk));
+        assert!(!take_raised());
+        assert!(shared.raise(QueueLevel::Critical));
+        assert_eq!(level.answer(), QueueLevel::Critical);
+        // its read still runs at the level that asked for it
+        assert_eq!(level.read(), LatencyLevel::Bulk);
+        // an apply's read runs at Standard and is answered at System, past which nothing rises
+        let apply = LoadLevel::apply();
+        assert_eq!((apply.read(), apply.answer()), (LatencyLevel::Standard, QueueLevel::System));
+        let _ = take_raised();
+        assert!(!apply.raise(QueueLevel::Critical));
+        assert!(!take_raised());
+    }
+
+    /// A fence at the lowest level of the messages pushed before it is taken after every one of them, as a landed
+    /// read's marking is after the queries it released (Resolved #546)
+    #[test]
+    fn a_fence_at_the_lowest_level_before_it_follows_all_of_them() {
+        let (mut inbox, _) = inbox();
+        let start = Instant::now();
+        // a Bulk query and a Critical one released, then the marking fenced at Bulk, then a Standard request
+        inbox.push("released-bulk", Placement::At(QueueLevel::Bulk));
+        inbox.push("released-critical", Placement::At(QueueLevel::Critical));
+        inbox.push("mark", Placement::Fence(QueueLevel::Bulk));
+        inbox.push("standard", Placement::At(QueueLevel::Standard));
+        // the marking after both released queries, whatever arrived beside them
+        assert_eq!(take_all(&mut inbox, start), vec!["released-critical", "standard", "released-bulk", "mark"]);
+        // and at Standard, where the marking waited before, it would have been taken ahead of the Bulk query
+        let (mut before, _) = super::tests::inbox();
+        before.push("released-bulk", Placement::At(QueueLevel::Bulk));
+        before.push("mark", Placement::At(QueueLevel::Standard));
+        assert_eq!(take_all(&mut before, start), vec!["mark", "released-bulk"]);
     }
 }

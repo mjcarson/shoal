@@ -787,12 +787,16 @@ impl TablePace {
     /// * `slot` - The shard's slot it was counted in
     /// * `kind` - Whether it read or wrote
     fn end_io(&self, slot: &Slot, kind: IoKind) {
-        // out of flight, then ended, so a look between the two sees it in flight
-        match kind {
-            IoKind::Read => slot.reads.fetch_sub(1, Ordering::Relaxed),
-            IoKind::Write => slot.writes.fetch_sub(1, Ordering::Relaxed),
-        };
+        // ~~out of flight, then ended, so a look between the two sees it in flight~~ ended, then out of flight, so a
+        // look that sees it out of flight sees it ended too, and a look between the two sees it in flight
+        // ([Resolved #535](../../../docs/src/appendix/resolved/m40-review-edges.md))
         slot.ended.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        tests::step("end_io");
+        match kind {
+            IoKind::Read => slot.reads.fetch_sub(1, Ordering::Release),
+            IoKind::Write => slot.writes.fetch_sub(1, Ordering::Release),
+        };
     }
 
     /// How many Standard and Critical reads are in flight on the device now
@@ -933,9 +937,10 @@ impl TablePace {
     /// Whether any shard has a Standard or Critical read or write in flight on the device (F175)
     #[must_use]
     pub fn contended(&self) -> bool {
+        // acquired, so an I/O seen out of flight is seen ended by whatever reads its slot's ended after (Resolved #535)
         self.slots
             .iter()
-            .any(|slot| slot.reads.load(Ordering::Relaxed) > 0 || slot.writes.load(Ordering::Relaxed) > 0)
+            .any(|slot| slot.reads.load(Ordering::Acquire) > 0 || slot.writes.load(Ordering::Acquire) > 0)
     }
 
     /// Whether a gated device is open to Bulk now: no Standard or Critical I/O in flight on it, none
@@ -954,13 +959,21 @@ impl TablePace {
         let Some(hold) = self.gate else {
             return false;
         };
-        // every slot's ended, then whether any is in flight, so one that ends between the two reads is
-        // seen in flight or ended at the next look
+        // ~~every slot's ended, then whether any is in flight~~ whether any is in flight, then every slot's ended: an
+        // I/O counts itself ended before it leaves flight, so one that ends between the two reads is seen in flight
+        // or ended by this look, never by neither (Resolved #535)
+        let contended = self.contended();
+        #[cfg(test)]
+        tests::step("open_read");
         let ended: u64 = self.slots.iter().map(|slot| slot.ended.load(Ordering::Relaxed)).sum();
         let now_ns = u64::try_from(now.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX);
-        if self.contended() || self.seen.swap(ended, Ordering::Relaxed) != ended {
-            // stamped at one nanosecond at least, since none means it never saw any
+        if contended || self.seen.load(Ordering::Acquire) != ended {
+            // stamped before the sum it saw is published, so a look on another shard that finds that sum finds the
+            // stamp too (Resolved #535); at one nanosecond at least, since none means it never saw any
             self.busy_at.fetch_max(now_ns.max(1), Ordering::Relaxed);
+            #[cfg(test)]
+            tests::step("open_write");
+            self.seen.fetch_max(ended, Ordering::Release);
             return false;
         }
         // nothing in flight nor ended since: open if it never saw any, or once a hold has passed since
@@ -1951,8 +1964,83 @@ mod tests {
     use crate::shared::levels::LatencyLevel;
     use crate::shared::pools::Media;
     use glommio::LocalExecutorBuilder;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    thread_local! {
+        /// What runs once at a named step of a gate's look or an I/O's end, set by a test (Resolved #535)
+        static STEPS: RefCell<HashMap<&'static str, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
+    }
+
+    /// Run what a test set to run at this step, once, outside the borrow of what is set
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The step's name
+    pub(super) fn step(at: &'static str) {
+        // taken out first, so a look the hook makes runs this step again with nothing set
+        let hook = STEPS.with(|steps| steps.borrow_mut().remove(at));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Set what runs once at a step
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The step's name
+    /// * `hook` - What runs there
+    fn at_step(at: &'static str, hook: impl FnOnce() + 'static) {
+        STEPS.with(|steps| steps.borrow_mut().insert(at, Box::new(hook)));
+    }
+
+    /// A look at a solid state device's gate never opens it in the instant a Standard I/O ends: not in the middle of
+    /// the I/O's end, not across it, and not beside another shard's look that saw it end, however long since a look
+    /// last saw it in flight ([Resolved #535](../../../docs/src/appendix/resolved/m40-review-edges.md))
+    #[test]
+    fn a_look_never_opens_the_gate_as_an_io_ends() {
+        let hold = Duration::from_millis(5);
+        let pace = Arc::new(TablePace::new(7, 2, CREDIT, CREDIT, Duration::from_millis(75), 16).with_gate(hold));
+        let looked: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        let start = Instant::now();
+        // a long Standard read, seen in flight at its start and not again before it ends
+        let read = pace.io_held(0, LatencyLevel::Standard, IoKind::Read);
+        assert!(!pace.open(start));
+        // a look in the middle of its end, a second past the last look
+        let first = start + Duration::from_secs(1);
+        {
+            let (pace, looked) = (pace.clone(), looked.clone());
+            at_step("end_io", move || looked.set(Some(pace.open(first))));
+        }
+        drop(read);
+        assert_eq!(looked.take(), Some(false), "a look in the middle of a read's end opened the gate");
+        // and shut for a hold from that look
+        assert!(!pace.open(first + Duration::from_millis(4)));
+        assert!(pace.open(first + hold));
+        // a read that ends wholly between a look's read of what is in flight and its read of what has ended
+        let read = pace.io_held(1, LatencyLevel::Standard, IoKind::Read);
+        let second = first + Duration::from_secs(1);
+        assert!(!pace.open(second));
+        at_step("open_read", move || drop(read));
+        assert!(!pace.open(second + Duration::from_secs(1)), "a look across a read's end opened the gate");
+        assert!(pace.open(second + Duration::from_secs(1) + hold));
+        // a look on another shard in the middle of the look that sees a read ended
+        let read = pace.io_held(0, LatencyLevel::Standard, IoKind::Read);
+        let third = second + Duration::from_secs(3);
+        assert!(!pace.open(third));
+        drop(read);
+        let fourth = third + Duration::from_secs(1);
+        {
+            let (pace, looked) = (pace.clone(), looked.clone());
+            at_step("open_write", move || looked.set(Some(pace.open(fourth))));
+        }
+        assert!(!pace.open(fourth), "the look that saw a read end opened the gate");
+        assert_eq!(looked.take(), Some(false), "a look beside one that saw a read end opened the gate");
+    }
 
     /// A foreground read on any shard's slot makes the device busy for every shard's scans, an
     /// idle read is the ceiling's alone, and a busy one takes the trickle's bytes too, nothing taken

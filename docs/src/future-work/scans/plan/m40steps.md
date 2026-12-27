@@ -140,11 +140,17 @@ nodes:
       - integration: { text: "A capture's arm at each level records its requests and its waits under its level", test: "examples/bench_dataset/tests/stats.rs::a_captures_arm_at_each_level_records_its_requests_and_waits_under_its_level", status: met }
   - id: "m40-review"
     title: "M40's review and sweep"
+    status: done
     needs: ["m40-shard", "m40-latency-ring", "m40-device", "m40-ioprio", "m40-link", "m40-admission", "m40-objects", "m40-bench"]
-    docs: ["../milestones.md#m40-latency-levels-a-request-names"]
+    docs: ["../milestones.md#m40-latency-levels-a-request-names", "review40.md"]
     description:
       why: "Nothing has read M40's whole change as one, for defects or for what a client could reach by naming a level."
-      what: "A fresh review and a security review of the whole change, every finding reproduced and fixed or filed, and the docs swept, F119's, F128's and F147's pages first."
+      what: "M40's whole change read by seven fresh reviewers, a security review among them: items 511 to 536 but 525, and 546, each reproduced and fixed; items 525, 537 to 545 and 547 and Q64 filed; and the docs swept, F119's, F128's and F147's pages first."
+      details: "Done 2026-12-27. The security review found no way to Critical without `critical`, and no panic, hang or loss of membership a client can cause. Decided with the user: the High, every Medium and the small Lows fixed, the rest filed; Standard on a kind whose default is Bulk filed as item 537 with Q64 drawn in Found on the way, Q63 standing meanwhile; europa's tmdb node held for the workspace run. The fixes are drawn in review40, each with the test that failed before it; I547 was found by the fix for 515 and reproduced by a levels row left ignored. The workspace run (4,070 tests, 3 failed) found the first fix of 511 broke F75's forward row, a cancel handled before its bundle following no forward; the second sends the peer cancel behind a covered forward, and the row passed alone after. The other two failures were items 501 and 506, already filed; the hold added a third Expiry plan on tmdb, item 510's."
+    acceptance:
+      - feature: { text: "Every finding of the reviews is fixed with a test that failed on the tree before it, or filed with an item number", test: "docs/src/appendix/resolved-issues.md", status: met }
+      - feature: { text: "F119's, F128's and F147's pages say what M40 made of them, each old claim struck beside the new", test: "docs/src/features/scan-pacing.md", status: met }
+      - integration: { text: "The workspace run passes but for rows filed as flaky or as known issues", test: "docs/src/appendix/test-coverage.md", status: met }
   - id: "m40-exit"
     title: "M40's exit on the lab"
     needs: ["m40-review"]

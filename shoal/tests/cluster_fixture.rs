@@ -35073,6 +35073,176 @@ async fn one_principals_waits_never_take_every_waiting_place() -> Result<(), Fix
     Ok(())
 }
 
+/// A client's Critical bundles that each reach two nodes, sent at once in both orders, never wait on each other's
+/// connections ([Resolved #531](../../docs/src/appendix/resolved/critical-checkout-in-order.md))
+///
+/// Two nodes, a key led by each. Eight tasks of a client routed by topology each send fifty Critical bundles of two
+/// gets, half asking node zero's key first and half node one's, so each bundle takes a connection of each node's pool
+/// of two set apart for Critical. Before item 531 a bundle took its nodes' connections in its own order, so two
+/// holding node zero's both and two holding node one's both each waited for the other's, until a checkout's second
+/// ran out and marked a node suspect.
+#[tokio::test(flavor = "multi_thread")]
+async fn critical_bundles_reaching_two_nodes_never_wait_on_each_others_connections() -> Result<(), FixtureError> {
+    use shoal::shared::levels::LatencyLevel;
+    let mut cluster = Cluster::builder()
+        .cluster(2, CoreClaim::Count(1))
+        .start()
+        .await?;
+    cluster.wait_voters(0, 2)?;
+    activate_newest(&mut cluster)?;
+    // a key led by each node, each written
+    let placed = keys_placed_per_node(&mut cluster, 1, 52_000)?;
+    let (zero, one) = (placed[0][0], placed[1][0]);
+    let addr = cluster.node(0).endpoints.client.to_string();
+    write_note(&addr, zero, "zero").await?;
+    write_note(&addr, one, "one").await?;
+    let client = std::sync::Arc::new(routed(&addr).await?);
+    // eight tasks, half asking node zero's key first and half node one's
+    let mut tasks = Vec::new();
+    for task in 0..8 {
+        let client = client.clone();
+        let (first, second) = if task % 2 == 0 { (zero, one) } else { (one, zero) };
+        tasks.push(tokio::spawn(async move {
+            let mut slowest = Duration::ZERO;
+            for _ in 0..50 {
+                let bundle = client
+                    .query()
+                    .add(NoteGet::new(vec![first]))
+                    .add(NoteGet::new(vec![second]));
+                let started = Instant::now();
+                let mut answers = client.at(LatencyLevel::Critical).send(bundle).await?;
+                while answers.next().await?.is_some() {}
+                slowest = slowest.max(started.elapsed());
+            }
+            Ok::<_, shoal::Errors>(slowest)
+        }));
+    }
+    // none waited out a checkout's second for a connection another bundle held
+    for task in tasks {
+        let slowest = task
+            .await
+            .expect("a task of Critical bundles")
+            .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+        assert!(slowest < Duration::from_millis(900), "a Critical bundle waited {slowest:?} for its connections");
+    }
+    Ok(())
+}
+
+/// Bulk scan pages waiting on their floors never shed a Standard page: a shard's waiting places are counted each level
+/// apart, as its places are ([Resolved #518](../../docs/src/appendix/resolved/standard-reads-at-their-level.md))
+///
+/// Three nodes at a factor of three, one shard each. Alice and bob each ask four Bulk pages of one tablet at a floor
+/// node one's copy will not reach, filling the eight places node one's shard holds for pages waiting, each within its
+/// principal's half. Alice's Standard page of the same tablet beside them waits its turn and is refused for its floor
+/// as theirs are. Before item 518 the eight Bulk pages filled every waiting place of the shard, and the Standard page
+/// was shed for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_pages_waiting_on_floors_never_shed_a_standard_page() -> Result<(), FixtureError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::{GrantOn, Privileges};
+    use shoal::shared::levels::LatencyLevel;
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::protocol::scan::ScanFloor;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .auth("root", "rootpw")
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["root".to_string()])
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    let root = pinned_as(&addr0, Credentials::scram("root", "rootpw")).await.map_err(ok)?;
+    // both may read and scan the notes
+    let mut version = 0;
+    for who in ["alice", "bob"] {
+        version = ask_applied(
+            &root,
+            &mut cluster,
+            AdminKind::Grant {
+                principal: who.to_string(),
+                on: GrantOn::Table,
+                name: "Note".to_string(),
+                privileges: Privileges::READ.union(Privileges::SCAN),
+            },
+        )
+        .await?;
+    }
+    cluster.wait_map_version(&[0, 1, 2], version)?;
+    let (key, group) = key_led_by(&mut cluster, "Note", 0, 33_000)?;
+    let tablet = tablet_of(key) as u16;
+    let group_id = u64::from_str_radix(&group, 16).expect("a group in hex");
+    let alice = std::sync::Arc::new(pinned_as(&addr1, Credentials::scram("alice", "alpha")).await.map_err(ok)?);
+    let bob = std::sync::Arc::new(pinned_as(&addr1, Credentials::scram("bob", "bravo")).await.map_err(ok)?);
+    let here = boundary_at(&alice, tablet, &group).await?;
+    // a page of the tablet at a floor node one's copy will not reach, at a level
+    let at_floor = |latency: LatencyLevel| {
+        let mut page = note_page(
+            &[tablet],
+            Some(ReadLevel::One),
+            vec![ScanFloor {
+                group: group_id,
+                boundary: here + 1_000,
+            }],
+            0,
+        );
+        page.latency = Some(latency);
+        page
+    };
+    // four Bulk pages each, every waiting place of node one's shard
+    let mut asked = Vec::new();
+    for client in [alice.clone(), alice.clone(), alice.clone(), alice.clone(), bob.clone(), bob.clone(), bob.clone(), bob.clone()] {
+        let page = at_floor(LatencyLevel::Bulk);
+        asked.push(tokio::spawn(async move { client.ask_scan_page(&page).await }));
+    }
+    // while they wait: a floor past everything a copy heard of is waited a round, 50 ms (Resolved #417)
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    // alice's Standard page beside them waits and is refused for its floor, never shed for their waiting; shed for
+    // anything else, it is asked again as a client asks
+    let waiting_shed = "waiting on their floors and barriers";
+    let scan = uuid::Uuid::now_v7();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut page = at_floor(LatencyLevel::Standard);
+        page.scan = scan;
+        match alice.ask_scan_page(&page).await {
+            Ok((answer, _)) => {
+                assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable), "{answer:?}");
+                break;
+            }
+            Err(shoal::Errors::Server {
+                code: ErrorCode::Shedding,
+                msg,
+                ..
+            }) if !msg.contains(waiting_shed) && tries < 20 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("the Standard page beside eight waiting Bulk pages was answered {other:?}"),
+        }
+    }
+    // and no Bulk page was shed for waiting, each within its principal's half and the shard's eight
+    for page in asked {
+        match page.await.expect("a Bulk page") {
+            Err(shoal::Errors::Server {
+                code: ErrorCode::Shedding,
+                msg,
+                ..
+            }) => assert!(!msg.contains(waiting_shed), "a Bulk page was shed for waiting: {msg}"),
+            Ok((answer, _)) => assert_eq!(refusal_of(&answer, tablet), Some(ErrorCode::Unavailable)),
+            other => panic!("a Bulk page was answered {other:?}"),
+        }
+    }
+    Ok(())
+}
+
 /// At `Quorum`, a copy that cannot apply through its group's barrier refuses the group's tablets within
 /// `FLOOR_WAIT` of the barrier, not at its page's deadline
 /// ([Resolved #406](../../docs/src/appendix/resolved/scan-barrier-apply-bounded.md))

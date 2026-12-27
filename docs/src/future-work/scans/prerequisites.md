@@ -114,7 +114,9 @@ item 191's failure again, with a scan as the guest
 **✅ Done (2026-10-29)** by [F119](../../features/scan-pacing.md), for a scan's pages: one pace a device,
 `scans.ceiling` and `scans.trickle`, every archived record a scan's page reads drawn from it. Its idle
 check is the device's, every shard on it, rather than the shard's the text below says, since shards
-on one device share its queue.
+on one device share its queue. Since [F175](../../features/latency-levels-at-a-device.md) only a rotational device
+keeps that pace, as `levels.bulk.disk`, and a solid state device's gate opens to Bulk while no Standard or Critical
+I/O uses it.
 
 **What.** A background read of a table's archives is issued only while its shard has no foreground
 partition read in flight, and draws its bytes from a token bucket a device that every shard of the

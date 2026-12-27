@@ -803,6 +803,48 @@ async fn a_cancelled_page_stops_at_its_next_step() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A page cancelled while it waits at its level in its shard's queue is answered once, by the cancel, and never read
+/// ([Resolved #511](../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md))
+///
+/// The shard held while a page and its cancel arrive, so both wait in its queue: the cancel, waiting at System since
+/// its bound is taken as it is drained, is handled first, and the page, still covered when its turn comes at Bulk, is
+/// answered `Cancelled` without being served. Nothing of it is written past the cancel's answer, it draws nothing, and
+/// the next page on the connection is answered in full. Were the page served once its cancel had been handled, it
+/// would be read to its end, its answer dropped by the relay and counted answered.
+#[tokio::test]
+async fn a_page_cancelled_in_its_shards_queue_is_never_read() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 400, 500).await?;
+    let (mut sock, _) = raw(&addr, SCAN_CAPS, None).await?;
+    let before = figures(&pool);
+    // the shard held, so the page and its cancel wait in its queue together
+    pool.hold_shard(0, 500)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let page = page_of(ScanBody::Rows, plain());
+    let mut frames = page.encode(protocol::DEFAULT_MAX_FRAME_BYTES)?;
+    frames.extend_from_slice(
+        &cancel::cancel_frame(&page.page, protocol::DEFAULT_MAX_FRAME_BYTES).expect("a cancel frames"),
+    );
+    sock.write_all(&frames).await?;
+    // answered once, by the cancel
+    let answered = read_answer(&mut sock).await?;
+    assert_eq!((answered.id, answered.refused.map(|(code, _)| code)), (page.page, Some(ErrorCode::Cancelled)));
+    // the next frame on the connection is the next page's answer, so nothing of the cancelled one followed
+    let next = page_of(ScanBody::Rows, plain());
+    let answered = ask(&mut sock, &next).await?;
+    assert_eq!(answered.id, next.page);
+    assert!(answered.answer.is_some_and(|answer| answer.rows_out > 0));
+    // the cancelled page was counted cancelled, never answered, and holds no draw
+    let seen = figures(&pool);
+    assert_eq!(seen.client.cancelled - before.client.cancelled, 1, "{seen:?}");
+    assert_eq!(seen.client.answered - before.client.answered, 1, "the cancelled page was read and answered: {seen:?}");
+    assert_eq!(seen.budget_used, 0, "{seen:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A cancelled page lets go of every tablet its capture step took ahead of their walks: its first tablet's
 /// reads held, so it is in flight with them taken, and once its cancel ends it every one is let go, none
 /// left on its shard and none read

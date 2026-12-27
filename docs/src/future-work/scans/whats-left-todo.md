@@ -1173,9 +1173,16 @@ effort, and the pace's keys under `levels.bulk`. ~~M40's steps are a sketch Q63 
 answers; only these arrows are needs: every step reads the wire's level, a device's gate needs item 449 and a
 shard's places item 446, and the object store needs a shard's levels and a device's gate.
 
+**M40's review** (2026-12-27) read the whole change, F173 to F181, with seven fresh reviewers, six by area and one for
+what a client could reach by naming a level. It found no way to Critical without its grant, and no panic, hang or loss
+of membership a client can cause. It fixed items 511 to 536 but 525, and 546, each reproduced on the tree first
+([Found by M40's review](plan/review40.md)), and filed items 525, 537 to 545 and 547 in *Found on the way*, with
+[Q64](contract.md#questions-to-answer): whether Standard on a kind whose default is Bulk, a whole scan, a listing or
+an aggregate, needs a grant. Q63 stands meanwhile.
+
 ```reef
 focus = "latency-levels"
-expand = ["m40steps"]
+expand = ["m40steps", "review40"]
 direction = "LR"
 page = "whole-plan.md"
 ```
