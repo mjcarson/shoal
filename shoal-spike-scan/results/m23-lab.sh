@@ -41,6 +41,8 @@
 #       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: the cell beside a whole scan at Bulk, B the defaults, C unpaced
 #   DRIVERS_ONLY=1 DRIVERS_SIDES=after DRIVERS_SPEC="--objects get100 ..." \
 #       sh shoal-spike-scan/results/m23-lab.sh start   # M40's exit: a rebuild and a scrub under Standard gets at saturation
+#   DRIVERS_ONLY=1 DRIVERS_SIDES="base hold depth" DRIVERS_LEVELS="hold=hold: 50ms|depth=depth: 4" DRIVERS_SPEC="..." \
+#       sh shoal-spike-scan/results/m23-lab.sh start   # item 549's cause: one build as three sides, by their Bulk settings
 #   sh shoal-spike-scan/results/m23-lab.sh status | stop | fetch | verify
 #
 # One build, the product at the exit's commit, in a clean worktree under $LAB with X16's schema's
@@ -173,6 +175,11 @@ DRIVERS_SIDES=${DRIVERS_SIDES:-"before after"}
 # bucket is bound to it, and a scrub of a pool with nothing placed is never called served (item 548), so the bench's
 # deep_scrub, which asks every pool, waits out its event's timeout whatever `fast` did; M40's exit sets it
 DRIVERS_NO_BULK=${DRIVERS_NO_BULK:-}
+# a drivers side's Bulk level settings (item 549's cause, 2026-12-27): `side=keys` separated by "|", a side's keys
+# separated by "; " as LEVELS' are, written under `levels: bulk:` in that side's inventory and into its capture's
+# -levels.txt; a side it names none of runs the product's defaults. Every side but `before` runs DRIVERS_AFTER's
+# build, so one build runs as several sides told apart by their settings alone
+DRIVERS_LEVELS=${DRIVERS_LEVELS:-}
 OBJECTS=${OBJECTS:-$REPO/shoal-spike/results/m16-objects}
 # every drivers capture's spec, M23's own unless named (M40's exit names get100 at saturation); a spec named is kept
 # by a quick pass too, which shortens M23's own alone
@@ -2172,11 +2179,21 @@ mixed_round() {
     teardown
 }
 
+# a drivers side's worktree: `before` its own, every other side the exit's (DRIVERS_AFTER)
 drivers_tree() {
-    case $1 in before) echo "$DRIVERS_BEFORE" ;; after) echo "$DRIVERS_AFTER" ;; esac
+    case $1 in before) echo "$DRIVERS_BEFORE" ;; *) echo "$DRIVERS_AFTER" ;; esac
+}
+
+# the Bulk level settings DRIVERS_LEVELS names for a drivers side, or nothing
+drivers_levels() {
+    printf '%s\n' "$DRIVERS_LEVELS" | tr '|' '\n' | sed -n "s/^ *$1=//p" | head -n 1
 }
 
 drivers_ok() {
+    # every side DRIVERS_LEVELS names is one DRIVERS_SIDES runs, so a misspelt side is never run at the defaults
+    for do_named in $(printf '%s\n' "$DRIVERS_LEVELS" | tr '|' '\n' | sed -n 's/^ *\([a-z0-9]*\)=.*/\1/p'); do
+        case " $DRIVERS_SIDES " in *" $do_named "*) ;; *) die "DRIVERS_LEVELS names $do_named, which DRIVERS_SIDES does not run" ;; esac
+    done
     for do_side in $DRIVERS_SIDES; do
         do_tree=$(drivers_tree "$do_side")
         [ -x "$do_tree/target/deploy/release/tmdb-dataset-node" ] && [ -x "$do_tree/target/deploy/release/tmdb-dataset-loader" ] \
@@ -2188,8 +2205,12 @@ drivers_ok() {
 # the tmdb programs built for the Zen1 hosts in each side's worktree, one after the other: glommio's
 # build script configures liburing in the shared checkout, and two builds at once corrupt it
 cmd_build_drivers() {
+    bd_done=""
     for bd_side in $DRIVERS_SIDES; do
         bd_tree=$(drivers_tree "$bd_side")
+        # sides that share a worktree build it once
+        case " $bd_done " in *" $bd_tree "*) continue ;; esac
+        bd_done="$bd_done $bd_tree"
         [ -d "$bd_tree" ] || die "no worktree at $bd_tree"
         (cd "$bd_tree" && CARGO_TARGET_DIR="$bd_tree/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
             cargo build -q --release -p tmdb-dataset) || die "the $bd_side side's build failed"
@@ -2212,6 +2233,14 @@ drivers_capture() {
         sed -i '/^  # the disks, one a host/,/^    failure_domain: host$/d' "$LAB/inventories/tmdb-$dc_side.yml"
         grep -q '^  bulk:' "$LAB/inventories/tmdb-$dc_side.yml" && die "the bulk pool is still in $LAB/inventories/tmdb-$dc_side.yml"
     fi
+    # the side's Bulk level settings, under a top-level `levels: bulk:` as F175 named them, and what ran beside its capture
+    dc_levels=$(drivers_levels "$dc_side")
+    if [ -n "$dc_levels" ]; then
+        printf 'levels:\n  bulk:\n    %s\n' "$(printf '%s\n' "$dc_levels" | sed 's/; */\
+    /g')" >> "$LAB/inventories/tmdb-$dc_side.yml"
+    fi
+    mkdir -p "$LAB/captures"
+    printf '%s\n' "${dc_levels:-the product's defaults}" > "$LAB/captures/$dc_label-levels.txt"
     roots_ok
     no_bench_cluster
     echo "== $(date -u +%FT%TZ) $dc_label ($(git -C "$dc_tree" rev-parse --short HEAD))"
@@ -2439,7 +2468,7 @@ cmd_start() {
         --setenv=BENCH_FLAGS="$BENCH_FLAGS" \
         --setenv=AB_A_SCANS="$AB_A_SCANS" --setenv=AB_B_SCANS="$AB_B_SCANS" --setenv=AB_C_SCANS="$AB_C_SCANS" \
         --setenv=LEVELS="${LEVELS:-}" --setenv=AB_A_LEVELS="$AB_A_LEVELS" --setenv=AB_B_LEVELS="$AB_B_LEVELS" --setenv=AB_C_LEVELS="$AB_C_LEVELS" \
-        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" --setenv=DRIVERS_NO_BULK="$DRIVERS_NO_BULK" \
+        --setenv=DRIVERS_SIDES="$DRIVERS_SIDES" --setenv=DRIVERS_SPEC="$DRIVERS_SPEC" --setenv=DRIVERS_NO_BULK="$DRIVERS_NO_BULK" --setenv=DRIVERS_LEVELS="$DRIVERS_LEVELS" \
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
