@@ -1,0 +1,136 @@
+---
+id: "scans-finish"
+title: "Before the merge"
+group: "scans-plan"
+collapsed: false
+docs: ["../whats-left-todo.md#before-the-merge"]
+description:
+  why: "ScanSupport merges into the base the filesystem plan builds on, and scans and its latency levels still have defects that lose data, read the wrong type, stall a cluster or let a request escape its level."
+  what: "Every High and Medium defect of scans and levels, and the small fixes to levels' grants and wire, are fixed before the merge, so scans ships mostly ready for production."
+  details: "Drawn 2026-12-28 with the user, wrapping up the scans plan before the filesystem plan. M27's delivery is the other work left in this plan. Everything else unfinished was carried to the filesystem plan's groups scans-fixes, scans-opts and scans-features, after its gates."
+nodes:
+  - id: "I506"
+    title: "Item 506: a delete of an archived row of a sorted partition in pieces comes back after a restart on XFS"
+    docs: ["../../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs"]
+    description:
+      why: "An acknowledged delete of an archived line of a sorted partition held in pieces is lost across a restart when the node's storage is on XFS: every read before the restart finds the line gone, and after it the line is back and the partition counts it. It needs the delete's log merged by the node that wrote it, and it predates O227."
+      what: "A delete into a sorted partition in pieces, merged into its pieces before a stop, holds across the restart on any filesystem, and O227's row passes from the workspace's build on the Optane."
+      details: "Found by O227's workspace run (2026-12-23). Its `writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` fails every time from `/optane/shoal-target` and passes from `target/` on btrfs. The same binary, with its test directory moved by a symlink, fails on XFS and passes on btrfs. With every merge held from the delete through the restart, the delete holds on XFS. So the loss is in the merge of the delete's rotated log by the node that wrote it, or in what the next start reads of its pieces. Reproduced on the tree before O227 (`8afc7fd8`); the rows and logs are in `../shoal-benchmarks/shoal-spike-scan/results/o227/i506-*`. Its entry is known-issues.md's item 506. Kept in the scans plan before the merge, 2026-12-28."
+    acceptance:
+      - integration: "A row that deletes an archived line of a sorted partition in pieces, lets its log merge, and stops and starts the node with its directory on XFS finds the line gone and the partition a line shorter, and fails before the fix"
+      - integration: "`writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` passes from a build whose test directory is on the Optane's XFS"
+  - id: "I503"
+    title: "Item 503: a standalone node never judges the row types its archives were written as"
+    docs: ["../../../appendix/known-issues.md#503-a-standalone-node-never-judges-the-row-types-its-archives-were-written-as"]
+    description:
+      why: "A standalone node records no table fingerprint beside its data, so a build whose row type changed starts over archives of the old layout, and since O225 a walk reads them as the new type with no validation."
+      what: "A standalone node refuses to start a build whose table's row type differs from the one its archives were written as, naming the table, as a cluster refuses a build without its committed schema."
+      details: "Filed 2026-12-22 by O225, reading where SCHEMA_FINGERPRINT and table_fingerprints are read (a client's handshake and a cluster's committed schema alone), as item 503 in docs/src/appendix/known-issues.md.\n\nEstablished by reading; not reproduced. Before O225 every read of such an archive was validated, which refused it where its bytes did not hold as the new type; since O225 a walk trusts a verified checksum, so a scan, aggregate, listing or backup reads the old bytes as the new type, while a get still refuses them. Fix direction: keep each table's fingerprint beside its archives and refuse a start whose table's differs, or mark an archive with it in the format 2 header's reserved word."
+    acceptance:
+      - integration: "A standalone node whose table's row type changed since its archives were written refuses to start, naming the table, and starts again under the build that wrote them"
+  - id: "I494"
+    title: "Item 494: a restarted member handed its leads back while it still applies"
+    docs: ["../../../appendix/known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls"]
+    description:
+      why: "The lead balancer hands a group back to its preferred voter once that voter's matched log is within `BALANCE_LAG` of the leader's, and `MayLead` answers only for the disk and the links, so a member restarted behind is handed its leads while it still applies tens of thousands of entries, and the group's writes, and a closed-loop client's whole load, wait behind its backlog."
+      what: "A lead is handed back only to a voter whose copy has applied what it was told committed, within `BALANCE_LAG`, so a returning member takes its leads once it has caught up."
+      details: "Found by I483's lab run (2026-12-17), by reading the source (`groups.rs`, the balancer and the `MayLead` answer) and on the lab; not reproduced by a test. In every round that stopped titan 25 to 29 s under rw50 at 16 a bundle, the load fell under 2,000 inserts a second, often to none, for 2 to 23 s, each stall beginning within a second of europa handing titan a lead; in the fixed wait's rounds the stall ended 2 to 5 s before titan was judged at none. Which hand-back held which writes was not established. Fix direction: `MayLead` answers no while a copy's applied is more than `BALANCE_LAG` short of its commit, or the leader asks the existing `Applied` read (F45); confirm first by logging a stalled group's leader and its applied against its commit. Filed as item 494 in `docs/src/appendix/known-issues.md`; its evidence is `shoal-spike-scan/results/i483/README.md`."
+  - id: "I502"
+    title: "Item 502: an object executor's full mailbox drops a map install in silence"
+    docs: ["../../../appendix/known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence"]
+    description:
+      why: "`ObjectStore::install_map` hands each object executor the node's new map with a `let _ = try_send` on its `kanal::bounded(4096)` mailbox, so a full mailbox drops the install and the executor's lanes dial members by the map before it until another is installed."
+      what: "An object executor comes to hold the newest map the node installed, whether or not its mailbox had room when it was installed."
+      details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels, as item 502 in `docs/src/appendix/known-issues.md`.\n\nEstablished by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again."
+    acceptance:
+      - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
+  - id: "I548"
+    title: "Item 548: a scrub asked of a pool with nothing placed is never called served"
+    docs: ["../../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served"]
+    description:
+      why: "A pool's scrub is served once a counted group has reported the request, and a pool no bucket is bound to counts none, so following its scrub never ends and the bench's deep_scrub runs out its timeout."
+      what: "A scrub asked of a pool whose map places no group is served at once, and the bench's deep_scrub finishes on a cluster with such a pool."
+      details: "Filed 2026-12-27 by M40's exit, whose drivers ran a deep scrub of fast and bulk on the tmdb schema: fast's 90 groups finished in about 100 s beside gets at concurrency 16, and the arm ran out its 1,200 s as unfinished, bulk never served. As old as the object store's follow (deep_against needs a counted group since F68 to F114); M23's exit's unfinished deep scrub had the same bulk. The exit measured its scrub with bulk left out (m23-lab.sh DRIVERS_NO_BULK=1). Its page is known-issues.md's item 548, in m40-exit's commit."
+    acceptance:
+      - unit: "ScrubFigures::served is true for a request of a pool with nothing placed and nothing counted, by a row in shoal-proto's scrub tests"
+      - integration: "The bench's deep_scrub on a cluster with a pool no bucket is bound to finishes once the bound pools' groups are served"
+  - id: "I549"
+    title: "Item 549: a failed device's rebuild beside light gets halves their rate and raises their p99 four times"
+    docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
+    needs: ["i549-cause"]
+    description:
+      why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing."
+      what: "A solid state device's gate is kept by the drive under its volume, so the Standard I/O of every volume on a drive shuts Bulk on all of them, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost left is recorded as the rebuild's floor."
+      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. Its cause isolated by i549-cause (2026-12-27, four rounds a side, shoal-spike-scan/results/m40/i549-drivers.md): the rebuild's own I/O at its unpaced rate. At the defaults the gets ran at 0.573 of before and their p99 2.79 times; with every gate shut (hold 1s) 0.832 and 1.50; with the rebuild held to 16 MiB a second (recovery_ceiling) 0.803 and 1.57, both disjoint from the defaults. A failed device's copies move by host to the host's other pool volume, whose gate is its own (a filesystem's major:minor) though it shares titan's one 970 EVO with the tables, so it stayed open (0.986) and its writes went unpaced up to the 256 MiB a second ceiling. Decided with the user on 2026-12-28: the fix tried first is a gate kept by the drive under a volume (the probe already finds the disk through sysfs), measured on i549-cause's harness against W7's budget and the rebuild's time; a lower solid state recovery ceiling (16 MiB settled the moves in 302 s against 91) and O252's learned hold, carried to the filesystem plan, are the fallbacks. A floor alone left the moves unfinished at 400 s. Left beside a slowed rebuild: 0.80 to 0.83 of the rate and 1.5 times the p99, the failed device's own gets and the slowed rebuild not told apart. Delivered with M40 as filed, by the user's decision of 2026-12-28. Its page is known-issues.md's item 549."
+    acceptance:
+      - performance: { text: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not", status: met, test: "shoal-spike-scan/results/m40/i549-drivers.md" }
+      - unit: "Two roots on volumes of one drive share one gate, so a Standard read on one shuts Bulk on the other within its hold, and roots on two drives keep a gate each"
+      - performance: "With the cause fixed, the gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio)"
+  - id: "Q67"
+    title: "Q67 Whether Standard on a kind whose default is Bulk needs a grant"
+    docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
+    description:
+      why: "Q63 took Standard and Bulk without a grant since a client may always ask for less, but for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more (item 537)."
+      what: "Settled with the user: whether naming a level above a kind's default takes a grant, or Standard scans are held to a share of their own, recorded on contract.md."
+      details: "Opened 2026-12-27 by M40's security review as Q64, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. Renumbered Q67 on 2026-12-28 with the user, since the shoalctl plan's Q64 came first and the filesystem plan holds Q66. contract.md's Q67 row and latency-levels.md's questions name it."
+    acceptance:
+      - feature: "contract.md's Q67 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
+  - id: "I537"
+    title: "Item 537: naming Standard on a scan, listing or aggregate needs no grant and escapes every Bulk limit"
+    docs: ["../../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit"]
+    needs: ["Q67"]
+    description:
+      why: "A whole scan's, a listing's and an aggregate's default is Bulk, yet naming Standard takes no grant and escapes Bulk's places, every device's gate and F147's link share, and keeps Bulk's gate shut for everyone."
+      what: "Q67's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
+      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q67 (filed as Q64, renumbered 2026-12-28) is answered. Its page is known-issues.md's item 537."
+    acceptance:
+      - integration: "A client naming Standard on a whole scan is served as Q67 decided, by a row beside a Bulk scan of another tenant"
+  - id: "I538"
+    title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
+    docs: ["../../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake"]
+    description:
+      why: "A principal granted `critical` on any table has its Critical-named messages ordered at Critical whatever table they name, its flagged connections' relays in Critical's queue, and a grant or revoke since the hello half seen."
+      what: "Critical is judged per message against its table's grant where the shard drains it, and a flagged connection's frames that name no Critical run at their own level."
+      details: "Filed 2026-12-27 by M40's review. A grant or revoke after the hello is seen by `authorize` and a routed query at once, and by the inbox and the relays only once the connection is recycled, 5 minutes idle and 30 at most. Its page is known-issues.md's item 538, in m40-review's commit."
+    acceptance:
+      - integration: "A Critical get of a table its principal holds no `critical` on waits as Standard, and a grant made after the hello is seen at the next message"
+  - id: "I541"
+    title: "Item 541: a root whose device the probe cannot read is gated as solid state, with no ceiling"
+    docs: ["../../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling"]
+    description:
+      why: "A btrfs, ZFS, NFS or overlay root sits on an anonymous device the probe reads as solid state, so a rotational disk under it reads Bulk unpaced while its gate is open, where it kept O208's ceiling before M40."
+      what: "A root whose media the probe cannot read keeps a ceiling or is warned of at start, and an inventory can name a root's media."
+      details: "Filed 2026-12-27 by M40's review. A root's `media` names it today, but shoaladm renders none. Its page is known-issues.md's item 541, in m40-review's commit."
+    acceptance:
+      - unit: "`Paces::of` a root whose device the probe cannot read keeps a ceiling, or the node warns that its media is a guess"
+  - id: "I547"
+    title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
+    docs: ["../../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued"]
+    description:
+      why: "A write's log I/O is a task in the shard loop's own queue, which glommio runs only when the loop suspends, and the loop never suspends while a message is held, so a Critical write is answered last."
+      what: "A write's log I/O is issued as soon as it is spawned, and a Critical write beside a Standard backlog is answered ahead of it."
+      details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page is known-issues.md's item 547, in m40-review's commit."
+    acceptance:
+      - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
+  - id: "I540"
+    title: "Item 540: below wire 30 a grant naming `critical` beside another privilege drops it in silence"
+    docs: ["../../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence"]
+    description:
+      why: "Below wire 30 a grant of `read` and `critical` commits `read` and answers `Applied`, never saying `critical` was held out, and no later activation grants it."
+      what: "A grant naming a privilege its wire does not take yet is refused, or its reply names what was held out."
+      details: "Filed 2026-12-27 by M40's review. As F151's `scan` was; F173 documents the holding out but not that the operator is never told. Its page is known-issues.md's item 540, in m40-review's commit."
+    acceptance:
+      - unit: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out"
+  - id: "I509"
+    title: "Item 509: LatencyLevel::from_byte reads a byte past the three levels as a level, where its doc says none"
+    docs: ["../../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none"]
+    description:
+      why: "LatencyLevel::from_byte reads a byte through the frame header's two level bits, so 5 reads as Critical and 6 as Standard, where its doc promises none for any byte past the three levels."
+      what: "Every byte above 3 reads as none, as the doc says, so a later build's new level values are served at a request's default."
+      details: "Filed 2026-12-26 by m40-objects (F179), whose object lane head test first asserted the doc's contract for a byte of 9 and failed: left Some(Critical), right None. It costs nothing today: every build writes as_byte, 0 to 3, and the bytes it reads (a forward's preamble, an object lane request's head) come between nodes, judged where the request came in. Fix direction: return none for a byte above 0b11, with a unit test over every byte. Its page is known-issues.md's item 509, in m40-objects' commit."
+    acceptance:
+      - unit: "A byte of every value above 3 reads as none through LatencyLevel::from_byte, by a unit test over all 256"
+---
+# Before the merge
+
+What ScanSupport fixes before it merges, so scans and its latency levels ship mostly ready for production: the High and Medium defects, and the small fixes to levels' grants and wire. Drawn on [what's left to do](../whats-left-todo.md#before-the-merge). Everything else left open was carried to the filesystem plan on 2026-12-28.

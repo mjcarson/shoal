@@ -862,13 +862,6 @@ nodes:
       - integration: "On the lab under rw50, the fixed wait holds a restarted titan until it is judged at none, where the build before moved on while it was behind"
         status: unmet
         test: "shoal-spike-scan/results/i483/README.md (lab run, 2026-12-17)"
-  - id: "I494"
-    title: "Item 494: a restarted member handed its leads back while it still applies"
-    docs: ["../../../appendix/known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls"]
-    description:
-      why: "The lead balancer hands a group back to its preferred voter once that voter's matched log is within `BALANCE_LAG` of the leader's, and `MayLead` answers only for the disk and the links, so a member restarted behind is handed its leads while it still applies tens of thousands of entries, and the group's writes, and a closed-loop client's whole load, wait behind its backlog."
-      what: "A lead is handed back only to a voter whose copy has applied what it was told committed, within `BALANCE_LAG`, so a returning member takes its leads once it has caught up."
-      details: "Found by I483's lab run (2026-12-17), by reading the source (`groups.rs`, the balancer and the `MayLead` answer) and on the lab; not reproduced by a test. In every round that stopped titan 25 to 29 s under rw50 at 16 a bundle, the load fell under 2,000 inserts a second, often to none, for 2 to 23 s, each stall beginning within a second of europa handing titan a lead; in the fixed wait's rounds the stall ended 2 to 5 s before titan was judged at none. Which hand-back held which writes was not established. Fix direction: `MayLead` answers no while a copy's applied is more than `BALANCE_LAG` short of its commit, or the leader asks the existing `Applied` read (F45); confirm first by logging a stalled group's leader and its applied against its commit."
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     status: done
@@ -1397,20 +1390,9 @@ nodes:
       details: "The split was the user's choice for a loop that met nothing (2026-12-06). I432l ran the five rows beside the seven heaviest ten rounds on btrfs `target/` (150 starts, slowest 803 ms, no `NotLeader`), and I432s the whole fixture on btrfs with the tmdb node running (330 starts, p99 654 ms). The cause, its reproduction and the before-and-after loop are i432-cause's."
     acceptance:
       - integration: { text: "A fixture start whose initialization is refused for want of a control leader fails naming every started node's control metrics and transitions, and how each try of the proposal ended", test: "shoal/tests/cluster_fixture.rs::an_initialization_without_a_leader_names_every_nodes_control_metrics", status: met }
-  - id: "i432-cause"
-    title: "Item 432's cause: a loaded fixture start finds no control leader"
-    status: blocked
-    needs: ["I432"]
-    docs: ["../../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable"]
-    description:
-      why: "A fixture cluster's start went fifteen seconds with no control leader, both voters reachable, in four of sixteen workspace runs on europa's btrfs root, and why is not known."
-      what: "The cause is named from a failure's control metrics and fixed, with a row that reproduces it on the tree before the fix."
-      details: "Blocked on item 432's next failure. I432 made every such failure print every node's control metrics (`CONTROL_METRICS`: changes of standing, vote and append answer times on both ends, vote saves) and how each try of its proposal ended, but neither its loop (I432l) nor the whole fixture on btrfs with the tmdb node running (I432s) met it, and none of the thirty-six workspace runs on `/optane` since 2026-11-26 has. Read the next failure's vote answer and vote save times first; the item's fix direction says what each shape would mean."
-    acceptance:
-      - integration: "The cause, named from a failure's control metrics, is reproduced by a row that fails with item 432's text on the tree before the fix and passes on it"
-      - integration: "The five rows that met item 432, beside the seven heaviest at six threads with their directories on europa's btrfs `target/`, run ten rounds with no start failing, and the slowest initialization a round is recorded before and after the fix (init-ms)"
   - id: "O191"
     title: "O191 A listing of inline objects reads its fields records a few at a time"
+    status: done
     optional: true
     needs: ["m26-exit"]
     docs: ["../../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job"]
@@ -1419,6 +1401,7 @@ nodes:
       what: "A listing of inline objects reads its fields records many to a read, by one of three ways measured on M26's exit's harness first."
   - id: "O192"
     title: "O192 A segment's merge holds its shard's thread for milliseconds a poll"
+    status: done
     optional: true
     needs: ["X21"]
     docs: ["../../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll"]
@@ -1860,16 +1843,6 @@ nodes:
     acceptance:
       - unit: { text: "A copy the map holds unreadable whose digest agrees is made a target and the group judged divergent, and the verify after the install judges it by its digest", test: "shoal-core/src/server/shard/repair.rs::a_copy_held_unreadable_is_installed_whatever_its_digest", status: met }
       - integration: { text: "`a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` asks for the install and the follower's checkpoint past every later write, and passes alone and in every workspace run", test: "shoal/tests/cluster_fixture.rs::a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired (alone three times, workspace runs I485a to I485c)", status: met }
-  - id: "I497"
-    title: "Item 497: a listing or scan of a cluster below its wire version waits out its patience before it is refused, and under load ends Timeout"
-    docs: ["../../../appendix/known-issues.md#497-a-listing-or-scan-of-a-cluster-below-its-wire-version-waits-out-its-patience-before-it-is-refused-and-under-load-ends-timeout"]
-    description:
-      why: "A cluster below a wire version refuses every page `WireVersion`, and the client's driver suspends each refusing member, so other tablets' copies on it are never asked or counted refused: the scan ends only at its 60 s patience, and under load as `Timeout`."
-      what: "A scan or listing of a cluster that has not activated the wire version it needs is refused `WireVersion` by name within a few seconds, whatever its load."
-      details: "Filed 2026-12-20 from I485a, `a_cluster_answers_no_listing_before_its_activation`'s first failure, *… Timeout … no page of this scan moved it on for 60s*. Alone it passes in 61.4 s, its first listing answered `WireVersion` at 61.2 s, every other step under a second. Established by timing and by reading `ClusterScan::failed`'s `WireVersion` arm and Resolved #415's every-copy rule. Fix direction: count a member suspended for `WireVersion` as having refused every tablet it holds."
-    acceptance:
-      - unit: "A scan of several tablets whose every member answers `WireVersion` ends by it once each member has answered, not at its patience"
-      - integration: "`a_cluster_answers_no_listing_before_its_activation` has its listing below the version refused within a few seconds, and passes every workspace run at six threads in `/optane/shoal-target`"
   - id: "I486"
     title: "Item 486: a range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core"
     status: done
@@ -1916,24 +1889,6 @@ nodes:
         - { name: "steps past 100 µs on their own cpu in process, europa, four rounds", key: "i487-inprocess-past-100us-europa", better: lower, before: 2, after: 2 }
         - { name: "cost a key of an index step on its own cpu, the first resident read at one map in process, titan, ns", key: "i487-ns-a-key-one-map-titan", better: lower, before: [148, 148, 167], after: [163, 154, 166] }
         - { name: "cost a key of an index step on its own cpu, the first resident read at one map in process, europa, ns", key: "i487-ns-a-key-one-map-europa", better: lower, before: [70, 70, 73], after: [75.5, 74, 77] }
-  - id: "I498"
-    title: "Item 498: softirqs on a Zen1 shard's cpu hold an ordered read's index step past 100 µs on its own cpu"
-    docs: ["../../../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu"]
-    description:
-      why: "On M27's side cluster a net-rx, net-tx or timer softirq of 20 to 150 µs inside an index step of 50 to 80 µs on titan or hyperion passed W12's 100 µs on its own cpu, since the lab kernels count interrupt time as the thread's."
-      what: "Decided with the user whether the hosts steer their network's interrupts off the shard cpus or W12 judges a step by its time less its interrupts, and measured again."
-      details: "Filed 2026-12-20 by I487. In M27's side cluster's quick attribution round (`i487-lab` at `4ecc9346`), 28 of the 73 index holds on titan and hyperion past 100 µs on their own cpu had a softirq of 20 to 150 µs inside them without which each was under it, and 4 more a `clock_gettime` of the step clock's own lengthened to 44 to 85 µs by one. titan and hyperion take their interrupts on every cpu (`default_smp_affinity` ff, irqbalance inactive). A timer softirq runs the TCP timers of the sockets last processed on its cpu, the shard's own among them. At I487's fix (one quick round of `i487-lab-fix`, 2026-12-21), softirqs held 93 of the 211 holds past 100 µs on titan and hyperion and the step clock's `clock_gettime` 8 more, about half; item 499 is the rest. A host's change, the user's call."
-    acceptance:
-      - feature: "Decided with the user: titan's and hyperion's NIC interrupts and RPS steered to the cpus no shard holds and M27's side cluster measured again, or W12 judged by a step's time less its interrupts"
-  - id: "I499"
-    title: "Item 499: an ordered read's index holds on a Zen1 host still spend 100 µs of their own on M27's side cluster"
-    docs: ["../../../appendix/known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster"]
-    description:
-      why: "At I487's fix about half of an ordered read's index holds past 100 µs on titan and hyperion were the hold's own work: a page read into a cache still filling, merges at many times a key's mean cost, a chunk's serialize, the pace."
-      what: "No index hold of an ordered read on a Zen1 host spends 100 µs of its own cpu on M27's side cluster, interrupts apart."
-      details: "Filed 2026-12-21 by I487. One quick round of the lab branch rebased onto I487's fix (`i487-lab-fix`): of 211 holds past 100 µs on the Zen1 hosts, 25 a page read into a cache not yet full after a restart (its new 4,112-byte page, 1 to 5 faults, some a `madvise` inside, fills of 110 to 214 µs), 38 a merge at 0.45 to 10 µs a key (14 resumed after a page read; a range reads its clock every sixteenth key), 19 a fill of cached pages in 74 to 114 µs, 10 a chunk's serialize of its 21,664-byte root, 18 the pace, the hand-out and the rest. The trace records no softirq under 20 µs, so some may be interrupts. Fix direction: a trace at 5 µs over the merges and fills first; then a cache whose pages are made at its start, a clock read every fourth key once a range resumed after a read, a chunk's root serialized into room the shard keeps."
-    acceptance:
-      - perf: "On M27's exit side cluster, four rounds, no index hold of an ordered read on titan or hyperion spends past 100 µs of its own cpu less the interrupts its cpu took, attributed by a lab branch as I487's was (index-holds-own-past-100us)"
   - id: "I488"
     title: "Item 488: an ordered read of whole rows beside the cell keeps the cost a byte a read of entries taught its devices, and reads a quarter of its rows"
     status: done
@@ -1950,25 +1905,6 @@ nodes:
       metrics:
         - { name: "whole rows a second beside the cell", key: "rows-beside-cell-a-second", better: higher, before: [260, 116, 336], after: [807, 672, 841] }
         - { name: "entries a second beside the cell", key: "entries-beside-cell-a-second", better: higher, before: [16600, 12200, 18200], after: [14300, 13700, 15900] }
-  - id: "I500"
-    title: "Item 500: a wake's opening scan read is judged by its own bytes alone, though the reads placed beside it share its device"
-    docs: ["../../../appendix/known-issues.md#500-a-wakes-opening-scan-read-is-judged-by-its-own-bytes-alone-though-the-reads-placed-beside-it-share-its-device"]
-    description:
-      why: "Since I488 a wake teaches only if its opening read took under twice its own bytes' cost, though the reads beside it share the device; about half the side cluster's wake reads still taught nothing."
-      what: "A wake its device answered awake teaches, judged against every byte placed in it before its opening read ended, on a slow SSD and a fast one alike."
-      details: "Filed 2026-12-21 by I488. Established by reading `TablePace::end_place` (`took <= time_at(bytes, cost) * AWAKE_RISE`, the opener's bytes alone): every read placed before the opener ends is in flight beside it, and a drive serves them in any order. On M27's side cluster at I488's fix (four rounds) 36 to 51% of the reads titan and hyperion took for wakes during a round's read of whole rows taught, and none of europa's Optane, whose 32 KiB read costs 33 µs at its learned 1 ns a byte, less than an opener's completion takes. Each device still relearned within 100 s. Not established: how many of the wakes set aside were awake. Fix direction: judge the opener against every byte placed in its wake before it ended, as the window's busy time is judged, with a floor of a read's least time on the device."
-    acceptance:
-      - unit: "A wake whose opening read ends after the reads placed beside it, within twice what all their bytes were learned to cost, is judged awake and teaches"
-      - perf: "On M27's exit side cluster, four rounds, at least nine in ten of the reads titan and hyperion take for wakes during the read of whole rows beside the cell teach (wake-reads-taught-share)"
-  - id: "I501"
-    title: "Item 501: a leader that lost an archive still counts a copy quarantined just after the map lifts its quarantine, under the workspace's load"
-    docs: ["../../../appendix/known-issues.md#501-a-leader-that-lost-an-archive-still-counts-a-copy-quarantined-just-after-the-map-lifts-its-quarantine-under-the-workspaces-load"]
-    description:
-      why: "In I488's workspace run the lost-archive repair row read one copy still quarantined on the old leader just after node zero's committed map named none, an assertion of what a node holds, though alone it passes in 6 s."
-      what: "The row's failure is explained and either the row waits for the old leader's own count or the engine lifts it with the map, so the row passes under the workspace's load."
-      details: "Filed 2026-12-21 by I488. `a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired` failed at `cluster_fixture.rs:25619` with left 1, right 0 in the workspace run at `28aff692` (`/optane/shoal-target`, europa's tmdb node stopped): after `wait_member_quarantined(.., false, ..)` saw node zero's committed member record clear, the old leader's own `GROUPS` counted `quarantined: 1` (over its life `integrity.archives_missing` 1, `integrity.quarantined` 4, 4 snapshots installed). Passed alone three times in three (5.9 s each). Not established: by its source the row reads two views one after the other, the committed map at node zero and the old leader's own shards, which take the lift when the map reaches them; a second quarantine set by a later archive pass would read the same. Fix direction: wait within the bound for the old leader's own `quarantined` to read 0 and its `integrity.quarantined` to stop rising, as item 485's row learned to; if it still fails, log the copy, its reason and the map version that set it. Seen again by I490 (2026-12-21, on its diff over `ead7b589`, europa's tmdb node stopped): it failed two workspace runs of three, I490a and I490c, at `cluster_fixture.rs:25788` (the row moved, unchanged), each view a Note copy `Unreadable` on the old leader, which no longer led that group, `integrity.quarantined` 4, and 4 and 3 snapshots installed. Run alone after I490c, europa's tmdb node running, it failed two times in three (5.1 s each) and passed once (6.0 s), so a loop of the row alone should reproduce it. The row starts no move, so I490's hold, which only a move's driver reaches, is not on its path (`driving_moves` 0 in both views)."
-    acceptance:
-      - integration: "`a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired` passes in three workspace runs in a row, or its failure is shown to be the engine's and fixed with a row that reproduces it"
   - id: "I489"
     title: "Item 489: a shard reads kanal's try_send refusing a full channel as a message sent"
     status: done
@@ -1980,25 +1916,6 @@ nodes:
     acceptance:
       - unit: { text: "A replication report the control channel refused for being full is sent again on the next tick", test: "shoal-core/src/server/shard/groups.rs::tests::a_report_the_full_control_channel_refused_is_sent_on_the_next_round", status: met }
       - unit: { text: "A proposal the control channel refused for being full is answered busy, retriable, not that the control thread is gone", test: "shoal-core/src/server/control/plane.rs::offer_tests::a_proposal_the_full_control_channel_refused_is_answered_busy", status: met }
-  - id: "I502"
-    title: "Item 502: an object executor's full mailbox drops a map install in silence"
-    docs: ["../../../appendix/known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence"]
-    description:
-      why: "`ObjectStore::install_map` hands each object executor the node's new map with a `let _ = try_send` on its `kanal::bounded(4096)` mailbox, so a full mailbox drops the install and the executor's lanes dial members by the map before it until another is installed."
-      what: "An object executor comes to hold the newest map the node installed, whether or not its mailbox had room when it was installed."
-      details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels. Established by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again."
-    acceptance:
-      - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
-
-  - id: "I503"
-    title: "Item 503: a standalone node never judges the row types its archives were written as"
-    docs: ["../../../appendix/known-issues.md#503-a-standalone-node-never-judges-the-row-types-its-archives-were-written-as"]
-    description:
-      why: "A standalone node records no table fingerprint beside its data, so a build whose row type changed starts over archives of the old layout, and since O225 a walk reads them as the new type with no validation."
-      what: "A standalone node refuses to start a build whose table's row type differs from the one its archives were written as, naming the table, as a cluster refuses a build without its committed schema."
-      details: "Filed 2026-12-22 by O225, reading where `SCHEMA_FINGERPRINT` and `table_fingerprints` are read (a client's handshake and a cluster's committed schema alone). Established by reading; not reproduced. Before O225 every read of such an archive was validated, which refused it where its bytes did not hold as the new type; since O225 a walk trusts a verified checksum, so a scan, aggregate, listing or backup reads the old bytes as the new type, while a get still refuses them. Fix direction: keep each table's fingerprint beside its archives and refuse a start whose table's differs, or mark an archive with it in the format 2 header's reserved word."
-    acceptance:
-      - integration: "A standalone node whose table's row type changed since its archives were written refuses to start, naming the table, and starts again under the build that wrote them"
   - id: "I504"
     title: "Item 504: a partition an apply read for a write that wrote nothing stays off its eviction list"
     status: done
@@ -2009,193 +1926,6 @@ nodes:
       details: "Found building O227 (2026-12-23), by asking what lists a copy the loader decoded for an apply. Reproduced on 8afc7fd8 by both rows (one partition listed where two). O227 would have made it costlier: an apply's read is decoded since O227 and lands loaded, and a copy held in place a get had listed is decoded for an apply and replaced off the list. Fixed in O227's change (`list_if_evictable`)."
     acceptance:
       - integration: { text: "A cluster's refused insert-if-absent into a partition no copy of which is resident leaves it on its shard's eviction list, sorted and unsorted", test: "shoal/tests/piece_merges.rs::a_partition_an_apply_read_for_a_refused_write_stays_evictable", status: met }
-  - id: "I505"
-    title: "Item 505: a write that deserializes a held copy where it stands leaves it counted at its held bytes"
-    docs: ["../../../appendix/known-issues.md#505-a-write-that-deserializes-a-held-copy-where-it-stands-leaves-the-copy-counted-at-its-held-bytes"]
-    description:
-      why: "A write that deserializes a sorted partition held in place where it stands replaces it with its loaded rows but moves the shard's counter only by its row, so the partition stays counted at its held bytes while its eviction takes its loaded size off, and the counter drifts from what the shard holds; in O227's insert arm on the tree before it the counter fell until the shard stopped evicting."
-      what: "Every write that replaces a sorted partition held in place with its loaded rows moves the shard's counter by the loaded size less the held bytes, as O227's landing does, so an eviction takes off what was put on."
-      details: "Found by O227's page_holds rounds (2026-12-23) and established by reading the insert, delete and update arms and their applies (`deserialize_resident` in each `MaybeLoaded::Accessible` arm). Since O227 only a copy held in one record and a write a failed decode released (`skip_disk`) still take the arm."
-    acceptance:
-      - integration: "An insert, a delete and an update into a sorted partition held in place in one record leave the shard's counted rows at the partition's loaded size, and its eviction brings them back to what they were before it was read"
-  - id: "I506"
-    title: "Item 506: a delete of an archived row of a sorted partition in pieces comes back after a restart on XFS"
-    docs: ["../../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs"]
-    description:
-      why: "An acknowledged delete of an archived line of a sorted partition held in pieces is lost across a restart when the node's storage is on XFS: every read before the restart finds the line gone, and after it the line is back and the partition counts it. It needs the delete's log merged by the node that wrote it, and it predates O227."
-      what: "A delete into a sorted partition in pieces, merged into its pieces before a stop, holds across the restart on any filesystem, and O227's row passes from the workspace's build on the Optane."
-      details: "Found by O227's workspace run (2026-12-23). Its `writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` fails every time from `/optane/shoal-target` and passes from `target/` on btrfs. The same binary, with its test directory moved by a symlink, fails on XFS and passes on btrfs. With every merge held from the delete through the restart, the delete holds on XFS. So the loss is in the merge of the delete's rotated log by the node that wrote it, or in what the next start reads of its pieces. Reproduced on the tree before O227 (`8afc7fd8`); the rows and logs are in `../shoal-benchmarks/shoal-spike-scan/results/o227/i506-*`."
-    acceptance:
-      - integration: "A row that deletes an archived line of a sorted partition in pieces, lets its log merge, and stops and starts the node with its directory on XFS finds the line gone and the partition a line shorter, and fails before the fix"
-      - integration: "`writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` passes from a build whose test directory is on the Optane's XFS"
-  - id: "I507"
-    title: "Item 507: a routed client's lead-moved-back row finds no write hopped when the balancer settles every lead first, under the workspace's load"
-    docs: ["../../../appendix/known-issues.md#507-a-routed-clients-lead-moved-back-row-finds-no-write-hopped-when-the-balancer-settles-every-lead-first-under-the-workspaces-load"]
-    description:
-      why: "`a_routed_clients_strong_reads_follow_a_lead_moved_back` failed in two workspace runs, ws15 and O234's, with no routed write hopped, since nothing holds the balancer and under load every lead can reach its preferred leader before the row's writes; alone it passes."
-      what: "The row makes its premise, a group led away from its preferred leader as its writes go, rather than racing the balancer for it, so it passes under the workspace's load."
-      details: "Filed 2026-12-24 by O234's workspace run (at `df25f986`, `/optane/shoal-target`, europa's tmdb node stopped), at its second run as Tests That Fail Under Load asks of a Fixture failure: at `cluster_fixture.rs:27763`, *no routed write hopped, so the client was told of no leader to keep*; ws15 (2026-11-08) failed it the same way at `:25508`. Passed alone three times in three after O234's (20.4 to 25.6 s). By its source the row starts three nodes at lead weights 4:1:1, waits for voters and leaders, and sends 300 routed writes, each to its group's preferred leader, which hops only where another node leads; nothing holds the balancer. Not established: neither run kept the leads at the first write, and a hop answered but not counted would read the same. Fix direction: read `leads_at_preferred` before the writes, and if every lead is there, move one group's lead off its preferred leader (`ELECT off`, as the row at `cluster_fixture.rs:16856` does) before them; if it still fails, log each group's leader and preferred leader at the first write."
-    acceptance:
-      - integration: "`a_routed_clients_strong_reads_follow_a_lead_moved_back` passes in three workspace runs in a row, or its failure is shown to be the engine's and fixed with a row that reproduces it"
-  - id: "I508"
-    title: "Item 508: a lab hold of a cluster's node past its grace removes the member for good"
-    docs: ["../../../appendix/known-issues.md#508-a-lab-hold-of-a-clusters-node-past-its-grace-removes-the-member-for-good"]
-    description:
-      why: "The lab's hold stops a tmdb node for as long as a run takes, and a node down past `auto_remove_after` (30 minutes by default) is removed for good; M40's hour-long hold expired europa's member."
-      what: "Every lab hold keeps its member in the cluster, its grace suspended while the node is held or longer than any hold, and the procedure says which."
-      details: "Filed 2026-12-26 by m40-shard's measurement, which held europa's tmdb node from 23:56 to about 01:03 through its timing and its workspace run. At 00:26:19 titan logged *a down member's grace has elapsed; removing it* for europa (`aa3926a6`, elapsed 1,800,396 ms of a 1,800,000 ms grace) and recorded an `Expiry` plan, blocked since no fourth member can take europa's copies. europa is up again as a voter in the phase `removing`; 3 of 3 copies are held and writes admitted. The cluster was bootstrapped again on 2026-12-25 with the default grace, and that day's holds of titan and hyperion were under 25 minutes. Sixty lab files stop `shoal-tmdb`, and none names the grace. Fix direction: a hold suspends its member's grace (`Maintenance { node, suspend: true }`) once it is called down and resumes it after, or the tmdb cluster takes a longer `auto_remove_after`. Restoring europa's member is the user's call."
-    acceptance:
-      - feature: "A lab hold longer than the cluster's grace leaves its member in the phase `member`, shown by `status` after a hold of more than 30 minutes"
-  - id: "I509"
-    title: "Item 509: `LatencyLevel::from_byte` reads a byte past the three levels as a level, where its doc says none"
-    docs: ["../../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none"]
-    description:
-      why: "`LatencyLevel::from_byte` reads a byte through the frame header's two level bits, so 5 reads as Critical and 6 as Standard, where its doc promises none for any byte past the three levels."
-      what: "Every byte above 3 reads as none, as the doc says, so a later build's new level values are served at a request's default."
-      details: "Filed 2026-12-26 by m40-objects (F179), whose object lane head test first asserted the doc's contract for a byte of 9 and failed: left Some(Critical), right None. It costs nothing today: every build writes as_byte, 0 to 3, and the bytes it reads (a forward's preamble, an object lane request's head) come between nodes, judged where the request came in. Fix direction: return none for a byte above 0b11, with a unit test over every byte. Its page is known-issues.md's item 509, in m40-objects' commit."
-    acceptance:
-      - unit: "A byte of every value above 3 reads as none through `LatencyLevel::from_byte`, by a unit test over all 256"
-  - id: "I510"
-    title: "Item 510: a member already removing is expired again by its next down episode, a second Expiry plan recorded"
-    docs: ["../../../appendix/known-issues.md#510-a-member-already-removing-is-expired-again-by-its-next-down-episode-a-second-expiry-plan-recorded"]
-    description:
-      why: "A down member already removing is given a fresh grace at its next down episode and expired again past it, so the control group records another Expiry plan for the same member and drops the grace that said why it was removing."
-      what: "A member already removing keeps the grace that records its removal through every later down episode, and no second Expiry plan is recorded for it."
-      details: "Filed 2026-12-27 by m40-latency-ring's workspace run, which held europa's tmdb node from 00:28:33 to 01:20:49. europa's member (`aa3926a6`) was removing since item 508's hold under the blocked `Expiry` plan `63471a83`. At 00:58:37 hyperion, the control leader, logged *a down member's grace has elapsed; removing it* for it (elapsed 1,800,480 ms of a 1,800,000 ms grace), and `status` lists a second blocked `Expiry` plan, `ab0e9306`, which it did not after the same night's 15-minute hold. By the source: `SetHealth` to `Down` gives the member a fresh `GraceState` whatever its phase (`types.rs`), `accrue_graces` passes over a `Removed` member and not a `Removing` one (`plane.rs`), and `apply_grace_elapsed` checks the grace's episode and flags, not the phase, so it records another `PlanKind::Expiry`. Fix direction: never open or expire a grace for a member already removing; a fixture row of a member expired, brought up and down past its grace again holding one plan. The tmdb cluster's second plan is the user's to clear, with item 508's. Its page is known-issues.md's item 510, in m40-latency-ring's commit."
-    acceptance:
-      - integration: "A member expired, brought up, then down past its grace again holds one Expiry plan and keeps the grace that names it, by a fixture row"
-  - id: "I525"
-    title: "Item 525: a floor's turns are taken by polling, so a rebuild's piece has no bound on its wait"
-    docs: ["../../../appendix/known-issues.md#525-a-floors-turns-are-taken-by-polling-so-a-rebuilds-piece-has-no-bound-on-its-wait"]
-    description:
-      why: "Every Bulk piece waiting on a slice polls its floor every one to five milliseconds and the first poll after a release wins, so among many waiting requests a rebuild's piece has no bound on its wait."
-      what: "A slice's floor turns are served in turn, and a rebuild's piece beside many waiting Bulk requests finishes within its bound."
-      details: "Filed 2026-12-27 by M40's review. Plausible: the mechanism is read from the source and was not reproduced. With 200 client Bulk requests waiting on a slice at about 37 turns a second, about one rebuild piece in six would wait past ten seconds, and every waiter wakes about a thousand times a second. Its page is known-issues.md's item 525, in m40-review's commit."
-    acceptance:
-      - integration: "The rebuild row with 128 Bulk reads always waiting on its slice finishes within its bound"
-  - id: "I537"
-    title: "Item 537: naming Standard on a scan, listing or aggregate needs no grant and escapes every Bulk limit"
-    needs: ["Q67"]
-    docs: ["../../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit"]
-    description:
-      why: "A whole scan's, a listing's and an aggregate's default is Bulk, yet naming Standard takes no grant and escapes Bulk's places, every device's gate and F147's link share, and keeps Bulk's gate shut for everyone."
-      what: "Q67's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
-      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q67 (filed as Q64, renumbered 2026-12-28) is answered. Its page is known-issues.md's item 537."
-    acceptance:
-      - integration: "A client naming Standard on a whole scan is served as Q67 decided, by a row beside a Bulk scan of another tenant"
-  - id: "I538"
-    title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
-    docs: ["../../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake"]
-    description:
-      why: "A principal granted `critical` on any table has its Critical-named messages ordered at Critical whatever table they name, its flagged connections' relays in Critical's queue, and a grant or revoke since the hello half seen."
-      what: "Critical is judged per message against its table's grant where the shard drains it, and a flagged connection's frames that name no Critical run at their own level."
-      details: "Filed 2026-12-27 by M40's review. A grant or revoke after the hello is seen by `authorize` and a routed query at once, and by the inbox and the relays only once the connection is recycled, 5 minutes idle and 30 at most. Its page is known-issues.md's item 538, in m40-review's commit."
-    acceptance:
-      - integration: "A Critical get of a table its principal holds no `critical` on waits as Standard, and a grant made after the hello is seen at the next message"
-  - id: "I539"
-    title: "Item 539: the log's I/O priority sits below a Critical read's"
-    docs: ["../../../appendix/known-issues.md#539-the-logs-io-priority-sits-below-a-critical-reads"]
-    description:
-      why: "A Critical read carries best effort 0 and the log's writes best effort 4, its syncs none, so on a scheduler that reads a level within its class System's log is not above Critical."
-      what: "Decided with the user and built: the log's writes take best effort 0 as well, or F176 says the order holds in the shard and not at the device."
-      details: "Filed 2026-12-27 by M40's review. A weighting, not a starvation, and only under a scheduler such as BFQ; the lab's mq-deadline and none read no level within a class. Its page is known-issues.md's item 539, in m40-review's commit."
-    acceptance:
-      - feature: "F176's page records the decision, and the log's writes carry the priority it names"
-  - id: "I540"
-    title: "Item 540: below wire 30 a grant naming `critical` beside another privilege drops it in silence"
-    docs: ["../../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence"]
-    description:
-      why: "Below wire 30 a grant of `read` and `critical` commits `read` and answers `Applied`, never saying `critical` was held out, and no later activation grants it."
-      what: "A grant naming a privilege its wire does not take yet is refused, or its reply names what was held out."
-      details: "Filed 2026-12-27 by M40's review. As F151's `scan` was; F173 documents the holding out but not that the operator is never told. Its page is known-issues.md's item 540, in m40-review's commit."
-    acceptance:
-      - unit: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out"
-  - id: "I541"
-    title: "Item 541: a root whose device the probe cannot read is gated as solid state, with no ceiling"
-    docs: ["../../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling"]
-    description:
-      why: "A btrfs, ZFS, NFS or overlay root sits on an anonymous device the probe reads as solid state, so a rotational disk under it reads Bulk unpaced while its gate is open, where it kept O208's ceiling before M40."
-      what: "A root whose media the probe cannot read keeps a ceiling or is warned of at start, and an inventory can name a root's media."
-      details: "Filed 2026-12-27 by M40's review. A root's `media` names it today, but shoaladm renders none. Its page is known-issues.md's item 541, in m40-review's commit."
-    acceptance:
-      - unit: "`Paces::of` a root whose device the probe cannot read keeps a ceiling, or the node warns that its media is a guess"
-  - id: "I542"
-    title: "Item 542: a principal's unwritten scan answers are bounded across every level together"
-    docs: ["../../../appendix/known-issues.md#542-a-principals-unwritten-scan-answers-are-bounded-across-every-level-together"]
-    description:
-      why: "F148's half of the scan budget for a principal's unwritten answers is one across its levels, so its Bulk export, whose answers its link's share holds, can shed its own Standard page."
-      what: "The allowance is kept by level as a principal's places are, or the docs say it is shared."
-      details: "Filed 2026-12-27 by M40's review. Older than M40; `scan_shares.rs`'s module doc was corrected in m40-review's commit to say so. Its page is known-issues.md's item 542, in m40-review's commit."
-    acceptance:
-      - integration: "A principal's Standard page is answered while its Bulk answers hold half the scan budget unwritten"
-  - id: "I543"
-    title: "Item 543: with scans off, the object store's I/O never reaches the level figures"
-    docs: ["../../../appendix/known-issues.md#543-with-scans-off-the-object-stores-io-never-reaches-the-level-figures"]
-    description:
-      why: "With `scans.enabled: false` the object store makes paces of its own and F180's figures read only the scans', so an object-only node's device figures by level read zero."
-      what: "The level figures read the object store's own paces beside the scans', each device once."
-      details: "Filed 2026-12-27 by M40's review. F180 lists it as a limitation. Its page is known-issues.md's item 543, in m40-review's commit."
-    acceptance:
-      - integration: "An object-only node with scans off reports its devices' I/O by level"
-  - id: "I544"
-    title: "Item 544: shoal-bench renders an object arm and its twins at each level as one point"
-    docs: ["../../../appendix/known-issues.md#544-shoal-bench-renders-an-object-arm-and-its-twins-at-each-level-as-one-point"]
-    description:
-      why: "`split_id` keys an object arm by its first three id segments, so an arm and its `at-critical` and `at-bulk` twins collapse into one point on a store's page."
-      what: "Each twin is a point of its own, or the store pages go with shoal-bench."
-      details: "Filed 2026-12-27 by M40's review. shoal-bench is being retired (todos.md, Retiring shoal-bench). Its page is known-issues.md's item 544, in m40-review's commit."
-    acceptance:
-      - unit: "`split_id` keeps an object arm's twins at each level apart"
-  - id: "I545"
-    title: "Item 545: a forwarded bundle's answer waits at System on its origin shard, whatever level its client named"
-    docs: ["../../../appendix/known-issues.md#545-a-forwarded-bundles-answer-waits-at-system-on-its-origin-shard-whatever-level-its-client-named"]
-    description:
-      why: "Every peer frame is placed at System, so a forwarded Bulk get's answer lands on its origin shard ahead of every Critical request, in raft's queue, whatever level its client named."
-      what: "A forward's answer carries its level and waits at it on its origin shard."
-      details: "Filed 2026-12-27 by M40's review. F174 lists it as a limitation; no worse for raft than before M40. Its page is known-issues.md's item 545, in m40-review's commit."
-    acceptance:
-      - integration: "A forwarded Bulk get's answer waits at Bulk on its origin shard"
-  - id: "I547"
-    title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
-    docs: ["../../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued"]
-    description:
-      why: "A write's log I/O is a task in the shard loop's own queue, which glommio runs only when the loop suspends, and the loop never suspends while a message is held, so a Critical write is answered last."
-      what: "A write's log I/O is issued as soon as it is spawned, and a Critical write beside a Standard backlog is answered ahead of it."
-      details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page is known-issues.md's item 547, in m40-review's commit."
-    acceptance:
-      - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
-  - id: "I548"
-    title: "Item 548: a scrub asked of a pool with nothing placed is never called served"
-    docs: ["../../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served"]
-    description:
-      why: "A pool's scrub is served once a counted group has reported the request, and a pool no bucket is bound to counts none, so following its scrub never ends and the bench's deep_scrub runs out its timeout."
-      what: "A scrub asked of a pool whose map places no group is served at once, and the bench's deep_scrub finishes on a cluster with such a pool."
-      details: "Filed 2026-12-27 by M40's exit, whose drivers ran a deep scrub of fast and bulk on the tmdb schema: fast's 90 groups finished in about 100 s beside gets at concurrency 16, and the arm ran out its 1,200 s as unfinished, bulk never served. As old as the object store's follow (deep_against needs a counted group since F68 to F114); M23's exit's unfinished deep scrub had the same bulk. The exit measured its scrub with bulk left out (m23-lab.sh DRIVERS_NO_BULK=1). Its page is known-issues.md's item 548, in m40-exit's commit."
-    acceptance:
-      - unit: "ScrubFigures::served is true for a request of a pool with nothing placed and nothing counted, by a row in shoal-proto's scrub tests"
-      - integration: "The bench's deep_scrub on a cluster with a pool no bucket is bound to finishes once the bound pools' groups are served"
-  - id: "I549"
-    title: "Item 549: a failed device's rebuild beside light gets halves their rate and raises their p99 four times"
-    docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
-    needs: ["i549-cause"]
-    helps: ["O252"]
-    description:
-      why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing."
-      what: "A solid state device's gate is kept by the drive under its volume, so the Standard I/O of every volume on a drive shuts Bulk on all of them, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost left is recorded as the rebuild's floor."
-      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. Its cause isolated by i549-cause (2026-12-27, four rounds a side, shoal-spike-scan/results/m40/i549-drivers.md): the rebuild's own I/O at its unpaced rate. At the defaults the gets ran at 0.573 of before and their p99 2.79 times; with every gate shut (hold 1s) 0.832 and 1.50; with the rebuild held to 16 MiB a second (recovery_ceiling) 0.803 and 1.57, both disjoint from the defaults. A failed device's copies move by host to the host's other pool volume, whose gate is its own (a filesystem's major:minor) though it shares titan's one 970 EVO with the tables, so it stayed open (0.986) and its writes went unpaced up to the 256 MiB a second ceiling. Decided with the user on 2026-12-28: the fix tried first is a gate kept by the drive under a volume (the probe already finds the disk through sysfs), measured on i549-cause's harness against W7's budget and the rebuild's time; a lower solid state recovery ceiling (16 MiB settled the moves in 302 s against 91) and O252's learned hold are the fallbacks. A floor alone left the moves unfinished at 400 s. Left beside a slowed rebuild: 0.80 to 0.83 of the rate and 1.5 times the p99, the failed device's own gets and the slowed rebuild not told apart. Delivered with M40 as filed, by the user's decision of 2026-12-28. Its page is known-issues.md's item 549."
-    acceptance:
-      - performance: { text: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not", test: "shoal-spike-scan/results/m40/i549-drivers.md", status: met }
-      - unit: "Two roots on volumes of one drive share one gate, so a Standard read on one shuts Bulk on the other within its hold, and roots on two drives keep a gate each"
-      - performance: "With the cause fixed, the gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio)"
-  - id: "Q67"
-    title: "Q67 Whether Standard on a kind whose default is Bulk needs a grant"
-    docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
-    description:
-      why: "Q63 took Standard and Bulk without a grant since a client may always ask for less, but for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more (item 537)."
-      what: "Settled with the user: whether naming a level above a kind's default takes a grant, or Standard scans are held to a share of their own, recorded on contract.md."
-      details: "Opened 2026-12-27 by M40's security review as Q64, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. Renumbered Q67 on 2026-12-28 with the user, since the shoalctl plan's Q64 came first and the filesystem plan holds Q66. contract.md's Q67 row and latency-levels.md's questions name it."
-    acceptance:
-      - feature: "contract.md's Q67 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done
@@ -2748,6 +2478,7 @@ nodes:
       - performance: { text: "And takes at most half side A's seconds, the ranges disjoint (events-scan-s)", metric: "events-scan-s", at-most: 0.94 }
   - id: "O211"
     title: "O211 A walk of archived one-row partitions reads a run a merge job, a tablet at a time"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o211-a-walk-of-archived-one-row-partitions-reads-a-run-a-merge-job-a-tablet-at-a-time"]
     description:
@@ -2756,12 +2487,28 @@ nodes:
       details: "Found by O189's profile (2026-12-05), filed by the user's choice rather than built in O189. In process on europa, one shard, the Optane 900P unpolled, mimalloc, 200,000 kibibyte one-row partitions archived: 0.4 device reads a row, the shard 5,012 ns a row (2,650 in the kernel), 55% of its cycles the reactor's. A merge job writes partitions in key order and a tablet is a key's top twelve bits, so the next tablets' records lie right after a tablet's in each job. The record is `shoal-spike-scan/results/o189/README.md`."
   - id: "O212"
     title: "O212 A scan page's every poll reads its thread's cpu clock by syscall, twice"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice"]
     description:
       why: "F157 reads CLOCK_THREAD_CPUTIME_ID, a syscall on Linux, at both ends of every poll of a page's merge, readers and task, and F130 at every loop step, about 4% of a resident scan's shard cycles and 5% of an archived one's."
       what: "A page's parts are timed with fewer thread-cpu syscalls, a short poll counted by its wall or the task clock read from a mapped perf event, F157's figures kept."
       details: "Found by O189's profile (2026-12-05), in process on europa, user and kernel cycles. The record is `shoal-spike-scan/results/o189/README.md`."
+  - id: "O213"
+    title: "O213 A cluster's scan deals its pages shuffled tablets, so their walks read on past other pages' records"
+    status: done
+    optional: true
+    helps: ["O191"]
+    description:
+      why: "On the lab O191's reading on lifted a listing's entries a read from 3.10 to 3.75 and its rate 11%, but not its device bytes an entry, since a cluster's client deals a page shuffled tablets and a run reads other pages' records to reach its own page's next."
+      what: "A cluster's scan deals its tablets to lanes in runs along each member's slot, passing over those it leads, so a page's walks read on into their own page's records and save device bytes as well as reads."
+      details: "Found by O191's lab A/B (2026-12-07), filed rather than built: the user chose to run the A/B on the dealing as it is. Its entry is O213 in docs/src/appendix/optimizations.md; the record of the finding is shoal-spike-scan/results/o191/README.md.\n\nMet in part by O209 (2026-12-15): a stream takes its batch past its first tablet nearest in key order within its own lane, the deal left alone. On M23's Big rounds the Zen1 members' records read on and kept rose from 27.5 to 131.6 a 1,000 partitions and their data reads fell from 40.7 to 37.1; Keyword alone read 1.25 times as fast.\n\nFound by reading before the code: placement puts tablet t on shard (t / 3) % slots of each member, so a slot's key order runs in threes, each led by another member, and under followers no member holds more than two of a slot's tablets in a row. So a run follows the slot of the member it goes to and passes over the tablets that member leads (`scan_lanes::deal_runs`, `RUN` = 64), ends at a tablet another run holds, and ends early once its member is a run ahead of the member dealt the fewest, keeping X38's even lanes. `deal` is a run of one, so the loadgen's driver deals as before.\n\n**Applied** (2026-12-17), every clause of the rule written before the rounds holding (`shoal-spike-scan/results/o213/predictions.md`, side A 05ae8ed3, side B 2ca8b347). Inline alone on M26's cluster: the Zen1 hosts' device bytes an entry 0.810 times, their map bytes an entry 0.670, the listing 1.238 times as fast. M23's Big rounds: the Zen1 members read Big alone 1.096 times as fast, their records read on and kept 1.88 times, Big alone over its arm 1.044 times, the whole scan beside the cell 0.938 of the time; the cell's p99s and every member's dry seconds overlapped. The record is docs/src/future-work/scans/deal-in-runs.md, linked here once the branch is pushed. Found on the way: O237, Keyword's pages dropping three times the records their runs read on into."
+    acceptance:
+      - performance: { text: "On M26's exit harness, Inline listed alone reads fewer device bytes an entry on the Zen1 hosts than with tablets dealt one at a time, the ranges apart: at most side A's least (device-bytes-an-entry)", metric: "device-bytes-an-entry", at-most: 859.0 }
+      - performance: { text: "A scan of Big beside the cell keeps its tail across members (O187); Big alone's rate, the whole scan beside the cell, the cell's p99s beside it and every member's dry seconds are no worse by disjoint ranges (big-alone-partitions-s, whole-scan-beside-s, cell-read-p99-beside-ms, europa-dry-s-beside)", status: met, test: "shoal-spike-scan/results/o213/cluster-report.md" }
+      - unit: { text: "A member's lane on a cluster shaped as the lab's holds runs of its slot's tablets in key order, its lanes within a run of the others", status: met, test: "shoal-client/src/client/scans/cluster/tests.rs::a_members_lane_holds_runs_of_its_slots_tablets_in_key_order" }
+      - unit: { text: "Every tablet is dealt once in runs along each member's next tablet, a run never taking one its member may not be dealt, and a run of one deals as a tablet at a time", status: met, test: "shoal-proto/src/shared/scan_lanes.rs::every_tablet_is_dealt_once_in_runs_along_its_members_next" }
+    performance: {"labels": ["Tablets dealt one at a time", "Dealt in runs along each member's slot"], "metrics": [{"name": "the Zen1 hosts' device bytes an entry, Inline listed alone", "key": "device-bytes-an-entry", "before": [927.0, 859.0, 970.0], "after": [750.0, 668.0, 751.0]}, {"name": "the Zen1 hosts' map bytes an entry, Inline listed alone", "key": "zen1-map-bytes-entry", "before": [146.0, 141.0, 148.0], "after": [97.6, 93.6, 106.0]}, {"name": "the Zen1 hosts' archived entries a read, Inline listed alone", "key": "zen1-archived-entries-read", "better": "higher", "before": [6.89, 6.79, 6.96], "after": [9.61, 9.3, 9.98]}, {"name": "Inline listed alone, entries a second", "key": "listing-entries-a-second", "better": "higher", "before": [62965.0, 62763.0, 63252.0], "after": [77982.0, 76459.0, 80271.0]}, {"name": "the Zen1 members' partitions a second, Big alone", "key": "zen1-partitions-s", "better": "higher", "before": [38290.0, 38150.0, 38680.0], "after": [41980.0, 41840.0, 42360.0]}, {"name": "Big alone, partitions a second over its arm", "key": "big-alone-partitions-s", "better": "higher", "before": [144900.0, 144400.0, 145800.0], "after": [151300.0, 150300.0, 152100.0]}, {"name": "the whole scan of Big beside the cell, s", "key": "whole-scan-beside-s", "unit": "s", "before": [33.85, 33.2, 35.4], "after": [31.75, 30.4, 32.6]}, {"name": "the cell's read p99 beside the scan, ms", "key": "cell-read-p99-beside-ms", "unit": "ms", "before": [3.156, 3.043, 3.373], "after": [3.138, 2.991, 3.261]}, {"name": "the cell's insert p99 beside the scan, ms", "key": "cell-insert-p99-beside-ms", "unit": "ms", "before": [33.52, 32.61, 34.62], "after": [32.6, 32.37, 33.85]}, {"name": "europa's dry s a minute, beside the cell", "key": "europa-dry-s-beside", "unit": "s", "before": [2.25, 2.222, 2.963], "after": [2.25, 1.5, 2.25]}, {"name": "the Zen1 members' records read on and kept a 1,000 partitions, Big alone", "key": "zen1-read-on-kept-k-partitions", "better": "higher", "before": [141.02, 137.11, 150.36], "after": [264.75, 247.69, 287.42]}, {"name": "the Zen1 members' data reads a 1,000 partitions, Big alone", "key": "zen1-data-reads-k-partitions", "before": [36.7, 36.4, 36.94], "after": [32.09, 30.86, 32.64]}, {"name": "the Zen1 members' map reads a 1,000 partitions, Big alone", "key": "zen1-map-reads-k-partitions", "before": [1.518, 1.506, 1.53], "after": [1.085, 1.082, 1.153]}, {"name": "Keyword alone, partitions a second over its arm", "key": "keyword-alone-partitions-s", "better": "higher", "before": [501300.0, 489600.0, 578400.0], "after": [519300.0, 499000.0, 534900.0]}, {"name": "node cpu ms a 1,000 partitions over Big alone's arm", "key": "node-cpu-ms-k-partitions", "unit": "ms", "before": [13.54, 13.39, 13.65], "after": [13.01, 12.99, 13.13]}], "note": "Two legs on the lab, 2026-12-17, the commit before (05ae8ed3) against O213's (2ca8b347), both built once for znver1 with one codegen unit, every capture driven by its own side's admin program, the hosts under `performance`, every scan setting the product's default. Inline alone: `o213-lab.sh` on M26's cluster, four rounds ABBA, 262,144 objects of 16 KiB listed for 120 s after a restart, figures from `o213-report.py`. Big: `m23-lab.sh` with `BIG_ONLY=1 AB_SIDES=1`, A B B A A B B A, a fresh cluster a round, figures from `ab-report.py big` and `pace`; the records read on from each Zen1 node's own `scan.read_on`, `scan.kept`, `scan.reads` and `scan.map_reads` over Big alone's arm (`o209/readon.py`). Figures are [median, least, greatest] over four rounds a side. Every host was identical to its snapshot after."}
   - id: "ab-one-codegen-unit"
     title: "An in-process A/B built with one codegen unit"
     optional: true
@@ -2852,26 +2599,6 @@ nodes:
       - integration: { text: "A whole `bench run` with `--get-buckets` against a node in process gets every described object once, records it in the capture, and puts none", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_run_gets_every_described_object_and_puts_none", status: met }
       - integration: { text: "After two restarts, a run's get pass leaves every row its listing then lists resident: none read from its archive", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_leaves_every_listed_row_resident", status: met }
       - integration: { text: "A scan event repeated twice lists its bucket whole twice inside one during window, with one request and one done mark; once, as before", test: "examples/bench_dataset/tests/scans.rs::a_repeated_scan_event_lists_twice_inside_one_during_window", status: met }
-  - id: "I495"
-    title: "Item 495: a listing of recently read rows holds a capture step past 1 ms on its own cpu a few times an arm since O190"
-    optional: true
-    docs: ["../../../appendix/known-issues.md#495-a-listing-of-recently-read-rows-holds-a-capture-step-past-1-ms-on-its-own-cpu-a-few-times-an-arm-since-o190"]
-    description:
-      why: "With a recently read row captured as its fields (O190), four of twelve member-arms on the lab had a capture step held 0.56 to 2.78 ms on its own cpu, three past 1 ms, against W7's 100 µs step clause; shared whole, no capture step passed 148 µs. Each counted keys and no rows, no fault and no switch, held by its view's or its step's rest."
-      what: "What holds such a capture step is attributed on the Zen1 hosts, and no capture step of a listing of recently read rows passes 1 ms on its own cpu."
-      details: "Found by o190-beside-the-cell's lab run (2026-12-17, shoal-spike-scan/results/o190/README.md), four rounds a side of one build. Not established what held them: the captures keep each member's longest step whole only. By reading, mimalloc's purge fits (1 to 2.5 ms of madvise calls counted as the thread's own cpu, note allocator-bursts-are-runs-of-calls, O230): side B's encode steps allocate and free each row's fields on the loop. First step: o180-alloc.bt or o180-steps.bt beside o190-lab.sh's side B. Three steps in four arms against none in four is few."
-    acceptance:
-      - perf: "On o190-lab.sh's harness with O190, no capture step of the listings passes 1 ms on its own cpu in four rounds, and what held the steps that did is named, by a trace on the Zen1 hosts"
-  - id: "O236"
-    title: "O236 A listing of recently read rows lists about 29% slower beside the cell since O190"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o236-a-listing-of-recently-read-rows-lists-about-29-slower-beside-the-cell-since-o190"]
-    description:
-      why: "With a recently read row captured as its fields (O190), the lab's cluster listed 177,029 entries a second beside the cell against 249,084 with it shared whole, the ranges apart, where in process O190 listed 1.41 times as fast; its loop costs only 12% more an entry on europa, which answered 85 to 90% of the entries."
-      what: "What paces a listing of recently read rows' pages beside the cell is attributed, and taken out where it is worth it, so it lists at least as fast as with the row shared whole without bringing back the whole-row copies at its pages' merges."
-      details: "Found by o190-beside-the-cell's lab run (2026-12-17, shoal-spike-scan/results/o190/README.md): M26's side cluster at 10 GiB a node, the cell beside 50 listings of Inline back to back, four rounds ABBA of one build. Side B's pages hold 673 to 693 entries to side A's 88 or 89, two in flight a shard, so a europa shard handed out about 26,000 entries a second on side B and 37,000 on side A. The captures count each part's cpu and polls, not a page's time from ask to answer nor where it waited."
-    acceptance:
-      - perf: "On o190-lab.sh's harness a listing of recently read rows with O190 lists at least as many entries a second beside the cell as with the row shared whole, the ranges overlapping or better (listing-entries-a-second-recently-read), its merges' polls past 100 µs no more than O190's 188 an arm"
   - id: "O214"
     title: "O214 A map commit writes and opens a large run's footer in one poll"
     status: "done"
@@ -2991,29 +2718,6 @@ nodes:
           unit: "ms"
           before: [132.7, 129.6, 137.7]
           after: [164.9, 162.4, 182.7]
-  - id: "O238"
-    title: "O238 A merge's map of a job's partitions grows by doubling inside one item"
-    optional: true
-    helps: ["O192"]
-    docs: ["../../../appendix/optimizations.md#o238-a-merges-map-of-a-jobs-partitions-grows-by-doubling-inside-one-item"]
-    description:
-      why: "At a node's allocator setting every merge poll past 1 ms in the apply phase, one a shard a run at 256 in flight, is the compactor's map of a job's partitions rehashing all it holds as a job outgrows it, 1.2 to 5.2 ms in one item."
-      what: "A job's map of partitions has room for the job before its apply inserts into it, so no apply item rehashes it and apply keeps no poll past 1 ms."
-      details: "Found by O215's attribution (2026-12-19, shoal-spike-scan/results/o215/README.md): in each of 16 runs at 256 the apply phase's polls past 1 ms were four, one a shard, each one item between two of apply's steps (compactor.rs:1905), mostly user time. A uprobe on hashbrown's reserve_rehash (o215-rehash.bt) found a rehash in each, returning 9 or 10 µs before the poll ended on its thread, and perf's samples inside each named HashMap<u64, UnsortedPartition<_>>::insert and its rehash. The map, the compactor's loaded, is made with room for 1,000 partitions (fs.rs:404) and keeps what it grows to, so its largest doubling lands once a table a shard after a start; the linker folds its rehash with a HashMap<u64, HashSet<_>>'s, which both tools name."
-    acceptance:
-      - performance: { text: "In process on europa (what_a_merge_holds, 256 in flight, o215/inproc.sh at a node's allocator setting), the apply phase's polls past 1 ms of their own cpu 0 a run at the median, where O215 found 4, one a shard (merge-apply-polls-past-1ms)" }
-      - performance: { text: "A merge job's wall at 256 in flight within 5% of before's (merge-job-ms-256)" }
-  - id: "O239"
-    title: "O239 A shard's eviction list and resident maps grow by doubling in one poll"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o239-a-shards-eviction-list-and-resident-maps-grow-by-doubling-in-one-poll"]
-    description:
-      why: "On a shard's thread its eviction list rehashed 27.8 to 135.7 ms in one call at a doubling near a million partitions, and a tablet's resident map 13.7 to 61.6 ms, each in one poll of whatever inserted, beside an insert's longest of 146.8 ms."
-      what: "A shard's eviction list and its tablets' maps grow without holding a poll past 1 ms, so no write waits behind a doubling."
-      details: "Found by O215's probe of hashbrown's growth (2026-12-19, one round of what_a_merge_holds at 256 in flight with o215-rehash.bt, shoal-spike-scan/results/o215/README.md): the eviction list is memory::EvictionList's LruCache keyed by table and partition, a tablet's map its MaybeLoaded partitions by key, 19 and 10 rehashes past 1 ms in the run. In O215's A/B the inserts' longest at 256 was 59.9 to 148.4 ms on on, which these likely are, joined in the one run only. O109 priced a tablet's map doubling against a load's rate."
-    acceptance:
-      - performance: { text: "In process on europa (what_a_merge_holds, 256 in flight, o215-rehash.bt on its binary), no rehash of a shard's eviction list or a tablet's map past 1 ms in one call (shard-map-rehashes-past-1ms)" }
-      - performance: { text: "The inserts' longest at 256 in flight below before's, the ranges apart (insert-max-ms-256)" }
   - id: "O218"
     title: "O218 A shard's poll faults in huge pages for tens of milliseconds"
     status: "done"
@@ -3036,19 +2740,6 @@ nodes:
         - { name: "compaction stalls in a window", key: "o218-compaction-stalls", before: [4928, 3698, 5932], after: 0 }
         - { name: "the process's huge pages at a first run's end, MiB", key: "o218-huge-pages-mib", unit: "MiB", better: "higher", before: [1365, 1152, 2126], after: [2387, 2334, 2454] }
         - { name: "inserts a second", key: "o218-inserts", better: "higher", before: [117475, 100169, 120404], after: [118874, 109108, 123376] }
-  - id: "O240"
-    title: "O240 The hosts' THP defrag at defer, beside the cell's tails"
-    optional: true
-    needs: ["O218"]
-    helps: ["O222"]
-    docs: ["../../../appendix/optimizations.md#o240-the-hosts-thp-defrag-at-defer-beside-the-cells-tails"]
-    description:
-      why: "In process on europa a shard's huge-page fault compacted the host's page cache inside its poll, 643 merge polls past 1 ms a run against 11.5 with the host's THP defrag at defer, but no node's foreground has been read under defer."
-      what: "The lab's reference cell is measured with every cell host's THP defrag at defer against madvise, so the hosts take defer if the cell's tails hold, or O157's huge pages keep their compaction."
-      details: "Filed by O218 (2026-12-19, shoal-spike-scan/results/o218/README.md), whose filled in-process A/B (each process begun on a host whose page cache was filled to 800 free 2 MiB blocks) found defer took a merge's polls past 1 ms from 643 to 11.5 a run in a cold heap's first run, its longest from 55.9 to 1.7 ms and the insert p99.9 from 27.1 to 11.5 ms, every range apart, and left the process 2,387 MiB in huge pages against 1,365 as deployed. defer+madvise is no lever: a MADV_HUGEPAGE range compacts in the fault under it as under madvise. The cell's hosts are where the stall lives: on the evening of 2026-12-19 titan and hyperion each held about 10.3 of its 14.1 GiB in cache, and one free 2 MiB block or none in its Normal zone. Not measured: the cell's get and insert tails under defer, where O157 found huge pages win them (a read beside the cell's inserts 1.44 times slower at the p999 without them), and what khugepaged's collapses and kswapd's and kcompactd's work behind each fallback cost a 4-core Zen1 host."
-    acceptance:
-      - performance: { text: "On the lab's reference cell (m23-lab.sh, CELL_ONLY=1, rw50,insert100 and read100, eight side-rounds A B B A A B B A at 6 GiB and at 1350 MiB a node, side B every cell host's defrag at defer, each host's page cache filled before each round), side B's get and insert p99 and p99.9 within max(1.05 ×, + 0.1 ms) of side A's or better at the medians (o240-cell-tails)" }
-      - performance: { text: "On the cell, side B's members' compaction stalls none at the median and their huge pages at least 0.9 of side A's once loaded (o240-compaction-stalls, o240-huge-pages)" }
   - id: "O219"
     title: "O219 A thread's purge spends from a budget"
     status: "done"
@@ -3444,79 +3135,6 @@ nodes:
           before: [20, 9, 30]
           after: [82, 36, 104]
 
-  - id: "O242"
-    title: "O242 A queue woken while another runs waits for that queue's next poll"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o242-a-queue-woken-while-another-runs-waits-for-that-queues-next-poll"]
-    description:
-      why: "glommio gives a queue that wakes the busy queue's vruntime plus one, so a get reaped at an io poll while a scan runs waits for the scan queue's next whole poll: item 471's two polls a get, halved but not ended by O224's budget."
-      what: "A get's queue woken while a scan runs is chosen before the scan queue's next poll, so a get waits for the rest of one poll, with what that costs a scan's share measured."
-      details: "Found by O224's in-process runs (2026-12-22), established by reading `ExecutorQueues::maybe_activate` in the glommio fork: beside a walk page at the timer alone 650 to 656 gets were in flight across the ends of 1,257 to 1,260 long polls, 258 to 263 µs at the median. A woken queue given the least vruntime less one, or a bounded credit as CFS gives a sleeper, runs at the next pick; but a queue woken often would then take a busy queue's turns at every wake, on every shard and every queue, so it is a decision with the user first."
-    acceptance:
-      - perf: "Beside back-to-back client pages of a 64 MiB partition (page_holds), a get across a long poll's end is across one, every get's p99 beside the pages is no higher than at the timer alone, and the pages' rate falls no more than a few percent (gets-across-two-polls)"
-  - id: "O243"
-    title: "O243 A small-row scan's long merge polls rise about a tenth under O224's budget"
-    optional: true
-    needs: ["O224"]
-    docs: ["../../../appendix/optimizations.md#o243-a-small-row-scans-long-merge-polls-rise-about-a-tenth-under-o224s-budget"]
-    description:
-      why: "Under O224's budget a Keyword scan's merge polls past 100 µs rose about a tenth on europa and hyperion, every range apart, while its task polls past 100 µs fell by nine tenths; what holds them is not attributed."
-      what: "What holds a small-row page's merge poll past 100 µs under the budget is known by its parts, and there are no more of them than at the timer alone."
-      details: "Found by O224's lab rounds (2026-12-22, shoal-spike-scan/results/o224/README.md): europa's 405 to 409 a 10,000 at the timer alone against 450 to 472 at 40 µs, hyperion's 1,521 to 1,753 against 1,832 to 1,890; titan's overlapped. Keyword's rate and its cpu a partition did not move. Attributing it takes `page_holds` beside pages of small partitions with `faults::record_long_polls`."
-    acceptance:
-      - perf: "On the lab, Keyword alone's merge polls past 100 µs a 10,000 are no higher on any member at O224's budget than at the timer alone (keyword-long-merge-polls)"
-  - id: "O244"
-    title: "O244 A chunk's serialize alone holds a scan's task past 100 µs, about once a run"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o244-a-chunks-serialize-alone-holds-a-scans-task-past-100-µs-about-once-a-run"]
-    description:
-      why: "Beside client pages at O224's budget, one or two task polls a run pass 100 µs held by a chunk's draw, serialize and place alone, 97 to 129 µs, each with a get waiting across its end."
-      what: "A scan page's chunk holds its task's poll under 100 µs, so no task poll past 100 µs has a get waiting across its end."
-      details: "Found by O223's in-process runs (2026-12-22, `page_holds` on europa, [the record](../../../../../shoal-spike-scan/results/o223/README.md)), both before O223's step and with it. A run's one such poll took 18 or 19 page faults, and two of them 71 or 72 between them; 19 pages are 76 KiB, about a chunk root's for 64 KiB of rows, so such a chunk is likely one whose root was made in memory the allocator had purged. Not established: a poll under 100 µs is not recorded, and no chunk's faults are counted apart. A step before it ends nothing, since the poll is the chunk. Carries O223's criteria, which these polls alone left unmet, as decided with the user before the runs. Since O225 (2026-12-22, its before and after, [the record](../../../../../shoal-spike-scan/results/o225/README.md#the-fix-before-and-after)): at 40 µs one such poll a run is left on titan and 0 or 1 on europa, as before it. With the scan queue's timer alone europa's rose from 20 a run [9, 30] to 82 [36, 104], disjoint, while titan's did not move (818 to 782). Not attributed; one reading is that a record's validation had warmed its lines before the chunk's copy read them."
-    acceptance:
-      - perf: "In page_holds' client path, O224's budget on, no task poll held most by chunk passes 100 µs, and so no merge or task poll past 100 µs has a get in flight across its end (client-long-polls)"
-
-  - id: "O245"
-    title: "O245 A Zen1 client page's cut alone holds its merge past 100 µs a few times a run"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o245-a-zen1-client-pages-cut-alone-holds-its-merge-past-100-µs-a-few-times-a-run"]
-    description:
-      why: "Beside back-to-back client pages on titan at O224's budget, 1 to 4 merge polls a run pass 100 µs held most by the page's cut (`fit`) alone, 101 to 173 µs, most with a get waiting across their end."
-      what: "A client page's cut holds its merge's poll under 100 µs on a Zen1 host, so no merge poll held most by `fit` passes 100 µs there."
-      details: "Found by O225's before and after on titan (2026-12-22, `page_holds` in process, four runs a side, [the record](../../../../../shoal-spike-scan/results/o225/README.md#the-fix-before-and-after)), 0 to 2 a run before O225 and 1 to 4 with it; on europa a cut is about 60 µs and none passes 100 µs. Not attributed: a poll under 100 µs is not recorded, so which cuts are long is not known. If a cut's length follows the rows it passes, it can step by rows as a fold does (F127)."
-    acceptance:
-      - perf: "In page_holds' client path on a Zen1 host, O224's budget at 40 µs, no merge poll held most by `fit` passes 100 µs in a run (zen1-fit-long-polls)"
-  - id: "O246"
-    title: "O246 A get beside an evicted tree's freeing waits out several of its pieces"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o246-a-get-beside-an-evicted-trees-freeing-waits-out-several-of-its-pieces"]
-    description:
-      why: "With O229 a get beside the task freeing an evicted 64 MiB tree waits 2.1 to 3.5 ms, the shard's samples in its window the task's pieces, where a piece is about 0.1 ms."
-      what: "A get beside an evicted tree's freeing waits for at most a piece or two of it."
-      details: "Found by O229's runs (2026-12-23, `shoal-spike-scan/results/o227/README.md`). Not attributed - the task's medium queue may be picked again before the queues a get's hops wake, or the sampled runs may hold turns of the loop no sample saw."
-    acceptance:
-      - perf: "Beside page_holds' merges and inserts of 64 MiB partitions, the cell's longest get is under 1 ms, and the samples of its slowest gets are not mostly the freeing task's"
-  - id: "O247"
-    title: "O247 A scan's pages in partitions, ordered pages and listings still free their buffers on the connection's shard"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o247-a-scans-pages-in-partitions-ordered-pages-and-listings-still-free-their-buffers-on-the-connections-shard"]
-    description:
-      why: "Since O230 a page in rows keeps its chunk roots in its shard's room, but a page in partitions' laid buffers and an ordered page's or listing's roots are still freed on the connection's shard."
-      what: "What those pages hand their range is attributed beside a paced scan, and kept in use between pages where it is worth it, as O230 did for a page in rows."
-      details: "Found by O230 (2026-12-24, `shoal-spike-scan/results/o230/README.md`). By reading, not traced: a page in partitions lays its heads, small roots and padding into buffers of a step's bytes (`Laying`, `LAID_BUFFER`, walk/body.rs) and its larger copies leave their thread's keeping (`RecordBytes::into_chunk`); an ordered page's chunk roots (`OrderedChunks`, walk/ordered.rs) and a bucket listing's (walk/listing.rs) are wrapped unkept (`KeptRoot::from`). All are freed where the connection's shard drops the range, after a paced scan's wait. First step: o230-frees.bt beside each kind of page, paced against unpaced."
-    acceptance:
-      - perf: "A paced resident scan in partitions makes its shards call madvise(MADV_DONTNEED) and fault at most as often as an unpaced one, on titan, by o180-alloc.bt"
-  - id: "O248"
-    title: "O248 A count's wave looks ahead through every partition its entries count"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o248-a-counts-wave-looks-ahead-through-every-partition-its-entries-count"]
-    description:
-      why: "A count's wave looks ahead through partitions counted from their entries with nothing but the page's limit to stop it, so each 65,536-entry walk grows a VecDeque of about 10 MiB on its shard, which the system's malloc faults in again every walk."
-      what: "A count's wave looks through a bounded window of partitions counted from their entries and plans again when its merge reaches the window's end, so a count's walk holds a window of look-ahead, not its whole walk."
-      details: "Found by O231 (2026-12-24, `shoal-spike-scan/results/o231/README.md`). A partition counted from its entry (O185, O203) takes `ReadState::Counted` in `PendingWalk::plan_reads` and plans no read, so the wave's `planned` stays at nothing and its bound of a device's second never applies; since O204 only `AGGREGATE_WALK_LIMIT` (65,536) stops it. A frame-pointer profile of every minor fault of O231's fixed side put all its archived-count shard faults, 85,539 of 85,537, in `plan_reads`. On the system's malloc the archived tick count's slowest run stays 1.054 times the commit before O204's, disjoint; on mimalloc nothing faults. Left by O231 under the user's rule to change the engine only for a cost a node's allocator shows."
-    acceptance:
-      - unit: "A count's walk over more partitions counted from their entries than its window holds no more than the window looked ahead to at once, and counts every one"
-      - perf: "In process, on the system's malloc, an archived count of 400,000 ticks has its slowest run of three no slower than the commit before O204's, the ranges overlapping, its shards faulting no page after the first run (tick-count-slowest-seconds-archived)"
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
     status: "done"
@@ -3594,6 +3212,7 @@ nodes:
           after: [1156.5, 1151.0, 1162.0]
   - id: "O228"
     title: "O228 A get of pieces under a fragment folds the whole partition twice"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each"]
     description:
@@ -3801,93 +3420,6 @@ nodes:
     acceptance:
       - unit: { text: "A lookup holds exactly what a line search holds for rows of lengths its values lack, and for values and rows of 63 bytes or more, whose lengths share the mask's top bit", test: "shoal-proto/src/shared/filters.rs::tests::a_lookup_holds_what_a_line_search_holds", status: "met" }
       - performance: { text: "A resident scan by 5, 10 and 20 titles alone, of the rows' lengths and of lengths they lack, costs its shard no more a page looked up than searched in a line, the ranges overlapping or lower (title-lookup-items-least-over-line-greatest)", metric: "title-lookup-items-least-over-line-greatest", at-most: 1.0 }
-  - id: "O249"
-    title: "O249 A lookup of a power of two values probes a table half full"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o249-a-lookup-of-a-power-of-two-values-probes-a-table-half-full"]
-    description:
-      why: "A `Lookup`'s table is twice its values rounded up to a power of two, so at 4, 8, 16, 32 or 256 values it is half full, and a lookup of titles of the rows' length costs a row 4 to 5 ns more than beside those counts."
-      what: "A lookup costs a row about the same whatever the count of its values, so String's cut-over is not set by a half-full table at 4 values."
-      details: "Found by O234's cut-over (2026-12-24, `shoal-spike-scan/results/o234/README.md#the-cut-over`). Measured, not placed: resident (`what_a_resident_lookup_costs`) a lookup of titles of the rows' length cost 19.04 ns a row at 4 values against 14.39 at 5, 18.62 at 8 against 13.08 at 10, and 18.03 at 16 against 13.79 at 20; archived (`what_a_lookup_costs`) 13.47 at 4 against 11.52 at 6. A probe that misses passes more held slots in a half-full table, each a value confirmed by `==`. Ways to weigh: a table of at least four times its values, or a slot keeping a few bits of its value's hash."
-    acceptance:
-      - performance: { text: "what_a_resident_lookup_costs shows a lookup of titles of the rows' length costing a row as much at 4, 8 and 16 values as at 5, 10 and 20, within its runs' spread" }
-  - id: "O250"
-    title: "O250 A device's learned scan cost counts the flushes its reads wait behind"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind"]
-    description:
-      why: "A device's scan cost a byte is the time any scan read was in flight over the bytes read, so a read queued behind a WAL flush charges the flush to the scan, and beside one writer on a 970 EVO F128's share read 0.5 MiB a second."
-      what: "A device's learned scan cost leaves out the time a sync was in flight on it, so a paced scan beside a writing foreground reads its share of the device's own read time."
-      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`). Measured in `x43-device`, a copy of `TablePace`'s learning, not in a node: on a 970 EVO beside one WAL writer whose 16 KiB writes and `fdatasync`s ran back to back (282 to 302 syncs a second), the paced reads learned about 156,000 ps a byte against 3,200 with no WAL, so F128's 75 ms a second read 0.47 to 0.62 MiB a second against 21.6. On europa's Optane, whose syncs flush nothing, the WAL left the pace at 103 MiB a second. Likely part of why X44's WAL apart read Big 1.42 times as fast. Ways to weigh: a window that leaves out the time a sync was in flight on the device, or a cost taught only by windows no sync crossed."
-    acceptance:
-      - performance: { text: "x43-device's s arms at today's pace on a 970 EVO learn a cost a byte within twice what its n1000 arm learns, beside a WAL flushing back to back" }
-  - id: "O251"
-    title: "O251 A disk's scan reads take the best-effort class, where idle cuts the foreground's tail"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail"]
-    description:
-      why: "~~glommio sets no SQE's ioprio~~ A scan's reads carry best effort's lowest level since F176, and mq-deadline reads a priority's class alone, so on a disk they queue beside a get's at best effort, and Bulk at idle took a foreground read's p99 beside an unpaced scan to 0.03 to 0.50 of it."
-      what: "A rotational device's Bulk reads take the idle class where that keeps W7's budget, the floor a rebuild and a scrub must keep still served; Q63 (2026-12-25) kept them at best effort until then."
-      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`), the surprise its predictions named. On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second: Bulk unpaced at idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate, still 1.5 to 3.8 times alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. On an NVMe switched to `mq-deadline` idle only took Bulk's rate. `mq-deadline` dispatches idle only while no best-effort request waits, or after `prio_aging_expire` (10 s), so idle cannot carry W43's floor. ~~glommio's fork fills a queue's ioprio on X43's lab branch (`spike_queue_ioprio`).~~ Since F176 (2026-12-26) glommio's fork fills a task queue's priority into each read's and write's SQE and has `IoPriority::IDLE`, but a shard's scan queue serves every device it reads, so a node with disks and solid state devices both needs a Bulk queue a kind of device. Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) did not take it: a disk's Bulk reads stay at best effort, and it stays optional."
-    acceptance:
-      - performance: { text: "A node's scan reads on a disk at idle keep W7's budget beside a Standard stream where best effort does not, with the floor's reads still served" }
-  - id: "O252"
-    title: "O252 A solid state device's hold, learned from what an open gate costs its Standard reads"
-    optional: true
-    needs: ["m40-device"]
-    docs: ["../../../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads"]
-    description:
-      why: "Q63 set one hold of 5 ms for every solid state device, since the kernel tells no Optane from a 970 EVO, which keeps a fast device's gate shut ten times longer than it needs."
-      what: "A device's hold is learned from its own Standard reads' time with Bulk in flight against without, the shortest that keeps W7's budget, bounded by `levels.bulk.hold`."
-      details: "Filed by Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) and in `docs/src/appendix/optimizations.md` as O252. X43's device leg (`docs/src/future-work/scans/latency-levels-priced.md`): 0.5 ms kept W7's budget on europa's Optane beside every stream and a 970 EVO needed 5 ms, every hold of 2 ms or less breaking it there; beside Standard reads at 1,000 a second with no WAL the Optane's Bulk read 952 MiB a second at 0.5 ms and depth 16, and 118 at 5 ms."
-    acceptance:
-      - performance: { text: "A learned hold keeps W7's budget on a 970 EVO, and on europa's Optane reads Bulk beside a light Standard stream faster than a 5 ms hold does, by disjoint ranges" }
-  - id: "O253"
-    title: "O253 A Critical request waits for the busy queue's poll at each wake"
-    optional: true
-    needs: ["m40-shard"]
-    helps: ["m40-exit"]
-    docs: ["../../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake"]
-    description:
-      why: "A Critical get beside Standard gets at saturation still waits for the busy queues' polls at each wake, so its p99 is 0.77 of the same get named at no level, not m40-shard's half."
-      what: "A Critical frame's arrival ends the running poll and Critical's queue runs at its next pick, so a Critical get waits for no busy queue's poll but its own read."
-      details: "Filed by F174 (`m40-shard`, 2026-12-26), whose third criterion it missed, as decided with the user before the runs: glommio's wake left as it is and measured first. In process on europa (`shoal-spike-scan/results/m40/levels-report.md`): beside Standard saturation a Critical get's p99 was 800 µs [789, 827] against 1,045 [1,037, 1,064] named at no level, 0.766 [0.742, 0.797] paired by run, disjoint; its p50 636 µs against 680, and 213 alone. By the glommio fork's code it waits three times: its frame's readiness is a `PollAdd` on the main ring, reaped only at the next io poll after the busy queue's preempt timer (500 µs while `HighPriority` is active); a woken queue is given the least vruntime plus one (`maybe_activate`), so each of its reader, read and writer waits one more busy poll (O242); and its read's completion lands on the main ring, which is m40-latency-ring's (X43: 0.60 of the control), taken since F181 (2026-12-27): a Critical get's p99 beside saturation fell from 819 µs on the main ring to 619, 0.602 of the control, its p50 to 391 µs, so two waits are left, about 180 µs at the p50. Two changes, each narrowed to Critical's queue, whose use the `critical` grant bounds: a Critical connection's receive as a `SockRecv` on the latency ring (O224 rejected that for every connection), and a woken urgent queue given the least vruntime less one (O242 for one queue). How much of the 420 µs each takes is unmeasured; a decision with the user first. At M40's exit (2026-12-27, `shoal-spike-scan/results/m40/exit-critical-report.md`, 4 runs at `m40-review`): beside Standard saturation a Critical get's p99 was 631 µs [631, 642], 0.609 [0.588, 0.621] of the control's 1,044, and 250 µs [246, 278] alone, so the exit's row 3 is unmet against its budget of 350 µs; alone Critical is now 1.18 of the control (O254)."
-    acceptance:
-      - performance: { text: "Beside Standard gets at saturation a Critical get's p99 is at most half the same get's named at no level, with Standard's rate beside it within 2% of the control's (critical-get-p99-ratio)" }
-  - id: "O254"
-    title: "O254 Alone, a Critical get's p99 is a fifth above the same get at no level"
-    optional: true
-    helps: ["O253"]
-    docs: ["../../../appendix/optimizations.md#o254-alone-a-critical-gets-p99-is-a-fifth-above-the-same-get-at-no-level"]
-    description:
-      why: "With nothing beside it a Critical get's p99 is 1.18 of the same get at no level since m40-review, where F174's and F181's runs found them level, and row 3 of M40's exit judges a Critical get against Critical alone."
-      what: "Which change moved the control alone and not Critical is placed, and a Critical get alone is within the same get's p99 at no level again or the reason it is not is recorded."
-      details: "Filed 2026-12-27 by M40's exit, in process on europa at `4a52dd19` (`shoal-spike-scan/results/m40/exit-critical-report.md`, 4 runs): alone a Critical get's p99 was 250 µs [246, 278] against 213 [209, 228] at no level, 1.18 [1.09, 1.32] paired by run, disjoint. In F174's and F181's runs they were 245 against 253 and 248 against 256, neither disjoint, so the control alone got about 40 µs faster between `e7b035e6` and `m40-review` and Critical did not. `m40-review` moved a cancel's bound to its arrival (item 511) and raised a wait to its waiter's level (item 515); a bisect of its commits by `levels_timing`'s alone load says which."
-    acceptance:
-      - performance: { text: "Alone, a Critical get's p99 is within 1.05 of the same get's at no level, paired by run (critical-alone-p99-ratio)" }
-  - id: "O255"
-    title: "O255 A shut gate's pace holds a whole scan beside the cell to a seventh of its rate, for no measured gain"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain"]
-    description:
-      why: "At the defaults a whole scan of Big beside the reference cell took 24.8 s, and with the device's pace lifted 3.5 s, while the cell's p99s were the same on both, so the shut pace cost the scan its time for nothing W7 measured."
-      what: "Whether a solid state device's shut pace can be loosened is measured beside the cell and beside heavier writes, and the default changed or kept with the user's decision."
-      details: "Filed 2026-12-27 by M40's exit, four rounds a side on M23's side cluster (`shoal-spike-scan/results/m40/exit-w7-B.md`, `exit-w7-C.md`, `exit-big-BC.md`): the cell's read p99 during a whole scan of Big was 1.02 of before at the defaults and with `device_time: 1s` and the link's quarter kept, its insert p99 1.06 and 1.04, none of the cell's figures disjoint; the whole scan beside it 24.8 s [24.3, 25.2] against 3.5 [3.4, 3.6]. The gate was shut for 0.997 of europa's Bulk takes beside the cell. With the link's quarter lifted too the cell's read p99 rose 1.37, so the link's quarter is what protected the cell here. One cluster, its scan mostly on europa's Optane; writes beside the scan and the 970 EVOs past their change of flush are untested."
-    acceptance:
-      - performance: { text: "The reference cell within W7's budget beside a whole scan of Big at a looser solid state shut pace, and the whole scan beside it at most half its time at the defaults (whole-scan-beside-cell-s)" }
-  - id: "X46"
-    title: "X46 A link's gate for a Bulk scan alone, priced"
-    optional: true
-    needs: ["M40"]
-    docs: ["../spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced"]
-    description:
-      why: "F177 takes F147's share of a link whatever competes, so at M40's exit each Zen1 member's part of a whole scan alone read 35 MiB a second over its 1 GbE link, against 131 unpaced."
-      what: "A link's gate for Bulk, unpaced while nothing above Bulk is sent on the link, is priced against F147's share, one and two members answering one client, and kept or rejected by its rule."
-      details: "Filed 2026-12-27 by the user's decision at M40's delivery: the link's quarter kept for M40, this spike after it (m40-exit.md's decisions). X43's leg 3 rejected a link's gate at 3.7 to 3.8 times the share's Standard p99 where two members answered one client; a scan alone was not its question. Method: X43's link leg at holds from milliseconds to a second, then M23's harness, Big alone and the cell beside a whole scan of Big, the gate against the share."
-    acceptance:
-      - feature: "The spike's predictions and the rule that would change the design are committed before any run"
-      - performance: "A Standard connection's p99 beside a Bulk stream under a link's gate, one member and two answering one client, against F147's share, and a Bulk scan alone's rate under the gate, by hold (link-gate-standard-p99-ratio)"
-      - feature: "spikes.md's X46 says Reported, and F177's page carries what it settled"
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done
@@ -3920,25 +3452,6 @@ nodes:
         status: met
       - unit: { text: "shoaladm's scrub follow and pools line say a served scrub was short of a holder, and how many placement groups, and leave it served", test: "shoaladm/src/cluster/actions.rs::a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so" }
         status: met
-  - id: "scrub-follow-asks-leader"
-    title: "A scrub follow reads through the leader a local answer names"
-    optional: true
-    needs: ["I491"]
-    docs: ["../../../appendix/todos.md#a-scrub-follow-reads-through-the-leader-a-local-answer-names"]
-    description:
-      why: "Since item 491 a `PoolStatus` answer from a member that does not lead the control group counts only its own groups, so a scrub followed through it names the leader but never reads done."
-      what: "`shoaladm`'s and `shoalctl`'s scrub follow, answered `local`, dials the leader the answer names and reads through it, as the stats tab does, so a follow through any member ends once the scrub is served."
-      details: "Left out of Resolved #491 on purpose, filed in `todos.md` (*A scrub follow reads through the leader a local answer names*). `leader_stats` in `shoaladm/src/cluster/stats.rs` is the shape: the caller's dial, the leader's client cached by its address."
-    acceptance:
-      - unit: "A follow answered `local` reads the scrub's end through the leader the answer names, and keeps the member's answer with a note when the leader cannot be reached"
-  - id: "lone-walk-overlay-since-i453"
-    title: "bounded_records' lone-row walk tests no overlay since item 453"
-    description:
-      why: "Since item 453 a standalone insert into an evicted partition reads it back whole, so `every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads`' two overlay cases walk a resident partition and no longer test a lone row under new rows or new over its archive."
-      what: "The walk's overlay cases write their rows blind, under a lock every `bounded_records.rs` test takes, and hold their pages to reading the archive, so the overlay path is tested again."
-      details: "Found by I481 (2026-12-15) with a probe of the page: 'an archived lone line under new lines' and 'a new lone line over the archive' read 0 archives, the partition resident (`resident 1`). Its siblings in `scan_edges.rs` (`an_overlaid_row_past_half_the_budget_is_served`) and `scan_pages.rs` (`a_row_past_half_the_budget_is_served_on_split_pages`) lost their overlay the same way and were fixed in I481 by arming `faults::blind_sorted_inserts`; both binaries serialize their tests (`turn()`). `bounded_records.rs` has no lock, and `blind_sorted_inserts` is process wide by table, so its fix needs one every test takes, or the case moved to a binary that has one."
-    acceptance:
-      - integration: { text: "The lone-row walk's two overlay cases read their partition's archive (a page's reads at least one) and hand out the lines a get reads, each lone line a piece of its own", test: "shoal/tests/bounded_records.rs::every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads" }
 ---
 # Found on the way, any time
 

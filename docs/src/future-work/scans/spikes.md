@@ -42,7 +42,7 @@ filesystem.
 | ✅ X19 | The edges, [reported](the-edges.md) | ~~Q36, and~~ What M24 and M26 must bound, and whether M24 splits a sorted partition across pages (Q36 settled without it on 2026-11-06, with the user) | X17 | ~~Days~~ Done 2026-11-07 |
 | ✅ X20 | ScyllaDB's scan path, at the source *(optional)*, [read and run](scylladb-scan-sources.md) | W3's readings | Nothing | ~~Days~~ Done 2026-10-29 |
 | ✅ X21 | Declared order, priced, [reported](declared-order-priced.md): rule 1 missed, rules 2 and 3 met | Q40, settled with the user 2026-11-19 | M25 | ~~A week~~ Done 2026-11-19 |
-| X22 | The ordered listing, two ways | Q41 | M27 | A week |
+| X22 | The ordered listing, two ways *(carried to the filesystem plan, 2026-12-28)* | Q41 | M27 | A week |
 | ✅ X37 | A tablet's records together, priced, [reported](tablet-records-together.md) | Q62 | X16 | ~~Days~~ Done 2026-10-30 |
 | ✅ X38 | Which copies a scan reads, two ways, [reported](copies-two-ways.md) | Q38's copy choice, by the user's decision of 2026-11-14 | M24 | ~~An afternoon to build, a day on the lab~~ Done 2026-11-14 |
 | ✅ X39 | The next cursor sent ahead, priced, [reported](cursor-sent-ahead.md): measured, not taken | Whether W4's later gain is kept, by the user's decision of 2026-11-15 | Items 386 and 388 | ~~A day to build, half a day on the lab~~ Done 2026-11-15 |
@@ -51,7 +51,7 @@ filesystem.
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
 | ✅ X43 | Latency levels, priced, [reported](latency-levels-priced.md): the latency ring built, a device's gate by kind, the link at F147's share | Q63 | Item 449 | ~~Two days to build, a day on the lab~~ Done 2026-12-25 |
 | ✅ X44 | Polled NVMe queues and the WAL apart, priced, [reported](host-settings-priced.md): polling measured, not worth taking; the WAL apart worth taking | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | ~~A day to build, six hours on the lab~~ Done 2026-11-27 |
-| X46 | A link's gate for a Bulk scan alone, priced *(optional)* | Whether a Bulk scan's link share opens where nothing competes, by the user's decision at M40's delivery (2026-12-27) | M40 | A day to build, half a day on the lab |
+| X46 | A link's gate for a Bulk scan alone, priced *(optional; carried to the filesystem plan, 2026-12-28)* | Whether a Bulk scan's link share opens where nothing competes, by the user's decision at M40's delivery (2026-12-27) | M40 | A day to build, half a day on the lab |
 
 ## The spikes
 
@@ -177,6 +177,9 @@ saturation clause added to the writes rule, both the user's. The simulation spre
 | **Cost** | A week |
 
 ### X22. The ordered listing, two ways
+
+**Carried to the filesystem plan** on 2026-12-28 with the user, with M28, in its *Later scan features*, after that
+plan's M32 and M39 ([the record](whats-left-todo.md#before-the-merge)).
 
 | Field | |
 | --- | --- |
@@ -375,6 +378,9 @@ Neither is a setting Shoal makes: one is a host's kernel option, and the other a
 | **Cost** | A day to build the harness, five to six hours on the lab |
 
 ### X46. A link's gate for a Bulk scan alone, priced
+
+**Carried to the filesystem plan** on 2026-12-28 with the user, in its scan optimizations by device, after that plan's
+M32 and M39 ([the record](whats-left-todo.md#before-the-merge)).
 
 **Filed 2026-12-27**, optional and after M40, by the user's decision at M40's delivery
 ([the record](m40-exit.md#decided-with-the-user-2026-12-27)). [M40's exit](m40-exit.md#big-alone) found each Zen1

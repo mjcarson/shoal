@@ -142,6 +142,12 @@ that one graph, so no two of them can disagree. [The whole plan, full width](who
 The full list of what each gate requires is on [the milestones page](milestones.md#the-gates-at-a-glance);
 the diagrams draw an arrow only where no longer path already implies it.
 
+**Wrapping up, since 2026-12-28.** Decided with the user before moving on to the filesystem plan: what ScanSupport
+must still fix before it merges is drawn in [Before the merge](#before-the-merge), beside M27's delivery. Everything
+else left open, the optimizations, the defects no gate needs and the later features, the ordered listing among them,
+was carried to the filesystem plan, after its gates; that section lists where each went. Each node keeps its number,
+its page and its history.
+
 ## Before the first gate
 
 ~~Everything in the first box can start now. The spikes after it wait on X16's baseline, which says
@@ -1185,7 +1191,8 @@ get's p99 beside Standard saturation 631 µs against a budget of 350. **M40 is d
 with the user ([the record](m40-exit.md#decided-with-the-user-2026-12-27)): row 3 recorded unmet, O253 and O254 left
 optional; F177's quarter of a link kept and X46 filed after it; O255 and item 548 after delivery; and item 549's cause
 isolated first (`i549-cause`): a rebuild's own I/O at its unpaced rate, on a volume whose gate sees too few Standard
-I/Os to shut, delivered with as filed.
+I/Os to shut, delivered with as filed. Since 2026-12-28 items 548 and 549 are fixed [before the merge](#before-the-merge), and
+O253, O254, O255 and X46 are carried to the filesystem plan's scan optimizations.
 
 ```reef
 focus = "latency-levels"
@@ -1194,13 +1201,52 @@ direction = "LR"
 page = "whole-plan.md"
 ```
 
+## Before the merge
+
+Drawn on 2026-12-28 with the user, to wrap the scans plan up before the filesystem plan without losing its open work.
+What stays is what ScanSupport should not merge without, so scans and its latency levels ship mostly ready for
+production: every High and Medium defect of scans and levels, and the small fixes to levels' grants and wire. With
+M27's delivery, which waits on the user's decisions on [its exit run again](m27-exit-again.md#before-m27-is-delivered),
+it is all the work left in this plan.
+
+- **Rows and types**: [item 506](../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs) (a delete of an archived row comes back after a restart on XFS) and [item 503](../../appendix/known-issues.md#503-a-standalone-node-never-judges-the-row-types-its-archives-were-written-as) (a standalone node never judges the row types its archives were written as).
+- **A cluster**: [item 494](../../appendix/known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls) (a restarted member handed its leads while it still applies), [item 502](../../appendix/known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence) (a full mailbox drops a map install),
+  [item 548](../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served) (an empty pool's scrub is never served) and [item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times) (a rebuild halves the gets beside it), whose fix
+  is tried first as a gate kept by the drive under a volume.
+- **Levels**: [Q67](contract.md#questions-to-answer) and [item 537](../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit) (Standard on a kind whose default is Bulk),
+  [item 538](../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake) (Critical judged once, at the handshake), [item 540](../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence) (a held-out `critical` dropped in silence),
+  [item 541](../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling) (a root of unknown media gated as solid state), [item 547](../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued) (a standalone Critical write answered last)
+  and [item 509](../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none) (a byte past the three levels read as a level).
+
+```reef
+focus = "scans-finish"
+direction = "LR"
+page = "whole-plan.md"
+```
+
+**Carried to the filesystem plan** on 2026-12-28, each node whole with its criteria, comments and history, in three
+groups that wait on that plan's M32 and M39:
+
+| Group there | What it holds |
+| --- | --- |
+| *Scan fixes, after the filesystem* | By levels: items 525, 539, 542, 543 and 545. On Zen1: items 495, 498, 499 and 500. In a cluster: items 497, 508 and 510, and a scrub follow read through the leader. Accounting: items 505 and 544. Tests: item 432's cause, items 501 and 507, and the lone-row walk's overlay |
+| *Scan optimizations, after the filesystem* (optional) | By levels: O242 to O245, O253 and O254. Devices: O171, O250 to O252, O255 and X46. Walks: O235 to O237, O241 and O247 to O249. Memory: O238 to O240 and O246 |
+| *Later scan features* | X22 and M28, the ordered listing; a scan coordinated by a node; YCSB's workload E and a node's scan figures a device at a time, the old *Optional, any time* |
+
+A plan's needs stay inside it, so the arrows that crossed were dropped and each recorded in its node's details, every
+one to finished work here: what O171, O238, O240, O243, O252, O253, X46, X22, M28, item 432's cause and the scrub
+follow needed or helped, and item 549's help to O252. *After M25* holds nothing since its scan coordinated by a node
+went.
+
 ## The work beside the gates
 
 None of this is needed by a gate. ~~Every piece of it is planned~~ Every piece of it but the optional
 boxes and what was found on the way is planned, decided with the user on 2026-10-31: each sits after the gate whose work it builds on and where it can first be measured, or
 feeds the gate that lands it ([the milestones page](milestones.md#beside-the-gates) says why each sits
 where it does). The gates are the ones above, ~~drawn left to right~~ their steps closed here and the groups
-beside them open.
+beside them open. Since 2026-12-28 what was open here is [before the merge](#before-the-merge) or carried to the
+filesystem plan, so these groups hold what was done, and what follows records when each piece was found and how it
+closed.
 
 ```reef
 root = "scans-plan"
@@ -1555,7 +1601,8 @@ filed before W1 was written and fixed the same day: one bucket a node. The rest 
 
 ## The whole plan
 
-Every piece of work above in one diagram, from the contract to the ordered listing: W1's rows,
+Every piece of work above in one diagram, from the contract to ~~the ordered listing~~ M27 and the work before the
+merge, the ordered listing carried to the filesystem plan on 2026-12-28: W1's rows,
 including the optional ones its own page lists, every spike, every question a gate is closed by, each
 gate, M23's steps and its exit, M24's steps and its exit, [W42](scan-speed.md#the-order)'s levers, the work beside the gates,
 the steps the *After M24* box is built in, M25's steps and its exit, and everything found on the way. W1's optional counters of walks are F123, M23's first step, and its
@@ -1574,7 +1621,7 @@ page = "whole-plan.md"
 M23's steps are drawn by what each needed, not by the order they were committed in: F123's counters
 needed nothing of the others, and the pace in device time needed the reads in runs it paces. A gate's
 questions are its "closed before it" on [the milestones page](milestones.md#the-gates); ~~X21 and X22
-close Q40 and Q41~~ X21 closed Q40 with the user (2026-11-19) and X22 closes Q41, and ~~Q37 is asked again with scan work on executors of its own~~ X42 asked Q37 again and settled it on the shards (2026-11-18). ~~The parts' diagrams
+close Q40 and Q41~~ X21 closed Q40 with the user (2026-11-19) and X22, carried to the filesystem plan with M28 on 2026-12-28, closes Q41 there, and ~~Q37 is asked again with scan work on executors of its own~~ X42 asked Q37 again and settled it on the shards (2026-11-18). ~~The parts' diagrams
 above stay beside this one and say the same thing; a change to a box is made on both.~~ The parts' diagrams
 above are views of the same nodes as this one, so they cannot say different things. M25's three reviews are
 groups of their own here, as M25's diagram drew them, where this diagram once drew their items in a line.

@@ -35,14 +35,6 @@ nodes:
     description:
       why: "Every shard's glommio blocking thread ran on the first shard's cpu, so that shard was preempted by all five shards' renames, removes and other file work."
       what: "Built with F139: each shard's blocking thread goes where its io_uring workers go, too small to measure apart, and an opt-in with them, since `own` stays the default."
-  - id: "O171"
-    title: "O171 Syncs from fewer cpus, fewer queues"
-    optional: true
-    helps: ["O147"]
-    docs: ["../../../appendix/optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues"]
-    description:
-      why: "With five shards' io_uring workers on two cpus every WAL sync went through two of a 970 EVO's hardware queues, and a Zen1 node's WAL batch took 16.5 ms where it took 12.0."
-      what: "Once a remedy is chosen with the user, a node's syncs keep enough of its drive's queues with the workers off the shards' cpus, so O147's move can be weighed as a default again."
   - id: "F170"
     title: "F170 A table arm offered at a rate"
     status: done

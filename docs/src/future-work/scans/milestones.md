@@ -519,6 +519,9 @@ planned and not yet built.
 continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listing-a-later-gate)).
 **Acceptance** and **evidence** are set at its gate.
 
+**Carried to the filesystem plan** on 2026-12-28 with the user, with X22, in its *Later scan features*, after that
+plan's M32 and M39 ([the record](whats-left-todo.md#before-the-merge)), so it no longer holds ScanSupport's merge.
+
 ### M40. Latency levels a request names
 
 **Delivered** (2026-12-28), as [F173](../../features/latency-levels-on-the-wire.md) to
@@ -570,7 +573,9 @@ Standard saturation was 631 µs against 250 alone, its budget 350
 ([O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)); a failed
 device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. ~~M40 is delivered once the user has
 decided the record's questions.~~ It was delivered on the user's decisions
-([the record](m40-exit.md#decided-with-the-user-2026-12-27)).
+([the record](m40-exit.md#decided-with-the-user-2026-12-27)). Since 2026-12-28 items 548 and 549 are fixed
+[before the merge](whats-left-todo.md#before-the-merge), and O253, O254, O255 and X46 are carried to the filesystem
+plan's scan optimizations.
 
 ## Beside the gates
 
@@ -580,7 +585,10 @@ None of these is needed by a gate, and each could be added later without changin
 reported, each where it costs least or can first be measured, which
 [the work beside the gates](whats-left-todo.md#the-work-beside-the-gates) draws. ~~O144 and O145, added
 after M23's exit, are optional and not planned.~~ O144 and O145, added after M23's exit, are optional, and
-were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, optional* box.
+were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, optional* box. **Since 2026-12-28**
+what was still open of it, O171, a scan coordinated by a node, YCSB's workload E and a node's scan figures a device at
+a time, is carried to the filesystem plan, after its gates, as decided with the user while wrapping this plan up
+([the record](whats-left-todo.md#before-the-merge)).
 
 **After M23**, on the rebuilt walk:
 

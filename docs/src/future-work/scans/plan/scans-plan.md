@@ -308,20 +308,6 @@ nodes:
     description:
       why: "A scan's order across tablets is unspecified, so nothing reads a range of keys, keys in order, or every partition under a prefix of a key of several fields."
       what: "Once delivered, a schema declares an order with `place`, `order`, `cover` and a `spread`, each tablet keeps an order index at apply and compaction, and ordered scans hand its partitions out in order."
-  - id: "X22"
-    title: "X22 The ordered listing, two ways"
-    needs: ["M27"]
-    docs: ["../spikes.md#x22-the-ordered-listing-two-ways"]
-    description:
-      why: "M28 waits on Q41: an ordered `ObjectMeta` on W8's index for new buckets, or Q32's pending-then-complete index beside today's layout, and neither's cost to a put or its behaviour under faults is known."
-      what: "Once run, both ways are built as spikes on the lab, their put, delete and listing figures taken and their orphans after crashes counted, and Q41 says which M28 builds."
-  - id: "M28"
-    title: "M28 The ordered listing"
-    needs: ["M26", "X22"]
-    docs: ["../milestones.md#m28-the-ordered-listing"]
-    description:
-      why: "The first listing is unordered, so a bucket cannot be listed as S3 lists one: in path order, with a prefix, a delimiter and a continuation."
-      what: "Once delivered, a bucket lists in the byte order of its paths, with a prefix, a delimiter's common prefixes and a continuation, on the layout X22 chose."
 ---
 # The scans plan
 
