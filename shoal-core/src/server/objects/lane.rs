@@ -40,11 +40,18 @@
 //! Standard request names none, so every request a build before levels sends or reads is written
 //! byte for byte as before. The link's queue and a served lane's room stay in the order requests came
 //! ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md)).
+//!
+//! **A lane dials by the newest map the node installed.** The node keeps it in a [`NewestMap`]
+//! every executor shares, and an executor's lanes take it from there before each dial and each
+//! reading of the activated wire. The message that tells an executor of a new map is only a wake,
+//! so a full mailbox that drops one loses no map
+//! ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md)).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use futures::io::{ReadHalf, WriteHalf};
@@ -287,6 +294,54 @@ fn named(level: LatencyLevel) -> Option<LatencyLevel> {
     (level != LatencyLevel::default_of(RequestKind::Object)).then_some(level)
 }
 
+/// The newest map the node installed, kept where every object executor's lanes read it before they
+/// dial, so no map is lost to a mailbox too full to take the wake that tells of it
+/// ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+#[derive(Default)]
+pub struct NewestMap {
+    /// How many maps were kept, which lanes compare with the count they last read without the lock
+    kept: AtomicU64,
+    /// The newest map kept
+    map: Mutex<Arc<TabletMap>>,
+}
+
+impl NewestMap {
+    /// Keep a map unless it is older than the one kept: whether it was kept
+    ///
+    /// A map at the version kept is kept again, as a lane's own install takes one.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map the node installed
+    pub fn keep(&self, map: &Arc<TabletMap>) -> bool {
+        // the map kept, held while it is replaced, so of two installs at once the newer stays
+        let mut held = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        // a map older than the one kept is old news
+        if map.version < held.version {
+            return false;
+        }
+        *held = map.clone();
+        // counted under the lock, so a count read beside the map is the one it was kept at; the
+        // lock orders the map itself, so the count needs no ordering of its own
+        self.kept.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// How many maps were kept, read without the lock
+    #[must_use]
+    pub fn kept(&self) -> u64 {
+        self.kept.load(Ordering::Relaxed)
+    }
+
+    /// The newest map kept, and how many maps had been kept when it was
+    #[must_use]
+    pub fn get(&self) -> (u64, Arc<TabletMap>) {
+        // both read under the lock, so the count is the one its map was kept at
+        let held = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.kept.load(Ordering::Relaxed), held.clone())
+    }
+}
+
 /// What one object executor keeps for its lanes
 pub struct Lanes {
     /// How to dial, on a cluster node
@@ -295,6 +350,10 @@ pub struct Lanes {
     local: Option<Rc<RefCell<Local>>>,
     /// The map the node last installed: members' addresses and the activated wire
     map: RefCell<Arc<TabletMap>>,
+    /// Where the node keeps the newest map it installed, which `map` is refreshed from (item 502)
+    newest: Arc<NewestMap>,
+    /// How many maps `newest` had kept when `map` was last refreshed from it
+    seen: Cell<u64>,
     /// The links this executor dialled, by holder
     links: RefCell<HashMap<Holder, Rc<ChunkLink>>>,
     /// The streams of whole chunks this executor is writing, shared with its mailbox
@@ -317,6 +376,7 @@ impl Lanes {
     /// # Arguments
     ///
     /// * `plan` - How to dial, on a cluster node
+    /// * `newest` - Where the node keeps the newest map it installed, shared by every executor (item 502)
     /// * `streams` - The executor's streams of whole chunks
     /// * `budget` - The executor's budget
     /// * `inflight` - What the executor's lanes have in flight, read without it (F108)
@@ -324,6 +384,7 @@ impl Lanes {
     #[must_use]
     pub fn start(
         plan: Option<LanePlan>,
+        newest: Arc<NewestMap>,
         streams: Streams,
         budget: Arc<Budget>,
         inflight: Arc<InFlight>,
@@ -337,6 +398,8 @@ impl Lanes {
             plan,
             local,
             map: RefCell::new(Arc::new(TabletMap::default())),
+            newest,
+            seen: Cell::new(0),
             links: RefCell::new(HashMap::new()),
             streams,
             budget,
@@ -381,7 +444,26 @@ impl Lanes {
     #[must_use]
     pub fn classed(&self) -> bool {
         // a node of no cluster has no plan to dial by, and no activation to wait for
-        self.plan.is_none() || self.map.borrow().activated_wire >= crate::shared::protocol::CLASS_WIRE_VERSION
+        if self.plan.is_none() {
+            return true;
+        }
+        // the newest map the node kept, so an activation whose wake was dropped still counts (item 502)
+        self.refresh();
+        self.map.borrow().activated_wire >= crate::shared::protocol::CLASS_WIRE_VERSION
+    }
+
+    /// Take the newest map the node kept, if it kept one since these lanes last read it, so a map
+    /// whose wake a full mailbox dropped is read before the next dial
+    /// ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+    pub fn refresh(&self) {
+        // nothing kept since the last read, which costs one load of a count
+        if self.newest.kept() == self.seen.get() {
+            return;
+        }
+        // the newest map and the count it was kept at, taken as a lane's own install
+        let (kept, map) = self.newest.get();
+        self.seen.set(kept);
+        self.install(map);
     }
 
     /// Take a map the node installed: the members a link dials, and the activated wire
@@ -389,7 +471,7 @@ impl Lanes {
     /// # Arguments
     ///
     /// * `map` - The map
-    pub fn install(&self, map: Arc<TabletMap>) {
+    fn install(&self, map: Arc<TabletMap>) {
         // a map older than the one held is old news
         if map.version < self.map.borrow().version {
             return;
@@ -436,6 +518,8 @@ impl Lanes {
             code: StoreCode::Unavailable,
             message,
         };
+        // the newest map the node kept, though the wake that told of it was dropped (item 502)
+        self.refresh();
         let map = self.map.borrow().clone();
         // a lane is dialled only once every member speaks the version that serves one
         if map.activated_wire < OBJECT_WIRE_VERSION {

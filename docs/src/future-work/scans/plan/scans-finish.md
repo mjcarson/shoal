@@ -47,13 +47,15 @@ nodes:
         status: met
   - id: "I502"
     title: "Item 502: an object executor's full mailbox drops a map install in silence"
-    docs: ["../../../appendix/known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence"]
+    status: done
+    docs: ["../../../appendix/resolved/map-kept-past-a-full-mailbox.md"]
     description:
       why: "`ObjectStore::install_map` hands each object executor the node's new map with a `let _ = try_send` on its `kanal::bounded(4096)` mailbox, so a full mailbox drops the install and the executor's lanes dial members by the map before it until another is installed."
       what: "An object executor comes to hold the newest map the node installed, whether or not its mailbox had room when it was installed."
-      details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels, as item 502 in `docs/src/appendix/known-issues.md`.\n\nEstablished by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again."
+      details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels, as item 502 in `docs/src/appendix/known-issues.md`.\n\nEstablished by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again.\n\nFixed 2026-12-28 (Resolved #502, docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md), by the first direction. `NewestMap` (`objects/lane.rs`) keeps the newest map the node installed behind a mutex, with a count of the maps kept, and refuses only an older map. `install_map` keeps the map there, then wakes each executor with `Message::NewMap`, judging each send (`Ok(false)` is a full mailbox, whose lanes read the map before their next dial). `Lanes::refresh` takes the newest map whenever the count has moved, on the wake and before every read of the map, in `send` and `classed`. `yield_caches`'s `ShrinkCache` send is judged explicitly, its behaviour unchanged. Reproduced first: with one executor held by a blocking job and its mailbox filled (4,097 messages, since kanal hands one send straight to a waiting receiver), a map installed then was dropped and a request for the slice it named was refused `Unavailable`. It passes since. `shoal-core`'s lib suite: 1,037 passed, 3 ignored. Decided with the user: no lab A/B for the one Relaxed load it adds beside an Arc clone."
     acceptance:
-      - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
+      - unit: { text: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains", test: "shoal-core/src/server/objects/lane/tests.rs::a_map_installed_while_an_executors_mailbox_is_full_is_the_one_it_dials_by" }
+        status: met
   - id: "I548"
     title: "Item 548: a scrub asked of a pool with nothing placed is never called served"
     status: done

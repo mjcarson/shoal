@@ -366,6 +366,125 @@ fn a_chunk_crosses_the_object_lane_to_its_slices_owner() {
     store_b.stop();
 }
 
+/// A map installed while an object executor's mailbox is full is the map its lanes dial by once the
+/// mailbox drains, though the message that told the executor of it was dropped
+/// ([item 502](../../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+#[test]
+fn a_map_installed_while_an_executors_mailbox_is_full_is_the_one_it_dials_by() {
+    let cluster = ClusterId::mint();
+    let (a, b) = (NodeId::mint(), NodeId::mint());
+    let (slice_a, slice_b) = (SliceId::mint(), SliceId::mint());
+    let (root_a, root_b) = (dir(), dir());
+    // B listens, and once told the map accepts one object lane and hands it to its store
+    let store_b = store(root_b.path(), b, slice_b, None);
+    let (acceptor, at, map_tx) = accept_one(store_b.clone(), local(b, cluster), slice_b);
+    // the newer map names B where it listens
+    let newer = Arc::new(TabletMap {
+        version: 2,
+        ..map(cluster, a, b, at)
+    });
+    map_tx.send(newer.clone()).expect("the acceptor waits");
+    // A's first map names no B, so no lane by it reaches B's slice
+    let mut first = map(cluster, a, b, at);
+    first.members.remove(&b);
+    let store_a = store(
+        root_a.path(),
+        a,
+        slice_a,
+        Some(LanePlan {
+            local: local(a, cluster),
+            dial: std::collections::BTreeMap::new(),
+            tls: PeerTlsHolder::build(None).expect("plaintext"),
+            transport: Transport::default(),
+        }),
+    );
+    store_a.install_map(&Arc::new(first));
+    // A's one executor held by a job that blocks its thread, so nothing drains its mailbox
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    store_a
+        .run(Box::new(move |_| {
+            Box::pin(async move {
+                held_tx.send(()).expect("the test waits");
+                // the executor's thread blocked on purpose, until the test lets it go
+                let _ = release_rx.recv();
+            })
+        }))
+        .expect("the job is handed over");
+    held_rx.recv().expect("the executor is held");
+    // its mailbox filled until it takes no more, and the newer map installed then
+    let filled = store_a.fill_mailboxes();
+    assert!(filled > 0, "the held executor's mailbox took nothing");
+    store_a.install_map(&newer);
+    // the executor let go, so its mailbox drains
+    release_tx.send(()).expect("the job waits");
+    let holder = Holder { node: b, slice: slice_b };
+    let chunk = ChunkId {
+        consumer: 1,
+        pg: PlacementGroup { tablet: 1, sub: 0 },
+        object: 502,
+        stripe: 0,
+        position: 1,
+    };
+    futures::executor::block_on(async {
+        // a request for B's slice dials B by the newer map, and B's slice answers it
+        let held = store_a
+            .ask_holder(
+                holder,
+                ChunkRequest::Confirm {
+                    chunk,
+                    labels: vec![Label { sequence: 0, tag: 1 }],
+                },
+            )
+            .await;
+        assert!(
+            matches!(held, ChunkReply::Held { .. }),
+            "A's lanes dialled by the map before the one installed while {filled} messages filled its mailbox: {held:?}"
+        );
+        // one lane dialled and served, its one request answered on B
+        let (sent, served) = (store_a.lane_figures().await, store_b.lane_figures().await);
+        assert_eq!((sent.links, sent.sent), (1, 1));
+        assert_eq!((served.adopted, served.served), (1, 1));
+    });
+    acceptor.join().expect("the acceptor ran");
+    store_a.stop();
+    store_b.stop();
+}
+
+/// The newest map a node keeps for its executors' lanes is never replaced by an older one, and a map
+/// at the version kept is kept again, as a lane's own install takes one
+/// ([item 502](../../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+#[test]
+fn the_newest_map_keeps_only_a_map_as_new_or_newer() {
+    let newest = super::NewestMap::default();
+    let at: SocketAddr = "127.0.0.1:9".parse().expect("an address");
+    let cluster = ClusterId::mint();
+    let (a, b) = (NodeId::mint(), NodeId::mint());
+    // nothing kept yet: the empty map, counted at none
+    assert_eq!(newest.kept(), 0);
+    assert_eq!(newest.get().1.version, 0);
+    // a map at version 2 kept, and counted
+    let second = Arc::new(TabletMap {
+        version: 2,
+        ..map(cluster, a, b, at)
+    });
+    assert!(newest.keep(&second), "a newer map was refused");
+    assert_eq!(newest.kept(), 1);
+    // one at version 1 after it is old news, and moves nothing
+    let first = Arc::new(map(cluster, a, b, at));
+    assert!(!newest.keep(&first), "an older map replaced a newer one");
+    assert_eq!(newest.kept(), 1);
+    assert_eq!(newest.get(), (1, second.clone()));
+    // one at version 2 again is kept again, and counted
+    let again = Arc::new(TabletMap {
+        activated_wire: CLASS_WIRE_VERSION,
+        ..(*second).clone()
+    });
+    assert!(newest.keep(&again), "a map at the version kept was refused");
+    let (kept, held) = newest.get();
+    assert_eq!((kept, held.activated_wire), (2, CLASS_WIRE_VERSION));
+}
+
 /// A lane whose queue is at its bound holds its sender until the holder takes the bytes ahead of
 /// it, rather than refusing a request a live holder would have taken
 /// ([Resolved #238](../../../../../docs/src/appendix/resolved/object-lane-backpressure.md))
@@ -460,6 +579,7 @@ fn a_cluster_node_sizes_files_by_class_only_past_wire_16() {
             // a node of no cluster has no plan to dial by, and sizes by class from its start
             let alone = super::Lanes::start(
                 None,
+                Default::default(),
                 Streams::default(),
                 Budget::new(1 << 20),
                 Default::default(),
@@ -476,6 +596,7 @@ fn a_cluster_node_sizes_files_by_class_only_past_wire_16() {
             };
             let lanes = super::Lanes::start(
                 Some(plan),
+                Default::default(),
                 Streams::default(),
                 Budget::new(1 << 20),
                 Default::default(),

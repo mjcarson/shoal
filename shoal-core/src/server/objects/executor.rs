@@ -49,7 +49,7 @@ use tracing::{event, Level};
 use super::budget::{Budget, Permit, DRAW_WAIT};
 use super::cpus::ObjectCpu;
 use super::inflight::InFlight;
-use super::lane::{self, LaneFigures, LanePlan, Lanes};
+use super::lane::{self, LaneFigures, LanePlan, Lanes, NewestMap};
 use super::serve::{self, Streams};
 use super::store::cache::{CacheFigures, CacheReport, UnitCache};
 use super::store::{ChunkId, ReadAnswer, Slice, SliceOptions, StageUnits, StageWhole, StoreError};
@@ -256,8 +256,10 @@ enum Message {
     },
     /// An object lane a shard accepted for a slice this executor owns
     Adopt(HandedLane),
-    /// The map the node installed, which the lanes dial members by
-    Map(Arc<TabletMap>),
+    /// A wake: the node kept a newer map in its [`NewestMap`], which the lanes dial members by. One a
+    /// full mailbox drops loses nothing, since the lanes read the newest map before they next dial
+    /// ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+    NewMap,
     /// What this executor's lanes have done
     Figures(kanal::Sender<LaneFigures>),
     /// Give the cache's units back down to its bound, which a node past its memory lowered (F107)
@@ -292,6 +294,8 @@ struct Inner {
     node: NodeId,
     /// Each executor's mailbox
     senders: Vec<kanal::Sender<Message>>,
+    /// The newest map the node installed, which every executor's lanes read before they dial (item 502)
+    newest: Arc<NewestMap>,
     /// The executor the next job runs on, dealt round
     next_job: AtomicUsize,
     /// The executors a job and a request for another node's slice are dealt over: every one that
@@ -903,6 +907,7 @@ fn take_piece(
 /// * `opened` - Where it says its slices are open
 /// * `store` - The handle its jobs run with, set once every executor started
 /// * `lanes` - How it dials an object lane, on a cluster node
+/// * `newest` - The newest map the node installed, which its lanes dial by (item 502)
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     index: usize,
@@ -914,6 +919,7 @@ async fn serve(
     opened: std::sync::mpsc::Sender<()>,
     store: Arc<OnceLock<ObjectStore>>,
     lanes: Option<LanePlan>,
+    newest: Arc<NewestMap>,
 ) {
     let executor = glommio::executor();
     // four queues, each with a goal, so every step's yield is taken
@@ -976,6 +982,7 @@ async fn serve(
     // the object lanes it dials and the ones it is handed to serve (F86), each request served at its level (F179)
     let lanes = Lanes::start(
         lanes,
+        newest,
         streams.clone(),
         budget.clone(),
         inflight,
@@ -1027,8 +1034,9 @@ async fn serve(
                 lanes.adopt(handed, slice);
                 continue;
             }
-            Message::Map(map) => {
-                lanes.install(map);
+            // a newer map kept, taken now so an idle executor's links hello with it at once (item 502)
+            Message::NewMap => {
+                lanes.refresh();
                 continue;
             }
             Message::Figures(reply) => {
@@ -1325,6 +1333,8 @@ impl ObjectStore {
         let codec = Arc::new(super::codec::Counters::default());
         // the handle every executor runs its jobs with, set once they have all started
         let handle_cell: Arc<OnceLock<ObjectStore>> = Arc::new(OnceLock::new());
+        // the newest map the node installed, where every executor's lanes read it (item 502)
+        let newest = Arc::new(NewestMap::default());
         for (index, (place, mine)) in plan.cpus.iter().zip(owned).enumerate() {
             let (sender, receiver) = kanal::bounded(4096);
             let budget = Budget::new(each);
@@ -1340,6 +1350,7 @@ impl ObjectStore {
             let opened = opened.clone();
             let cell = handle_cell.clone();
             let lanes = plan.lanes.clone();
+            let newest_map = newest.clone();
             let counters = codec.clone();
             // its blocking thread, where every rename and unlink goes, on the cpu chosen for it
             let blocking = glommio::CpuSet::online()?.filter(|location| location.cpu == place.blocking);
@@ -1352,7 +1363,7 @@ impl ObjectStore {
                     // this thread's calls of the code count as this node's
                     super::codec::install(counters);
                     serve(
-                        index, mine, budget, cache, flight, receiver, opened, cell, lanes,
+                        index, mine, budget, cache, flight, receiver, opened, cell, lanes, newest_map,
                     )
                 })?;
             threads.push(handle);
@@ -1387,6 +1398,7 @@ impl ObjectStore {
             inner: Arc::new(Inner {
                 node: plan.node,
                 senders,
+                newest,
                 next_job: AtomicUsize::new(0),
                 workers,
                 owners,
@@ -1652,13 +1664,45 @@ impl ObjectStore {
 
     /// Hand every executor the map the node installed, which its lanes dial members by
     ///
+    /// The map is kept where every executor's lanes read it before they dial, and each executor is
+    /// only woken to read it, so a mailbox too full to take the wake loses no map
+    /// ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md)). A map
+    /// older than the one kept is ignored.
+    ///
     /// # Arguments
     ///
     /// * `map` - The map
     pub fn install_map(&self, map: &Arc<TabletMap>) {
-        for sender in &self.inner.senders {
-            let _ = sender.try_send(Message::Map(map.clone()));
+        // kept where the lanes read it, unless an install that came first was newer
+        if !self.inner.newest.keep(map) {
+            return;
         }
+        // and every executor woken to read it now
+        for sender in &self.inner.senders {
+            match sender.try_send(Message::NewMap) {
+                // woken: it reads the map when it takes the wake
+                Ok(true) => {}
+                // its mailbox full, the wake dropped: its lanes read the map before their next dial
+                Ok(false) => {}
+                // stopped: it dials nothing again
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Fill every executor's mailbox with messages that change nothing until each takes no more, for
+    /// a test: how many it took
+    /// ([item 502](../../../../docs/src/appendix/resolved/map-kept-past-a-full-mailbox.md))
+    #[cfg(test)]
+    pub(crate) fn fill_mailboxes(&self) -> usize {
+        let mut sent = 0;
+        for sender in &self.inner.senders {
+            // a cache's shrink, which gives nothing back with its bound unmoved, until one is dropped
+            while let Ok(true) = sender.try_send(Message::ShrinkCache) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// What every executor's lanes have done, added together
@@ -2047,7 +2091,15 @@ impl ObjectStore {
             figures.limit.fetch_min(bound, Ordering::Relaxed);
             // and its executor told to give back what is past it now
             if let Some(sender) = self.inner.senders.get(executor) {
-                let _ = sender.try_send(Message::ShrinkCache);
+                match sender.try_send(Message::ShrinkCache) {
+                    // told: it gives back what is past its bound when it takes the message
+                    Ok(true) => {}
+                    // its mailbox full, the message dropped: the bound is the atomic lowered above,
+                    // which the cache's next insert holds it to, so only the hurry is lost (item 502)
+                    Ok(false) => {}
+                    // stopped: its cache went with it
+                    Err(_) => {}
+                }
             }
         }
         true

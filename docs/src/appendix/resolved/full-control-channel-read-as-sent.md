@@ -114,10 +114,11 @@ blocking `send`s to the control thread (`ControlHandle::ask` and `admin`, `Admin
 
 ## Still open
 
-- **An object executor's full mailbox drops a map install** in silence (`ObjectStore::install_map`'s `let _ =
-  try_send` on its `kanal::bounded(4096)`), found reading the unjudged sends for this fix:
-  [item 502](../known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence). Its
-  `ShrinkCache` is the same shape and harmless, since the limit it acts on is an atomic set beside it.
+- ~~**An object executor's full mailbox drops a map install** in silence (`ObjectStore::install_map`'s `let _ =
+  try_send` on its `kanal::bounded(4096)`), found reading the unjudged sends for this fix~~: fixed by
+  [Resolved #502](map-kept-past-a-full-mailbox.md), the newest map kept where the lanes read it and the message only a
+  wake. Its `ShrinkCache` is the same shape and harmless, since the limit it acts on is an atomic set beside it, and is
+  judged explicitly since.
 - **No figure counts busy refusals**: a report not taken is logged at DEBUG, a scrub or a stalled copy's ask at WARN.
 
 ## Tests
@@ -138,4 +139,5 @@ blocking `send`s to the control thread (`ControlHandle::ask` and `admin`, `Admin
 - [Resolved #322](archive-refusals-retried.md), a backup's refusals for now, which a control thread gone still is.
 - [Resolved #469](stalled-copies-asked-in-turn.md), how a stalled copy's repair is asked.
 - [F44](../../features/repair.md), the drivers' proposals.
-- [Item 502](../known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence), what it leaves.
+- [Resolved #502](map-kept-past-a-full-mailbox.md), what it left: an object executor's map install, since kept past a
+  full mailbox.
