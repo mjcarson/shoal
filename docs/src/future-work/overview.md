@@ -195,9 +195,9 @@ requirements from R19, contract properties from P20, questions from Q33, spikes 
 from M22 were Scans'; from R27, P27, Q43, X23 and M29 Block volumes'; from R34, P36, Q53, X31 and M35 A
 network filesystem's; Scans then took Q62 and X37, X38 on 2026-11-14, X39 to X41 on 2026-11-15, X42 on 2026-11-18, and Q63, X43 and M40
 on 2026-11-22, and X44 on 2026-11-27; the `shoalctl` plan, drawn in reef, Q64, Q65 and X45 on 2026-12-22; the
-filesystem plan, drawn in reef, Q66; Scans ~~Q64 again on 2026-12-27, in M40's review, so two questions bear that
+filesystem plan, drawn in reef, Q66, and M41 on 2026-12-28; Scans ~~Q64 again on 2026-12-27, in M40's review, so two questions bear that
 number~~ Q67 on 2026-12-27, in M40's review (filed as Q64 and renumbered on 2026-12-28), and X46 the same day; and the
-next are R42, P45, ~~Q62, X37~~ ~~Q63~~ ~~Q64~~ ~~Q65~~ ~~Q66~~ ~~Q67~~ Q68, ~~X38~~ ~~X39~~ ~~X42~~ ~~X44~~ ~~X45~~ ~~X46~~ X47 and ~~M40~~ M41. When a plan's work ships, `F` pages say
+next are R42, P45, ~~Q62, X37~~ ~~Q63~~ ~~Q64~~ ~~Q65~~ ~~Q66~~ ~~Q67~~ Q68, ~~X38~~ ~~X39~~ ~~X42~~ ~~X44~~ ~~X45~~ ~~X46~~ X47 and ~~M40~~ ~~M41~~ M42. When a plan's work ships, `F` pages say
 what was built and what it cost, and the `W` pages stay the design record, as the object storage part's
 `S` pages did.
 

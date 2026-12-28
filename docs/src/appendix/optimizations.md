@@ -2,7 +2,8 @@
 
 Work that would make Shoal faster, indexed the same way as [Known Issues](known-issues.md): each
 entry names what the code does, where, and why it costs. Item numbers are prefixed `O` and are
-never reused.
+never reused. O256 to O258 are taken since 2026-12-28 by ShoalCtlImprovements' O243 to O245, renumbered in
+reef since O243 to O245 here are other work, so the next free is O259.
 
 ~~**None of these are measured.** They come from reading the source, and they are ordered by the
 size of the argument for them, not by observed benefit. Anything here should be confirmed against
