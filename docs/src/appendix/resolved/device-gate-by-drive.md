@@ -12,7 +12,9 @@ rate before the failure and their p99 2.79 times; with every gate shut (`levels.
 with the rebuild held to 16 MiB a second (`recovery_ceiling`) at 0.803 and 1.57.
 
 The figure that named where it ran unpaced was titan's: its Bulk gate was open for 0.986 of the rebuild's takes at the
-defaults (shut for 0.014), while hyperion's was shut for 0.57 and europa's for 0.84.
+defaults (shut for 0.014), while hyperion's was shut for 0.57 and europa's for 0.84. **What this page fixes is that
+gate's keying, a defect of its own; the gets' cost beside a rebuild it did not move** (*On the lab*, below), and that
+stays item 549's on [Known Issues](../known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times).
 
 ## Cause
 
@@ -24,9 +26,11 @@ Standard or Critical I/O counted on that same pace.
 Titan and hyperion each have one 970 EVO, `nvme0n1`, split by LVM into `/` (`dm-0`, 252:0, where the tables' roots
 are), `/xfs` (`dm-1`, 252:1, the first pool device) and `/xfs2` (`dm-2`, 252:2, the second). A failed device's copies
 move by host, so the copies on titan's failed pool device were rewritten to `/xfs2`, 5.45 GiB. `/xfs2`'s pace saw
-almost no Standard I/O of its own, since the gets' reads and the WAL's syncs were counted on `/`'s pace and `/xfs`'s,
-so its gate stayed open and the rebuild's writes went unpaced, up to the solid state recovery ceiling of 256 MiB a
-second, on the drive the gets read from. A hold change could not reach it: `hold: 50ms` left titan's gate open for
+almost no Standard I/O of its own, since ~~the gets' reads and the WAL's syncs were counted on `/`'s pace and `/xfs`'s~~
+the tables' WAL writes were counted on `/`'s pace, so its gate stayed open and the rebuild's writes went unpaced, up to
+the solid state recovery ceiling of 256 MiB a second, on ~~the drive the gets read from~~ the drive the WAL writes to.
+The fix's A/B found that titan's drive carries almost none of the gets' reads, which go to europa's and hyperion's
+copies, so that open gate was not what cost them. A hold change could not reach it: `hold: 50ms` left titan's gate open for
 0.977 of its takes, since the hold counts only from Standard I/O on the same pace.
 
 The probe already walked from a filesystem's device to the disk under it (`devices/probe.rs`'s `disk_of`, through a
@@ -64,10 +68,29 @@ After the fix both pass, with every other test of `server::scans` and `devices::
 every block device sysfs lists is on a whole disk, `nvme0n1p3` and `dm-0` on `nvme0n1`, `nvme1n1p1` on `nvme1n1`,
 and `/proc`'s anonymous device on none.
 
-**On the lab** the fix is measured on i549-cause's harness, the fix's parent against the fix at 2 and 16 in flight,
-its predictions committed before the counted rounds
-([i549-fix-predictions.md](../../../shoal-spike-scan/results/m40/i549-fix-predictions.md)). Its figures follow here
-once it has run.
+**On the lab** (2026-12-28, 06:51 to 08:06, four rounds a side, [the report](../../../shoal-spike-scan/results/m40/i549-fix-drivers.md),
+its predictions and their addendum committed before the counted rounds in
+[i549-fix-predictions.md](../../../shoal-spike-scan/results/m40/i549-fix-predictions.md)): the fix's parent, `338166ef`,
+against the fix, `9c3b3718`, on i549-cause's harness at 2 and 16 in flight, titan's `/xfs` failed in every arm. Every
+node of the fix's side keyed its volumes by their drive, titan's and hyperion's `/`, `/xfs` and `/xfs2` all as 259:0.
+Medians over the rounds and their ranges:
+
+| Figure | In flight | Before, a pace a volume | After, a pace a drive |
+| --- | --- | --- | --- |
+| Gets during the moves over before | 2 | 0.579 [0.495, 0.585] | 0.575 [0.516, 0.622] |
+| Get p99 during over before | 2 | 3.53 [3.17, 5.76] | 3.94 [2.98, 4.86] |
+| Titan's Bulk gate shut share | 2 | 0.013 [0.012, 0.025] | 0.028 [0.020, 0.042] |
+| Gets during the moves over before | 16 | 0.855 [0.823, 0.891] | 0.882 [0.851, 0.898] |
+| Get p99 during over before | 16 | 1.96 [1.20, 2.33] | 1.54 [1.17, 1.96] |
+| The moves settled after | 16 | 103 s [91.1, 109] | **117 s [114, 123]** |
+
+**The drive's gate changed nothing measurable in the gets beside the rebuild**, every pair overlapping, and W7's budget
+of 1.10 times is missed at both. The one disjoint figure is the moves at 16 in flight, which settled about 14 s later.
+The gate barely shuts on titan because its drive carries almost none of the gets' reads (about 1,600 on `/xfs` and
+1,800 on `/xfs2` over an arm at 2 in flight), and its Standard I/O, about 130 a second during the failure, is the
+tables' WAL on `/`, much of it the moves' own commits, which run in turn with each move's Bulk writes and so seldom end
+within the 5 ms hold before the next one asks. So the fix is right about what a device is, and titan's per-volume gate
+was not what let the rebuild cost the gets.
 
 ## The fix
 
@@ -132,9 +155,16 @@ volumes of one drive as one device and paces them as one, which is what item 445
 
 ## Still open
 
-- **The rest of item 549**, if the lab's A/B finds the gets beside a rebuild still past W7's budget with the drive's
-  gate shut: the rebuild's floor beside them, and the failed device's own gets, not told apart. It stays on
-  [Known Issues](../known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times).
+- **~~The rest of item 549, if the lab's A/B finds the gets beside a rebuild still past W7's budget with the drive's
+  gate shut~~ All of item 549's cost.** The drive's gate left the gets beside a failed device's moves where they were,
+  0.575 of their rate and 3.94 times their p99 at 2 in flight, past W7's budget. Where they wait is not established:
+  the rebuild's source reads on europa and hyperion, whose gates were already shut for 0.6 to 0.96 of its takes, a
+  link, or the failed device's own gets. It stays on
+  [Known Issues](../known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times),
+  drawn as `i549-rest`, with the fallbacks named on 2026-12-28: a lower solid state recovery ceiling (0.80 of the rate
+  at 16 MiB a second, the moves settled in 302 s against 91) and
+  [O252](../optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)'s
+  learned hold, which this A/B makes less likely to help, the source devices' gates being mostly shut already.
 - **An anonymous device keeps a gate of its own volume**: a btrfs subvolume's, a tmpfs's, an overlay's or NFS's, which
   sysfs does not list. europa's `/` is btrfs (`0:31`), so its paths there are paced apart from `nvme0n1`'s other
   partitions. [Item 541](../known-issues.md) is the same probe failing to say whether such a device is rotational.

@@ -3079,6 +3079,7 @@ reef test -p shoal-core --lib -- objects::lane
 X=i549-fix; L=$PWD/target/lab/$X
 E="LAB=target/lab/$X BUILD=$L/wt-after DRIVERS_BEFORE=$L/wt-before DRIVERS_AFTER=$L/wt-after OBJECTS=$PWD/shoal-spike-scan/results/m40/exit-objects OUT=../shoal-benchmarks/shoal-spike-scan/results/$X DRIVERS_ONLY=1 DRIVERS_NO_BULK=1"
 env $E sh shoal-spike-scan/results/m23-lab.sh build-drivers
+env $E sh shoal-spike-scan/results/m23-lab.sh build    # x16's programs in BUILD, which start asks for on a drivers-only run too
 env $E sh shoal-spike-scan/results/m23-lab.sh snapshot
 env $E QUICK=1 DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2,16 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 1200 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
 env $E DRIVER_ROUNDS=4 DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2,16 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout T --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start

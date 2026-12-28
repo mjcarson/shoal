@@ -297,7 +297,11 @@ The quick passes found the predicted hold side, `hold: 50ms`, leaving titan's ga
 counted rounds. Every counted prediction of the addendum held; of the first predictions, base's p99 at 3 to 5 times
 missed at 2.79, and the hold and depth sides' missed in the quick passes. The fix is item 549's, after delivery: a gate
 kept by the drive under a volume, a lower solid state recovery ceiling, or O252's learned hold, each measured on this
-harness.
+harness. **The first, measured** (2026-12-28, [Resolved #549](../../appendix/resolved/device-gate-by-drive.md),
+[the report](../../../shoal-spike-scan/results/m40/i549-fix-drivers.md)): the drive's gate moved nothing measurable, the
+gets at 0.575 of their rate and 3.94 times their p99 at 2 in flight against 0.579 and 3.53, every pair overlapping.
+Titan's drive carries almost none of the gets' reads, so its gate being its volume's was not what cost them; where they
+wait is still item 549's (`i549-rest`).
 
 ## Decided with the user, 2026-12-27
 

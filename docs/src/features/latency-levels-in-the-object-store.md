@@ -199,7 +199,9 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   halved the gets' rate beside it at 2 in flight and raised their p99 four times, ~~its cause not isolated~~ the
   rebuild's own I/O at an open gate on a pool volume of a drive whose other volumes took the foreground
   ([item 549](../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times)),
-  whose gate is the drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md).
+  whose gate is the drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md). Its A/B found that
+  bought the gets nothing measurable: titan's drive carries almost none of their reads, and its gate saw only the WAL's
+  writes, many of them the moves' own commits, so where the gets wait beside a rebuild is still item 549's to find.
 
 ## Invariants to uphold
 

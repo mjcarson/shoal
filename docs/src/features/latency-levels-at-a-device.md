@@ -154,7 +154,9 @@ Two choices were made with the user on 2026-12-26:
 - **A root whose device the probe cannot read is gated as solid state**, with no ceiling, a rotational disk under btrfs,
   ZFS, NFS or overlay among them ([item 541](../appendix/known-issues.md)). A root's `media` names it.
 - ~~**A gate is a volume's.** Two LVM volumes of one drive have a gate each, so Bulk on a volume the foreground never
-  touches runs unpaced beside it (item 549).~~ A gate is its drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md). **An anonymous
+  touches runs unpaced beside it (item 549).~~ A gate is its drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md), which did not
+  move item 549's cost on the lab: a gate shuts on the Standard I/O of its own drive, and the gets beside titan's
+  rebuild read from other members' drives. **An anonymous
   device (btrfs, tmpfs, overlay, NFS) still has a gate of its own volume**, a loop device is its own drive and not its
   backing file's, and an LVM volume spanning drives is its first drive's. The depth, the floor's share, the learned cost
   and a disk's ceiling and trickle are a drive's too, so two volumes of one drive share them.

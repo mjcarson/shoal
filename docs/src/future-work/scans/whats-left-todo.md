@@ -1191,7 +1191,7 @@ get's p99 beside Standard saturation 631 µs against a budget of 350. **M40 is d
 with the user ([the record](m40-exit.md#decided-with-the-user-2026-12-27)): row 3 recorded unmet, O253 and O254 left
 optional; F177's quarter of a link kept and X46 filed after it; O255 and item 548 after delivery; and item 549's cause
 isolated first (`i549-cause`): a rebuild's own I/O at its unpaced rate, on a volume whose gate sees too few Standard
-I/Os to shut, delivered with as filed. Since 2026-12-28 items 548 ([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed [before the merge](#before-the-merge), and
+I/Os to shut, delivered with as filed. Since 2026-12-28 items 548 ([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed [before the merge](#before-the-merge), 549's first fix, the drive's gate, delivered and measured as buying nothing measurable ([Resolved #549](../../appendix/resolved/device-gate-by-drive.md)), its cost drawn again as `i549-rest` in "Found on the way", and
 O253, O254, O255 and X46 are carried to the filesystem plan's scan optimizations.
 
 ```reef

@@ -575,7 +575,9 @@ device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. ~~
 decided the record's questions.~~ It was delivered on the user's decisions
 ([the record](m40-exit.md#decided-with-the-user-2026-12-27)). Since 2026-12-28 items 548
 ([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed
-[before the merge](whats-left-todo.md#before-the-merge), and O253, O254, O255 and X46 are carried to the filesystem
+[before the merge](whats-left-todo.md#before-the-merge), 549's first fix, the drive's gate, delivered and measured as
+buying nothing measurable ([Resolved #549](../../appendix/resolved/device-gate-by-drive.md)), its cost drawn again in
+"Found on the way", and O253, O254, O255 and X46 are carried to the filesystem
 plan's scan optimizations.
 
 ## Beside the gates

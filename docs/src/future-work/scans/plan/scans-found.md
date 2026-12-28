@@ -3452,6 +3452,16 @@ nodes:
         status: met
       - unit: { text: "shoaladm's scrub follow and pools line say a served scrub was short of a holder, and how many placement groups, and leave it served", test: "shoaladm/src/cluster/actions.rs::a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so" }
         status: met
+  - id: "i549-rest"
+    title: "Item 549's cost beside a rebuild: where the gets wait"
+    docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
+    description:
+      why: "With a pool device failed, the gets beside its moves still run at 0.58 of their rate and 3.9 times their p99 at 2 in flight with the drive's gate in, past W7's budget, and where they wait is not established."
+      what: "The gets beside a failed device's moves stay within W7's budget at 2 and 16 in flight, or the cost left beside the rebuild is measured and recorded as its floor, once it is known what they wait on."
+      details: "Filed 2026-12-28 by I549's lab A/B (shoal-spike-scan/results/m40/i549-fix-drivers.md), as decided with the user for a miss: the drive's gate (Resolved #549) bought the gets nothing measurable, since titan's drive, where the failed device's copies are rewritten, carries almost none of their reads, and its gate saw only the tables' WAL, much of it the moves' own commits. The gets read from europa's and hyperion's copies, whose gates were already shut for 0.6 to 0.96 of the rebuild's source reads. Candidates for where they wait: those source reads, a link, or the failed device's own gets, answered from another copy. i549-cause found that slowing the whole rebuild buys most of it back (every gate shut for 1 s: 0.83 and 1.50 times; recovery_ceiling 16MiB: 0.80 and 1.57, the moves settled in 302 s against 91). The fallbacks named by the user on 2026-12-28: a lower solid state recovery_ceiling, and O252's learned hold, less likely to help now that the source devices' gates are known to be mostly shut. Its page is known-issues.md's item 549."
+    acceptance:
+      - performance: "The drivers' failure arm at 2 in flight says where the gets wait beside a rebuild, with the failed device's own gets counted apart and a source member's reads or link held apart, its rounds disjoint or not"
+      - performance: "The gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio), or the cost left recorded as the rebuild's floor"
 ---
 # Found on the way, any time
 
