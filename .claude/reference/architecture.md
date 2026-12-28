@@ -502,7 +502,9 @@ go through `shoal`.**
   `shard/repair.rs` with every phase committed before the step it names, and a durable copy is
   repaired by restarting its group from its held checkpoint with the received file pending
 - A `cluster:` block makes the node a cluster member ([F37](docs/src/features/node-identity-control-plane.md)):
-  `server/meta.rs` mints a `NodeId` and a `ClusterId` into a format 3 marker, `server/control/`
+  `server/meta.rs` mints a `NodeId` and a `ClusterId` into a format 3 marker (**a standalone marker's `tables`
+  records each persistent table's fingerprint, judged by `record_tables` right after the claim and by an export before
+  its fold, before any table's file is opened; added to only, never forgotten**, item 503), `server/control/`
   runs an embedded `openraft 0.10.0-alpha.34` group on a glommio `AsyncRuntime` written there, and
   `ShoalPool::topology()` reports what it committed. Absent, none of that exists
 - Since [F39](docs/src/features/membership.md) the group is the cluster's membership: a node with

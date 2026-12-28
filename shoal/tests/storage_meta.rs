@@ -41,6 +41,96 @@ pub struct TestDb {
     pub test_record: PersistentUnsortedTable<TestRecord, FileSystem>,
 }
 
+/// The same schema, with a field added to its table's row
+///
+/// The table keeps its name, so its `TableId` and its files are the same, and its own fingerprint
+/// moves: the build a standalone directory written by [`TestDb`] has to refuse
+/// ([item 503](../../docs/src/appendix/resolved/standalone-table-fingerprints.md)). A module of its
+/// own, since `#[db]` mints a projection enum named after each of its rows.
+mod changed {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::storage::FileSystem;
+    use shoal::tables::PersistentUnsortedTable;
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// The test row, with a field the base one does not have
+    #[derive(
+        Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+    )]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "TestDb")]
+    pub struct TestRecord {
+        /// The partition key - groups related records
+        #[shoal(partition)]
+        pub partition_key: String,
+        /// Some data payload
+        #[shoal(update)]
+        pub data: String,
+        /// A field the base row does not have at all
+        #[shoal(filter)]
+        pub extra: u64,
+    }
+
+    /// A schema whose table's row gained a field
+    #[db]
+    pub struct TestDb {
+        /// The unsorted test table, under its old name
+        pub test_record: PersistentUnsortedTable<TestRecord, FileSystem>,
+    }
+}
+
+/// The same schema, with a second persistent table appended
+///
+/// The first table is declared identically down to its name, so it fingerprints as the base one
+/// does, and the second is one a directory written by [`TestDb`] has never served.
+mod appended {
+    use deepsize2::DeepSizeOf;
+    use rkyv::{Archive, Deserialize, Serialize};
+    use shoal::storage::FileSystem;
+    use shoal::tables::PersistentUnsortedTable;
+    use shoal_derive::{db, ShoalUnsortedTable};
+
+    /// The test row, declared as the base one is
+    #[derive(
+        Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+    )]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "TestDb")]
+    pub struct TestRecord {
+        /// The partition key - groups related records
+        #[shoal(partition)]
+        pub partition_key: String,
+        /// Some data payload
+        #[shoal(update)]
+        pub data: String,
+    }
+
+    /// The row of a table the base schema does not have
+    #[derive(
+        Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+    )]
+    #[rkyv(derive(Debug))]
+    #[shoal_table(db = "TestDb")]
+    pub struct AppendedRecord {
+        /// The partition key - groups related records
+        #[shoal(partition)]
+        pub partition_key: String,
+        /// Some data payload
+        #[shoal(update)]
+        pub data: String,
+    }
+
+    /// A schema that only appends a table to the base one
+    #[db]
+    pub struct TestDb {
+        /// The unsorted test table, unchanged
+        pub test_record: PersistentUnsortedTable<TestRecord, FileSystem>,
+        /// A table the base schema does not have
+        pub appended_record: PersistentUnsortedTable<AppendedRecord, FileSystem>,
+    }
+}
+
 /// How many rows the rehome tests write, enough to land on every tablet's executor
 const ROWS: usize = 400;
 
@@ -467,5 +557,144 @@ async fn claim_marks_every_root() -> Result<(), TestError> {
     let (_client, pool) = utils::start_with_conf::<TestDb>(conf).await?;
     assert_eq!(pool.identity().node, identity.node);
     pool.exit()?;
+    Ok(())
+}
+
+/// A standalone directory whose table's row changed is refused by a start and an export, by name
+///
+/// [Item 503](../../docs/src/appendix/resolved/standalone-table-fingerprints.md): a cluster refuses a
+/// build that does not hold a table's committed fingerprint, and a standalone node recorded none,
+/// so a build whose row struct changed started over the old archives and read them as the new
+/// type, unvalidated since a walk trusts a verified checksum (O225). The marker records each
+/// persistent table's fingerprint, and a start or an export under a build that serves one at
+/// another is refused, naming it, with nothing opened or written; the build that wrote the
+/// directory still starts and reads every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_row_is_refused_and_its_writer_starts_again() -> Result<(), TestError> {
+    use shoal::server::export::export_standalone;
+    use shoal::server::StorageMeta;
+    use shoal::shared::traits::QuerySupport;
+    let temp_dir = utils::test_dir();
+    // the rows, written by the build whose row the archives hold, and folded from its intent logs
+    // into its archives by its next start: what a walk reads with no validation (O225)
+    cycle_and_read(&temp_dir, 2, true).await?;
+    cycle_and_read(&temp_dir, 2, false).await?;
+    // the marker records the table at the row it was written as
+    let written = <TestDbClient as QuerySupport>::table_fingerprint("TestRecord")
+        .expect("the schema has no fingerprint for its table");
+    let served = <changed::TestDbClient as QuerySupport>::table_fingerprint("TestRecord")
+        .expect("the changed schema has no fingerprint for its table");
+    assert_ne!(written, served, "a row that gained a field kept its table's fingerprint");
+    let recorded = StorageMeta::read(temp_dir.path())?.expect("the directory has no marker").tables;
+    assert_eq!(
+        recorded,
+        std::collections::BTreeMap::from([("TestRecord".to_string(), written)]),
+        "the marker did not record the table as it was written"
+    );
+    // a build whose row gained a field is refused, naming the table
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(2);
+    let text = match shoal::ShoalPool::<changed::TestDb>::start(conf.clone()) {
+        Err(error) => format!("{error}"),
+        Ok(pool) => {
+            let exited = pool.exit();
+            panic!("a build whose row changed was started instead of refused, and exited {exited:?}");
+        }
+    };
+    assert!(
+        text.contains("table TestRecord was written as")
+            && text.contains(&format!("{written:#018x}"))
+            && text.contains(&format!("{served:#018x}")),
+        "the changed row was refused for another reason: {text}"
+    );
+    // and the refusal recorded nothing
+    assert_eq!(
+        StorageMeta::read(temp_dir.path())?.expect("the marker is gone").tables,
+        recorded,
+        "a refused start moved the marker's record"
+    );
+    // an export by that build is refused the same way, writing nothing
+    let target = utils::test_dir();
+    let export = target.path().join("export");
+    let text = match export_standalone::<changed::TestDb>(&conf, &export) {
+        Err(error) => format!("{error}"),
+        Ok(report) => panic!("a build whose row changed exported instead of refusing: {report:?}"),
+    };
+    assert!(
+        text.contains("table TestRecord was written as"),
+        "the changed row's export was refused for another reason: {text}"
+    );
+    assert!(!export.exists(), "a refused export wrote into its target");
+    // and the build that wrote the directory starts again and reads every row, its record kept
+    cycle_and_read(&temp_dir, 2, false).await?;
+    assert_eq!(
+        StorageMeta::read(temp_dir.path())?.expect("the marker is gone").tables,
+        recorded,
+        "the writer's restart moved the marker's record"
+    );
+    Ok(())
+}
+
+/// A standalone directory served by a build that appends a table starts, and records the new one
+///
+/// [Item 503](../../docs/src/appendix/resolved/standalone-table-fingerprints.md)'s other half: a
+/// table's own fingerprint moves with its row alone, so a schema that only appends a table serves
+/// the old one's rows, and the marker adds the new table at its fingerprint. The writer started
+/// again, which no longer serves the appended table, starts and leaves it recorded, so a build
+/// that brings it back at another row would still be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appended_table_starts_and_is_recorded() -> Result<(), TestError> {
+    use shoal::server::StorageMeta;
+    use shoal::shared::traits::QuerySupport;
+    let temp_dir = utils::test_dir();
+    // the rows, written by the base schema
+    cycle_and_read(&temp_dir, 2, true).await?;
+    // a schema that appends a table starts over them and serves every old row
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.cores = Some(2);
+    let (client, pool) = utils::start_with_conf::<appended::TestDb>(conf).await?;
+    for at in 0..ROWS {
+        let found = client
+            .send_one(appended::TestRecordGet::new(vec![key(at)]))
+            .await?;
+        let rows = found.access::<appended::TestRecord>()?;
+        let rows = rows.unwrap_or_else(|| panic!("row {at} did not read back under the appended schema"));
+        assert_eq!(rows.len(), 1, "row {at} read back {} rows", rows.len());
+        assert_eq!(rows[0].data, format!("data-{at}"), "row {at} read back wrong");
+    }
+    // and the new table takes a row
+    client
+        .send_one(appended::AppendedRecord {
+            partition_key: key(0),
+            data: "appended".to_string(),
+        })
+        .await?;
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // the marker records both tables, each at its own fingerprint
+    let both = std::collections::BTreeMap::from([
+        (
+            "TestRecord".to_string(),
+            <TestDbClient as QuerySupport>::table_fingerprint("TestRecord")
+                .expect("the schema has no fingerprint for its table"),
+        ),
+        (
+            "AppendedRecord".to_string(),
+            <appended::TestDbClient as QuerySupport>::table_fingerprint("AppendedRecord")
+                .expect("the appended schema has no fingerprint for its new table"),
+        ),
+    ]);
+    assert_eq!(
+        StorageMeta::read(temp_dir.path())?.expect("the directory has no marker").tables,
+        both,
+        "the marker did not record the appended table beside the old one"
+    );
+    // the base schema starts again, and the table it does not serve stays recorded
+    cycle_and_read(&temp_dir, 2, false).await?;
+    assert_eq!(
+        StorageMeta::read(temp_dir.path())?.expect("the marker is gone").tables,
+        both,
+        "a build that does not serve a recorded table forgot it"
+    );
     Ok(())
 }

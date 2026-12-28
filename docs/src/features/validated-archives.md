@@ -214,7 +214,10 @@ This is the section to read before changing `ValidatedArchive`.
    record of a format 1 archive to its type before it writes it under a checksum (`decodes_as`,
    `fs/compactor.rs`), keeping one that is not where it lies. A path that writes a record under a checksum must do
    one of these, or a walk reads bytes no validation saw. **A walk reads a verified record only as its table's
-   partition types**, the types its archives were written as. `new` and `from_checked` still validate every get's
+   partition types**, the types its archives were written as: a cluster holds every member's build to them by its
+   committed schema ([F93](operations-and-the-real-cluster.md#the-committed-schema-and-extendschema)), and a standalone
+   node by its marker's record of each table's fingerprint, judged before any table's file is opened, since
+   [Resolved #503](../appendix/resolved/standalone-table-fingerprints.md). `new` and `from_checked` still validate every get's
    read.
 7. **`MaybeLoaded`'s buffer parameter must stay defaulted.** Production never names it. If it stops
    being defaulted, the eight `MaybeLoaded<..>` signatures that rely on the default all have to

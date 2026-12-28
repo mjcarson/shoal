@@ -336,6 +336,14 @@ where
             .latency_sensitive
             .path
             .clone();
+        // a standalone node's persistent tables judged against the row types its marker recorded,
+        // before the devices, the rehome, the sweep or any shard opens a table's file: a table whose
+        // row changed refuses the start by name, and one this directory never served is recorded.
+        // A cluster node's tables are judged by the schema its control group committed (F93)
+        // ([item 503](../../docs/src/appendix/resolved/standalone-table-fingerprints.md))
+        if conf.cluster.is_none() {
+            StorageMeta::record_tables(&root, &persistent_fingerprints::<S>())?;
+        }
         // every device, claimed as a root is, before any executor can write to one; a device that
         // is missing or answers nothing is failed under its id and the node starts
         // ([F85](../../docs/src/features/devices-and-pools.md))
@@ -1560,6 +1568,26 @@ fn resolve_executors(conf: &Conf) -> Result<(Option<ControlPlacement>, CpuSet), 
         placement.check_isolation(&cpus)?;
     }
     Ok((placement, cpus))
+}
+
+/// Each persistent table a schema serves, with its own fingerprint
+///
+/// What a standalone node's marker records and judges a start and an export by
+/// ([item 503](../../docs/src/appendix/resolved/standalone-table-fingerprints.md)). A table's own
+/// fingerprint is the one a cluster commits ([F93](../../docs/src/features/operations-and-the-real-cluster.md)):
+/// its name, the type it is declared as and its row's and projections' constants, so a changed
+/// row, role or projection moves it and a table appended beside it moves no other.
+pub(crate) fn persistent_fingerprints<S: ShoalDatabase>() -> Vec<(&'static str, u64)> {
+    // every persistent table with the fingerprint its schema gives it; both lists come from one
+    // derive, so a table with none cannot happen, and is judged as zero as an export files it
+    S::persistent_tables()
+        .into_iter()
+        .map(|table| {
+            let fingerprint =
+                <S::ClientType as QuerySupport>::table_fingerprint(table).unwrap_or(0);
+            (table, fingerprint)
+        })
+        .collect()
 }
 
 /// Lock a node's storage directory and claim it for the mode its configuration names

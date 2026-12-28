@@ -51,6 +51,20 @@
 //! topology observation, the adoption and the finalize - goes through the same temp file, fsync,
 //! rename and directory fsync, so a crash at any point leaves either the old marker or the new
 //! one and never a torn one.
+//!
+//! Since [item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md) a
+//! standalone node's marker records the row type each of its persistent tables was written as:
+//! `tables`, each table's own fingerprint by its name, the one a cluster commits and judges a
+//! member's build by ([F93](../../../docs/src/features/operations-and-the-real-cluster.md)). A
+//! standalone node commits no schema, and since O225 a walk trusts a verified checksum without
+//! validating its record, so a build whose row changed would read the old archives as the new
+//! type. The record's rules: a served table recorded at another fingerprint refuses the start
+//! and an export, every such table named (`TableRowChanged`); a served table never recorded is
+//! added at the build's; a recorded table the build does not serve is kept, so a build that
+//! brings it back at another shape is refused; and a marker with no record, any directory from
+//! before the item, adopts the first build's. It is judged before any table's file is opened,
+//! written to the primary root alone, as `consumers` is, and never rewritten except to add a
+//! table. The format stays 3.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -201,6 +215,19 @@ pub struct StorageMeta {
     /// Absent from every marker written before F85, read as none; the format stays 3.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<PathBuf, DeviceId>,
+    /// The row type each persistent table of this standalone node was written as, by table name
+    ///
+    /// Each table's own fingerprint ([`QuerySupport::table_fingerprints`]), recorded the first
+    /// time a build served it and judged at every start and export after
+    /// ([item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md)): a
+    /// table served at another fingerprint is refused, and a table recorded and no longer served
+    /// is kept. Absent from every marker written before the item, read as none recorded, which the
+    /// next start adopts; the format stays 3. A cluster node records none, since its tables are
+    /// judged by the schema its control group committed.
+    ///
+    /// [`QuerySupport::table_fingerprints`]: crate::shared::traits::QuerySupport::table_fingerprints
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, u64>,
 }
 
 /// What kind of node a storage directory belongs to
@@ -451,6 +478,7 @@ impl StorageMeta {
             roots: Vec::new(),
             consumers: BTreeMap::new(),
             devices: BTreeMap::new(),
+            tables: BTreeMap::new(),
         }
     }
 
@@ -1085,6 +1113,96 @@ impl StorageMeta {
         };
         if &found.devices != devices {
             found.devices.clone_from(devices);
+            found.write(root)?;
+        }
+        Ok(())
+    }
+
+    /// Judge the persistent tables a build serves against the row types this directory recorded
+    ///
+    /// Every served table recorded at another fingerprint is refused, all of them named in one
+    /// error: its archives and intent logs hold rows of the type it was recorded as, and a walk
+    /// trusts a verified checksum without validating the bytes as this build's type
+    /// ([item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md)).
+    /// Otherwise the record is returned with every served table it lacked added at this build's
+    /// fingerprint. A recorded table this build does not serve is kept, so a later build that
+    /// serves it again at another shape is still refused. Writes nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `served` - Each persistent table this build serves, with its own fingerprint
+    ///
+    /// # Errors
+    ///
+    /// Refuses with [`ShoalError::TableRowChanged`] when any served table was recorded at another
+    /// fingerprint.
+    pub fn judge_tables(&self, served: &[(&str, u64)]) -> Result<BTreeMap<String, u64>, ServerError> {
+        // every served table recorded as another row, with the row it was and the row it is now
+        let changed: Vec<(String, u64, u64)> = served
+            .iter()
+            .filter_map(|(name, fingerprint)| match self.tables.get(*name) {
+                Some(recorded) if recorded != fingerprint => {
+                    Some(((*name).to_string(), *recorded, *fingerprint))
+                }
+                _ => None,
+            })
+            .collect();
+        // any one of them refuses the build, and the refusal names every one
+        if !changed.is_empty() {
+            return Err(ServerError::Shoal(ShoalError::TableRowChanged { tables: changed }));
+        }
+        // the record as it was, every table it holds kept, with each one it never saw added
+        let mut recorded = self.tables.clone();
+        for (name, fingerprint) in served {
+            recorded.entry((*name).to_string()).or_insert(*fingerprint);
+        }
+        Ok(recorded)
+    }
+
+    /// Judge a standalone node's persistent tables at its start, and record any it never served
+    ///
+    /// One read-modify-write of the primary root's marker, run before any table's file is opened:
+    /// [`StorageMeta::judge_tables`] refuses a table whose row changed with nothing written, and
+    /// the marker is rewritten only when a table was added. A marker with no record, any directory
+    /// from before [item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md),
+    /// adopts every table this build serves.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The primary root
+    /// * `served` - Each persistent table this build serves, with its own fingerprint
+    ///
+    /// # Errors
+    ///
+    /// Refuses a table whose row changed, and fails if there is no marker to judge against or the
+    /// file cannot be written.
+    #[instrument(name = "StorageMeta::record_tables", skip_all, err(Debug))]
+    pub fn record_tables(root: &Path, served: &[(&str, u64)]) -> Result<(), ServerError> {
+        // one read-modify-write of the marker, never interleaved with another
+        let _marker = marker_lock();
+        // the marker has to exist already: the claim wrote it
+        let Some(mut found) = Self::read(root)? else {
+            return Err(ServerError::IO(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no storage marker to record the tables' row types in",
+            )));
+        };
+        // judge every served table against the record, refusing before anything is written
+        let recorded = found.judge_tables(served)?;
+        // write only when a table this directory never served was added
+        if recorded != found.tables {
+            // name what was added, since it is what every later start is held to
+            let added: Vec<&String> = recorded
+                .keys()
+                .filter(|name| !found.tables.contains_key(*name))
+                .collect();
+            event!(
+                Level::INFO,
+                msg = "recorded the row type of each persistent table this directory never served",
+                path = Self::path(root).display().to_string(),
+                tables = ?added,
+            );
+            found.tables = recorded;
             found.write(root)?;
         }
         Ok(())
@@ -2121,5 +2239,133 @@ mod tests {
             assert_eq!(found.physical(), physical, "round {round} lost the rehome's count");
             assert_eq!(found.topology, round, "round {round} lost the topology");
         }
+    }
+
+    /// A standalone directory's first start records every persistent table at its row
+    ///
+    /// Item 503: the marker records each table's own fingerprint the first time a build serves it,
+    /// written once and read back as it was written.
+    #[test]
+    fn a_fresh_record_takes_every_served_table() {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a claim");
+        // a claim alone records nothing, since it knows no schema
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert!(found.tables.is_empty(), "a claim recorded tables: {:?}", found.tables);
+        // a build's first start records both its tables
+        StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("People", 2)])
+            .expect("a fresh record refused");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(
+            found.tables,
+            BTreeMap::from([("Movies".to_string(), 1), ("People".to_string(), 2)])
+        );
+        // and the same build again is the ordinary restart, judged and not rewritten
+        let before = std::fs::read(StorageMeta::path(dir.path())).expect("the marker's bytes");
+        StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("People", 2)])
+            .expect("the same build refused");
+        let after = std::fs::read(StorageMeta::path(dir.path())).expect("the marker's bytes");
+        assert_eq!(before, after, "an unchanged record rewrote the marker");
+    }
+
+    /// A table served at another row than it was recorded as is refused by name, the record kept
+    ///
+    /// Item 503: every changed table is named in one refusal with the fingerprint it was written
+    /// as and the one served, and nothing is written, not even a table the same build appends.
+    #[test]
+    fn a_changed_table_is_refused_by_name_and_the_record_kept() {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a claim");
+        StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("People", 2), ("Credits", 3)])
+            .expect("a fresh record refused");
+        let recorded = StorageMeta::read(dir.path()).expect("a marker").expect("a marker").tables;
+        // two tables changed, one kept, one appended
+        let error = StorageMeta::record_tables(
+            dir.path(),
+            &[("Movies", 10), ("People", 2), ("Credits", 30), ("Ratings", 4)],
+        )
+        .expect_err("a changed row started");
+        match &error {
+            ServerError::Shoal(ShoalError::TableRowChanged { tables }) => assert_eq!(
+                tables,
+                &vec![("Movies".to_string(), 1, 10), ("Credits".to_string(), 3, 30)]
+            ),
+            other => panic!("a changed row was refused for another reason: {other}"),
+        }
+        // the message names each, and says the two ways past it
+        let rendered = format!("{error}");
+        assert!(
+            rendered.contains("table Movies was written as 0x0000000000000001")
+                && rendered.contains("serves it as 0x000000000000000a")
+                && rendered.contains("table Credits was written as")
+                && !rendered.contains("People")
+                && rendered.contains("with the build that wrote it")
+                && rendered.contains("load its rows again"),
+            "{rendered}"
+        );
+        // and nothing was written, the appended table included
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(found.tables, recorded, "a refusal moved the record");
+        // the pure judgement agrees
+        assert!(found.judge_tables(&[("Movies", 10)]).is_err());
+        assert_eq!(found.judge_tables(&[("Movies", 1)]).expect("the same row"), recorded);
+    }
+
+    /// A table appended to a schema is recorded beside the others, and one dropped from it is kept
+    ///
+    /// Item 503: a recorded table a build no longer serves is never forgotten, so a later build
+    /// that brings it back at another row is still refused.
+    #[test]
+    fn an_appended_table_is_added_and_a_dropped_one_kept() {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a claim");
+        StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("People", 2)])
+            .expect("a fresh record refused");
+        // a build that drops People and appends Ratings starts, and records Ratings
+        StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("Ratings", 4)])
+            .expect("an appended table refused");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(
+            found.tables,
+            BTreeMap::from([
+                ("Movies".to_string(), 1),
+                ("People".to_string(), 2),
+                ("Ratings".to_string(), 4)
+            ]),
+            "the dropped table was forgotten or the appended one not recorded"
+        );
+        // a build that brings People back at another row is refused
+        let error = StorageMeta::record_tables(dir.path(), &[("Movies", 1), ("People", 20)])
+            .expect_err("a dropped table brought back at another row started");
+        assert!(matches!(
+            error,
+            ServerError::Shoal(ShoalError::TableRowChanged { ref tables })
+                if tables == &vec![("People".to_string(), 2, 20)]
+        ));
+    }
+
+    /// A marker written before item 503 holds no record, reads as none, and adopts the build's
+    ///
+    /// Every directory from before the item: the field is absent, the format is the same 3, and the
+    /// first start records its build's tables rather than refusing anything.
+    #[test]
+    fn a_marker_with_no_record_reads_as_none_and_adopts() {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a claim");
+        // the marker as a build before the item wrote it: no `tables` key at all
+        let raw = std::fs::read_to_string(StorageMeta::path(dir.path())).expect("the marker");
+        assert!(!raw.contains("\"tables\""), "an empty record was written: {raw}");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert!(found.tables.is_empty());
+        assert_eq!(found.format, META_FORMAT);
+        // its first start adopts the build's tables
+        StorageMeta::record_tables(dir.path(), &[("Movies", 7)]).expect("an old marker refused");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(found.tables, BTreeMap::from([("Movies".to_string(), 7)]));
+        assert_eq!(found.format, META_FORMAT, "a record moved the format");
+        // and a restart's claim keeps it, since the claim carries every field it read
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a reopen");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(found.tables, BTreeMap::from([("Movies".to_string(), 7)]));
     }
 }

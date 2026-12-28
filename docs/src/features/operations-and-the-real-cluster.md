@@ -127,6 +127,13 @@ down member is removed after, rendered into the cluster block. `--rollback` warn
 node rolled back below it stops at its start. `extend-schema` is an action of `shoaladm admin` and
 the cluster tab.
 
+A standalone node commits no schema. Since [Resolved #503](../appendix/resolved/standalone-table-fingerprints.md)
+its marker records each persistent table's own fingerprint, the one a cluster commits, by table name
+(`StorageMeta.tables`). A start, before any table's file is opened, and an export, before its fold,
+refuse a build that serves a recorded table at another fingerprint (`TableRowChanged`, naming each),
+add a table never served, and keep one no longer served. It is the same rule as `ExtendSchema`'s: a
+build may append tables, never change one, and there is no override.
+
 ### A restore judged table by table
 
 `scan_backup` returns each file's table and fingerprint, and each `.objects.json` beside them. The

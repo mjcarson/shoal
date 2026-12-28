@@ -2425,6 +2425,27 @@ scanning — the comment says so (`.../fs/compactor.rs:306-310`). No such path e
 shard's start, and an index page that fails its checksum fails every lookup it serves; a rebuild
 would now write a run from the scan rather than a whole map, and is still not built.
 
+### Migrating a standalone node's tables to a changed row
+
+Since [Resolved #503](resolved/standalone-table-fingerprints.md) a standalone node refuses a build that serves a
+persistent table at another fingerprint than its marker recorded. The only ways past the refusal are the build that
+wrote the directory, or an empty directory and a reload. Decided with the user on 2026-12-28, while planning item 503:
+the conversion is the engine's, since only a build of the schema reads the old bytes as their type and `shoaladm`
+links no engine, and `shoaladm` drives it on a deployed node. It is drawn in the filesystem plan as
+`table-row-migration` (optional, any time). The sketch, settled when it is planned:
+
+- **The previous row declared beside the table**: an attribute naming it, and `From<Previous>` for the row, matched
+  against the marker's record. A build declaring no previous row, or one at another fingerprint than the record's, is
+  still refused by name, its files untouched.
+- **The rewrite offline, before any shard opens a file**: the intent logs folded first, then every archive rewritten
+  as the new row, resumable by a manifest as a rehome is ([F47](../features/local-rehome.md)). The record moves to the
+  new fingerprint only once every shard's files are rewritten.
+- **`shoaladm upgrade` names each table a node will migrate** before it stops the node, comparing the node's record
+  with the new build's fingerprints, keeps a copy of the directory it can roll back to, and refuses a table with no
+  declared path. `shoaladm` deploys only clusters today, so driving a standalone node also needs it to deploy one.
+- **A cluster's row change stays a new cluster and an import**, as `ExtendSchema` refuses any change to a committed
+  table.
+
 ### Observability
 
 Nothing a monitoring system can read exists — no metrics endpoint, ~~no counters, no gauges~~

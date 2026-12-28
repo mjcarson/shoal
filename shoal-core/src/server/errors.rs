@@ -385,6 +385,16 @@ pub enum ShoalError {
     /// The same refusal as a shard count mismatch, one level up: the layout says how tablets
     /// map to shards, and data under another layout is in places this build will not look.
     ShardLayoutMismatch { found: u32, expected: u32 },
+    /// A standalone node's build serves a persistent table at another row type than it was written as
+    ///
+    /// The standalone counterpart of `SchemaBelowCommitted`: a cluster refuses a build that does
+    /// not hold a table's committed fingerprint, and a standalone node judges each persistent
+    /// table's own fingerprint against the one its marker recorded, since a walk trusts a verified
+    /// checksum without validating the record as this build's type, and the old bytes read as the
+    /// new row would be undefined behaviour. Each entry is a table's name, the fingerprint it was
+    /// written as and the one this build serves it as
+    /// ([item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md)).
+    TableRowChanged { tables: Vec<(String, u64, u64)> },
     /// This storage directory belongs to a cluster, and the configuration is standalone
     ///
     /// A cluster member started without its `cluster:` block would serve its data as if it were
@@ -716,6 +726,22 @@ impl std::fmt::Display for ShoalError {
                 "the storage directory is under shard layout {found} and this build lays data out \
                  under layout {expected}"
             ),
+            ShoalError::TableRowChanged { tables } => {
+                // every table whose row changed, by name, with what it was and what it is now
+                for (table, recorded, served) in tables {
+                    write!(
+                        f,
+                        "table {table} was written as {recorded:#018x} and this build serves it as \
+                         {served:#018x}; "
+                    )?;
+                }
+                // and the two ways past it, since nothing converts the rows yet
+                write!(
+                    f,
+                    "a standalone node's archives are read as the row they were written as; serve \
+                     this directory with the build that wrote it, or empty it and load its rows again"
+                )
+            }
             ShoalError::ClusterDirectoryInStandalone { cluster } => write!(
                 f,
                 "the storage directory belongs to cluster {cluster} and the configuration has no \

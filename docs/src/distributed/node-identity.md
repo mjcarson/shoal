@@ -46,6 +46,7 @@ refused at every door; a node that learns its own identity is removed stops with
 | `topology` | The last topology version observed, a resume hint and not proof of freshness | the control plane |
 | `mode` | `standalone`, `cluster` or `joining` | the admission, `joining` to `cluster`, once |
 | `incarnation` | Which start of this directory this is | every claim |
+| `tables` | A standalone node's persistent tables, each by its own fingerprint, the row type its files were written as; absent on a cluster node and on a marker from before [Resolved #503](../appendix/resolved/standalone-table-fingerprints.md) | a standalone start, only to add a table |
 
 Tablet term and vote, committed configuration and checkpoint boundaries live in each group's
 own durable files, never in one node-wide counter. Wire, schema and disk-format versions are
@@ -57,7 +58,9 @@ serves it, or its data is brought into a new cluster by a restore of a backup or
 ([C9](operations.md#backup-restore-and-export)). A directory never changes mode: a standalone
 directory opened by a cluster configuration is `StandaloneDirectoryInCluster`, a cluster one
 opened standalone `ClusterDirectoryInStandalone`, a joining one bootstrapped
-`JoiningDirectoryBootstrapped`, and the supported path across is the export.
+`JoiningDirectoryBootstrapped`, and the supported path across is the export. A standalone start, and
+an export, refuse a build that serves a recorded table at another fingerprint, `TableRowChanged`,
+naming each table ([Resolved #503](../appendix/resolved/standalone-table-fingerprints.md)).
 
 ### The cluster block
 

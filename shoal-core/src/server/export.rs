@@ -71,8 +71,9 @@ pub struct ExportReport {
 /// Export a stopped standalone directory as a backup into an empty directory
 ///
 /// Refuses by name a configuration with a `cluster:` block, a source that is not a standalone
-/// node's, a source another process holds, a target that is not empty, and a persistent
-/// table under its own storage root. Holds the source's lock throughout.
+/// node's, a source another process holds, a build serving a persistent table at another
+/// fingerprint than the source's marker recorded (item 503), a target that is not empty, and a
+/// persistent table under its own storage root. Holds the source's lock throughout.
 ///
 /// # Arguments
 ///
@@ -115,6 +116,12 @@ pub fn export_standalone<S: ShoalDatabase>(
             source.display()
         ))));
     }
+    // every persistent table judged against the row type the source's marker recorded, before the
+    // target is looked at or the fold opens a file: a build serving a table at another row would
+    // read its archives as that row and stamp each file with its own fingerprint, so a restore
+    // would accept them. Nothing is recorded, since an export writes nothing to the source but its
+    // fold ([item 503](../../../docs/src/appendix/resolved/standalone-table-fingerprints.md))
+    marker.judge_tables(&super::persistent_fingerprints::<S>())?;
     // the target: empty, or absent
     if target.exists() {
         let mut entries = std::fs::read_dir(target)?;

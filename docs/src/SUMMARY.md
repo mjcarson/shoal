@@ -836,6 +836,7 @@
   - [494. A lead handed back only to a member that has applied](appendix/resolved/handback-waits-for-apply.md)
   - [496. An unreadable copy installed whatever its digest](appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)
   - [502. A map install kept past a full mailbox](appendix/resolved/map-kept-past-a-full-mailbox.md)
+  - [503. A standalone node's row types judged at its start](appendix/resolved/standalone-table-fingerprints.md)
   - [504. An apply's read left off its eviction list](appendix/resolved/apply-reads-left-unlisted.md)
   - [511, 512. A client's cancel bounded as it is drained](appendix/resolved/cancel-bounded-at-arrival.md)
   - [513, 514, 515, 546. A read's answer raised to its waiters](appendix/resolved/waits-raised-to-their-waiters.md)
