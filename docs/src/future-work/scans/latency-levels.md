@@ -137,7 +137,7 @@ level in its preamble's free byte 33, which a build before it writes as zero and
 what keeps the latency ring effective. It is judged where the request is admitted, beside its table's grant. Standard and Bulk take none: ~~a client may always ask for less~~ a client may always ask for less,
 though for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more: M40's review filed it
 as [item 537](../../appendix/known-issues.md), and whether it should take a grant is
-[Q64](contract.md#questions-to-answer). A
+[Q67](contract.md#questions-to-answer). A
 request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
 misconfigured finds out (settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
 as they do now.
@@ -457,7 +457,7 @@ question is kept with its answer.
   Every sync, the syncs past a rate, or none where the WAL has a device of its own
   ([X44](host-settings-priced.md))? **Settled**: every sync, as Standard I/O; a WAL on a device of its own counts its
   syncs there.
-- **A grant for Standard where the default is Bulk** ([Q64](contract.md#questions-to-answer)), opened by M40's review
+- **A grant for Standard where the default is Bulk** ([Q67](contract.md#questions-to-answer)), opened by M40's review
   (2026-12-27, [item 537](../../appendix/known-issues.md)): a whole scan, a listing or an aggregate at Standard takes
   Standard's places, no device's gate and no link's share, with no grant. Open; Q63's answer stands meanwhile.
 

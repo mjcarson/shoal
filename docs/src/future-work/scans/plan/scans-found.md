@@ -2075,14 +2075,14 @@ nodes:
       - integration: "The rebuild row with 128 Bulk reads always waiting on its slice finishes within its bound"
   - id: "I537"
     title: "Item 537: naming Standard on a scan, listing or aggregate needs no grant and escapes every Bulk limit"
-    needs: ["Q64"]
+    needs: ["Q67"]
     docs: ["../../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit"]
     description:
       why: "A whole scan's, a listing's and an aggregate's default is Bulk, yet naming Standard takes no grant and escapes Bulk's places, every device's gate and F147's link share, and keeps Bulk's gate shut for everyone."
-      what: "Q64's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
-      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q64 is answered. Its page is known-issues.md's item 537, in m40-review's commit."
+      what: "Q67's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
+      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q67 (filed as Q64, renumbered 2026-12-28) is answered. Its page is known-issues.md's item 537."
     acceptance:
-      - integration: "A client naming Standard on a whole scan is served as Q64 decided, by a row beside a Bulk scan of another tenant"
+      - integration: "A client naming Standard on a whole scan is served as Q67 decided, by a row beside a Bulk scan of another tenant"
   - id: "I538"
     title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
     docs: ["../../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake"]
@@ -2181,20 +2181,21 @@ nodes:
     helps: ["O252"]
     description:
       why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing."
-      what: "The cause is known, the rebuild's I/Os at an open gate or the failed device's own gets, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost is recorded as the rebuild's floor."
-      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. Its cause isolated by i549-cause (2026-12-27, four rounds a side, shoal-spike-scan/results/m40/i549-drivers.md): the rebuild's own I/O at its unpaced rate. At the defaults the gets ran at 0.573 of before and their p99 2.79 times; with every gate shut (hold 1s) 0.832 and 1.50; with the rebuild held to 16 MiB a second (recovery_ceiling) 0.803 and 1.57, both disjoint from the defaults. A failed device's copies move by host to the host's other pool volume, whose gate is its own (a filesystem's major:minor) though it shares titan's one 970 EVO with the tables, so it stayed open (0.986) and its writes went unpaced up to the 256 MiB a second ceiling. Fix candidates, each measured on the same harness against W7's budget and the rebuild's time: a gate kept by the drive under a volume; a lower solid state recovery ceiling (16 MiB settled the moves in 302 s against 91); O252's learned hold. A floor alone left the moves unfinished at 400 s. Left beside a slowed rebuild: 0.80 to 0.83 of the rate and 1.5 times the p99, the failed device's own gets and the slowed rebuild not told apart. Delivered with M40 as filed, by the user's decision of 2026-12-28. Its page is known-issues.md's item 549."
+      what: "A solid state device's gate is kept by the drive under its volume, so the Standard I/O of every volume on a drive shuts Bulk on all of them, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost left is recorded as the rebuild's floor."
+      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. Its cause isolated by i549-cause (2026-12-27, four rounds a side, shoal-spike-scan/results/m40/i549-drivers.md): the rebuild's own I/O at its unpaced rate. At the defaults the gets ran at 0.573 of before and their p99 2.79 times; with every gate shut (hold 1s) 0.832 and 1.50; with the rebuild held to 16 MiB a second (recovery_ceiling) 0.803 and 1.57, both disjoint from the defaults. A failed device's copies move by host to the host's other pool volume, whose gate is its own (a filesystem's major:minor) though it shares titan's one 970 EVO with the tables, so it stayed open (0.986) and its writes went unpaced up to the 256 MiB a second ceiling. Decided with the user on 2026-12-28: the fix tried first is a gate kept by the drive under a volume (the probe already finds the disk through sysfs), measured on i549-cause's harness against W7's budget and the rebuild's time; a lower solid state recovery ceiling (16 MiB settled the moves in 302 s against 91) and O252's learned hold are the fallbacks. A floor alone left the moves unfinished at 400 s. Left beside a slowed rebuild: 0.80 to 0.83 of the rate and 1.5 times the p99, the failed device's own gets and the slowed rebuild not told apart. Delivered with M40 as filed, by the user's decision of 2026-12-28. Its page is known-issues.md's item 549."
     acceptance:
       - performance: { text: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not", test: "shoal-spike-scan/results/m40/i549-drivers.md", status: met }
+      - unit: "Two roots on volumes of one drive share one gate, so a Standard read on one shuts Bulk on the other within its hold, and roots on two drives keep a gate each"
       - performance: "With the cause fixed, the gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio)"
-  - id: "Q64"
-    title: "Q64 Whether Standard on a kind whose default is Bulk needs a grant"
+  - id: "Q67"
+    title: "Q67 Whether Standard on a kind whose default is Bulk needs a grant"
     docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
     description:
       why: "Q63 took Standard and Bulk without a grant since a client may always ask for less, but for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more (item 537)."
       what: "Settled with the user: whether naming a level above a kind's default takes a grant, or Standard scans are held to a share of their own, recorded on contract.md."
-      details: "Opened 2026-12-27 by M40's security review, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. contract.md's Q64 row and latency-levels.md's questions name it."
+      details: "Opened 2026-12-27 by M40's security review as Q64, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. Renumbered Q67 on 2026-12-28 with the user, since the shoalctl plan's Q64 came first and the filesystem plan holds Q66. contract.md's Q67 row and latency-levels.md's questions name it."
     acceptance:
-      - feature: "contract.md's Q64 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
+      - feature: "contract.md's Q67 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done
@@ -3882,7 +3883,7 @@ nodes:
     description:
       why: "F177 takes F147's share of a link whatever competes, so at M40's exit each Zen1 member's part of a whole scan alone read 35 MiB a second over its 1 GbE link, against 131 unpaced."
       what: "A link's gate for Bulk, unpaced while nothing above Bulk is sent on the link, is priced against F147's share, one and two members answering one client, and kept or rejected by its rule."
-      details: "Filed 2026-12-27 by the user's decision at M40's delivery: the link's quarter kept for M40, this spike after it (`docs/src/future-work/scans/m40-exit.md`, its decisions). X43's leg 3 rejected a link's gate at 3.7 to 3.8 times the share's Standard p99 where two members answered one client; a scan alone was not its question. Method: X43's link leg at holds from milliseconds to a second, then M23's harness, Big alone and the cell beside a whole scan of Big, the gate against the share."
+      details: "Filed 2026-12-27 by the user's decision at M40's delivery: the link's quarter kept for M40, this spike after it (m40-exit.md's decisions). X43's leg 3 rejected a link's gate at 3.7 to 3.8 times the share's Standard p99 where two members answered one client; a scan alone was not its question. Method: X43's link leg at holds from milliseconds to a second, then M23's harness, Big alone and the cell beside a whole scan of Big, the gate against the share."
     acceptance:
       - feature: "The spike's predictions and the rule that would change the design are committed before any run"
       - performance: "A Standard connection's p99 beside a Bulk stream under a link's gate, one member and two answering one client, against F147's share, and a Bulk scan alone's rate under the gate, by hold (link-gate-standard-p99-ratio)"

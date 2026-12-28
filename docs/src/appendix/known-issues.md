@@ -1079,10 +1079,10 @@ floor, streams its answers unpaced where Bulk's are held to F147's share, and dr
 queued Bulk draws. Before M40 every scan was held to those limits.
 
 [Q63](../future-work/scans/contract.md) chose that Standard takes no grant, for a reason that does not hold for these
-three kinds. Whether it should is [Q64](../future-work/scans/contract.md), drawn in "Found on the way"; Q63 stands
+three kinds. Whether it should is [Q67](../future-work/scans/contract.md), drawn in "Found on the way"; Q63 stands
 meanwhile.
 
-**Fix direction:** Q64's answer: a grant for a level above a kind's default, or Standard scans held to a share of their
+**Fix direction:** Q67's answer: a grant for a level above a kind's default, or Standard scans held to a share of their
 own.
 
 ### 525. A floor's turns are taken by polling, so a rebuild's piece has no bound on its wait

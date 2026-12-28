@@ -121,7 +121,7 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
 - **A principal's unwritten answers share one allowance across levels** (F148's half of the budget), so a Bulk export
   whose answers its link's share holds can shed its own Standard page ([item 542](../appendix/known-issues.md)).
 - **Standard on a whole scan, a listing or an aggregate takes no grant,** and so takes Standard's places, apart from
-  Bulk's, by naming it ([item 537](../appendix/known-issues.md), its question Q64).
+  Bulk's, by naming it ([item 537](../appendix/known-issues.md), its question Q67).
 
 ## Invariants to uphold
 

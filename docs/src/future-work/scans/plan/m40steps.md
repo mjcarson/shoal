@@ -196,7 +196,7 @@ nodes:
     title: "Item 549's cause: an open gate or the failed device's own gets"
     status: "done"
     needs: ["m40-exit"]
-    docs: ["../m40-exit.md#item-549s-cause-isolated", "../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
+    docs: ["../m40-exit.md#item-549s-cause-isolated"]
     description:
       why: "At M40's exit a failed device's rebuild halved light gets' rate and quadrupled their p99, and whether M40's open gate or the failed device's own gets did it is unknown."
       what: "The drivers' failure arm named the cause: the rebuild's own I/O at its unpaced rate. With every gate shut, or the rebuild held to 16 MiB a second, the gets kept most of their rate, disjoint from the defaults."

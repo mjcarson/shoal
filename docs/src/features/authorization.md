@@ -84,7 +84,7 @@ auth:
   `[all, critical]`. A request at Critical without it is refused `Unauthorized` by name (*owner may not read Ledger at
   critical: it holds all on it*), never lowered; Standard and Bulk need nothing, ~~since a client may always ask for less~~
   though Standard asks for more than a whole scan's, a listing's or an aggregate's default, Bulk, and escapes every Bulk
-  limit with no grant: filed as [item 537](../appendix/known-issues.md), its question Q64. A cluster commits no grant naming it
+  limit with no grant: filed as [item 537](../appendix/known-issues.md), its question Q67. A cluster commits no grant naming it
   before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
   the activation. Since [F174](latency-levels-in-the-shard.md) it also decides a connection's place at its shard: a
   principal holding `critical` on any table or bucket, an admin, or anyone on a node that asks no authentication *may
