@@ -22,7 +22,9 @@ step.
 ## What it does
 
 **A share of each device's busy time.** Every device's pace (`TablePace`) holds the busy time a
-second that its node's scans may take of it together (~~`scans.device_time`~~ `levels.bulk.device_time` since
+second that its node's scans may take of it together, a device being the drive under its volumes since
+[Resolved #549](../appendix/resolved/device-gate-by-drive.md), so two volumes of one drive share one share and learn
+one cost a byte (~~`scans.device_time`~~ `levels.bulk.device_time` since
 [F175](latency-levels-at-a-device.md), 75 ms unless set; on a solid state device Bulk's floor while its gate is shut). It
 holds a tenth of that at once. A scan's read takes its device time from the share before it is
 issued, at what a byte of the device costs. Since F175 only a Bulk read takes it: a rotational device's always, a

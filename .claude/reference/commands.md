@@ -3063,6 +3063,27 @@ env $E sh shoal-spike-scan/results/m23-lab.sh snapshot
 env $E DRIVERS_SIDES="base shut ceiling" DRIVERS_LEVELS="shut=hold: 1s" DRIVERS_DEVICES="ceiling=recovery_ceiling: 16MiB" DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 400 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
 env $E sh shoal-spike-scan/results/m23-lab.sh fetch && env $E sh shoal-spike-scan/results/m23-lab.sh verify
 python3 -I shoal-spike-scan/results/m40/exit-drivers.py ../shoal-benchmarks/shoal-spike-scan/results/$X/m23
+# I549 (2026-12-28): a solid state device's gate kept by the drive under its volume (Resolved #549). The two rows of
+# the seam (volumes named by Paces::with_drives) and the probe's on this host's sysfs; then F179's object rows and
+# scan_admission in each mode
+reef test -p shoal-core --lib -- scans::tests::two_volumes_of_one_drive_share_its_gate scans::tests::roots_on_volumes_of_one_drive_name_one_media devices::probe::tests::a_volumes_drive_is_the_whole_disk_under_it
+reef test -p shoal --test scan_admission --test device_store
+SHOAL_TEST_ROTATIONAL=1 reef test -p shoal --test scan_admission --test device_store
+SHOAL_TEST_OBJECT_CACHE=64MiB reef test -p shoal --test scan_admission --test device_store
+reef test -p shoal-core --lib -- objects::lane
+# its lab A/B on i549-cause's harness: before (the fix's parent) against after (the fix), get100 at 2 and 16 in flight
+# with a pool device failed, the predictions shoal-spike-scan/results/m40/i549-fix-predictions.md. Worktrees
+# target/lab/i549-fix/wt-before and wt-after with the sibling forks linked into target/lab/i549-fix, built one after
+# the other; QUICK=1 at --event-timeout 1200 first, then four rounds at a timeout the quick pass gives (T). A node logs
+# each volume's drive once at INFO ("a volume's I/O is paced by the drive under it"), which titan's side node shows
+X=i549-fix; L=$PWD/target/lab/$X
+E="LAB=target/lab/$X BUILD=$L/wt-after DRIVERS_BEFORE=$L/wt-before DRIVERS_AFTER=$L/wt-after OBJECTS=$PWD/shoal-spike-scan/results/m40/exit-objects OUT=../shoal-benchmarks/shoal-spike-scan/results/$X DRIVERS_ONLY=1 DRIVERS_NO_BULK=1"
+env $E sh shoal-spike-scan/results/m23-lab.sh build-drivers
+env $E sh shoal-spike-scan/results/m23-lab.sh snapshot
+env $E QUICK=1 DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2,16 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout 1200 --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
+env $E DRIVER_ROUNDS=4 DRIVERS_SPEC="--objects get100 --object-sizes 1MiB --concurrency 2,16 --events device_fail --preload 100% --duration 90 --warmup 5 --runs 1 --event-timeout T --allow-neighbours" sh shoal-spike-scan/results/m23-lab.sh start
+env $E sh shoal-spike-scan/results/m23-lab.sh fetch && env $E sh shoal-spike-scan/results/m23-lab.sh verify
+python3 -I shoal-spike-scan/results/m40/exit-drivers.py ../shoal-benchmarks/shoal-spike-scan/results/$X/m23
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

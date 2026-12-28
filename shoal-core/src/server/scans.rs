@@ -343,7 +343,8 @@ impl ReadAt {
 /// while a foreground read is in flight on it, and those reads, a slot a shard.
 #[derive(Debug)]
 pub struct TablePace {
-    /// The device, by its number
+    /// The drive, by its number: the whole disk under the volumes its paths are on, or a volume sysfs lists no
+    /// disk under ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
     device: u64,
     /// What every shard's scans read of it a second together
     ceiling: Ceiling,
@@ -682,7 +683,7 @@ impl TablePace {
         self.woken_taught.load(Ordering::Relaxed)
     }
 
-    /// The device, by its number
+    /// The drive, by its number, or the volume where sysfs lists no disk under it (item 549)
     #[must_use]
     pub fn device(&self) -> u64 {
         self.device
@@ -1725,7 +1726,8 @@ fn device_of(path: &Path) -> Option<u64> {
 }
 
 /// Every device's pace on a node, each made the first time a shard asks for the device a table's
-/// archives are on
+/// archives are on, a device being the drive under a volume, so every volume of one drive shares one pace
+/// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
 #[derive(Debug)]
 pub struct Paces {
     /// How many shards the node runs, a slot each in every pace
@@ -1733,9 +1735,14 @@ pub struct Paces {
     /// How Bulk gives way at a device: a solid state one's hold, every device's floor and depth, and a
     /// rotational one's ceiling and trickle ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
     bulk: BulkLevel,
-    /// The devices a root names the media of, by their numbers, and whether each is rotational, read in
-    /// place of what the kernel says of them (F175)
+    /// The drives a root names the media of, by their numbers, and whether each is rotational, read in
+    /// place of what the kernel says of them (F175); a media is its drive's, whichever volume names it
+    /// (item 549)
     media: Vec<(u64, bool)>,
+    /// The drive under every volume a pace was asked for, by their numbers: the whole disk sysfs finds
+    /// under it, or the volume itself where sysfs lists none, read once a volume
+    /// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
+    volumes: Mutex<Vec<(u64, u64)>>,
     /// Every device's pace, few enough to find by a walk
     devices: Mutex<Vec<Arc<TablePace>>>,
 }
@@ -1753,33 +1760,52 @@ impl Paces {
             shards,
             bulk: bulk.clone(),
             media: Vec::new(),
+            volumes: Mutex::new(Vec::new()),
             devices: Mutex::new(Vec::new()),
         }
     }
 
-    /// The same paces, the devices of the roots that name their media taken as named, whatever the
+    /// The same paces, each volume named taken as on the drive named, in place of what sysfs says of it
+    ///
+    /// For tests, whose directories are on one filesystem, or on one sysfs lists no disk under.
+    ///
+    /// # Arguments
+    ///
+    /// * `drives` - Each volume and the drive it is on, by their numbers
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_drives(mut self, drives: &[(u64, u64)]) -> Self {
+        // each volume's drive as named, found before sysfs is asked
+        self.volumes.get_mut().unwrap_or_else(PoisonError::into_inner).extend_from_slice(drives);
+        self
+    }
+
+    /// The same paces, the drives of the roots that name their media taken as named, whatever the
     /// kernel says of them (F175)
     ///
     /// # Arguments
     ///
-    /// * `roots` - Each root that names its device's media, and the media it names
+    /// * `roots` - Each root that names its drive's media, and the media it names
     ///
     /// # Errors
     ///
-    /// When two roots on one device name different media, each named.
+    /// When two roots on one drive name different media, each named, whether they are on one volume or
+    /// on two of the drive ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md)).
     pub fn with_media(mut self, roots: &[(std::path::PathBuf, Media)]) -> Result<Self, String> {
-        // each root by its device, the first to name one standing for every root on it
+        // each root by the drive under its volume, the first to name one standing for every root on it, as a
+        // media is the drive's (item 549)
         let mut named: Vec<(u64, Media, &std::path::Path)> = Vec::with_capacity(roots.len());
         for (root, media) in roots {
-            let Some(device) = device_of(root) else {
+            let Some(volume) = device_of(root) else {
                 continue;
             };
+            let device = self.drive_of(volume, root);
             match named.iter().find(|(known, ..)| *known == device) {
-                // two roots on one device naming different media cannot both be right
+                // two roots on one drive naming different media cannot both be right
                 Some((_, other, first)) if other != media => {
                     return Err(format!(
-                        "storage roots {} and {} are on one device but name its media {} and {}; name one media \
-                         for every root on a device, or none for what the kernel says of it",
+                        "storage roots {} and {} are on one drive but name its media {} and {}; name one media \
+                         for every root on a drive, or none for what the kernel says of it",
                         first.display(),
                         root.display(),
                         media_name(*other),
@@ -1797,7 +1823,8 @@ impl Paces {
         Ok(self)
     }
 
-    /// The pace of the device a path is on, made the first time any shard asks for it
+    /// The pace of the drive a path is on, made the first time any shard asks for a path on any volume of it
+    /// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
     ///
     /// Returns none for a path that neither it nor any directory above it can be read from.
     ///
@@ -1822,11 +1849,27 @@ impl Paces {
     /// * `rotational` - Whether the device's claim found it rotational, none to probe it
     #[must_use]
     pub fn of_media(&self, path: &Path, rotational: Option<bool>) -> Option<Arc<TablePace>> {
-        let device = device_of(path)?;
+        // the volume the path is on, and its pace
+        let volume = device_of(path)?;
+        Some(self.of_volume(volume, path, rotational))
+    }
+
+    /// The pace of the drive under a volume a path is on, made the first time any shard asks for a path on
+    /// any volume of it, so every volume of one drive shares its gate, its floor, its depth and what a byte
+    /// of it costs ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The filesystem's device the path is on, by its number
+    /// * `path` - The path, whose disk the kernel is asked about where neither a root nor a claim names it
+    /// * `rotational` - Whether the device's claim found it rotational, none to probe it
+    fn of_volume(&self, volume: u64, path: &Path, rotational: Option<bool>) -> Arc<TablePace> {
+        // the drive under the volume, which every volume on it shares a pace of (item 549)
+        let device = self.drive_of(volume, path);
         // asked once a table a shard and once a slice, at their start, so the lock is no query's cost
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pace) = devices.iter().find(|pace| pace.device == device) {
-            return Some(pace.clone());
+            return pace.clone();
         }
         // what a root names of its device, or else what its claim found or the kernel says of its disk,
         // read once, as the pace is made: whether it is gated (F175) and whether its reads after its
@@ -1841,7 +1884,48 @@ impl Paces {
         };
         let pace = Arc::new(self.made(device, rotational));
         devices.push(pace.clone());
-        Some(pace)
+        pace
+    }
+
+    /// The drive a volume is on, which its pace is kept by: the whole disk sysfs finds under it, or the
+    /// volume itself where sysfs lists none, as it lists none for an anonymous device (btrfs, tmpfs,
+    /// overlayfs, NFS), read once a volume and said once in the node's log
+    /// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The filesystem's device, by its number
+    /// * `path` - A path on it, for the log
+    fn drive_of(&self, volume: u64, path: &Path) -> u64 {
+        // asked once a root, a table a shard and a slice, at their start, so the lock is no query's cost
+        let mut volumes = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, drive)) = volumes.iter().find(|(known, _)| *known == volume) {
+            return *drive;
+        }
+        // the whole disk under it, as sysfs says, or the volume on its own where it says nothing
+        let drive = match super::devices::probe::drive_of(volume) {
+            Some(drive) => {
+                tracing::event!(
+                    tracing::Level::INFO,
+                    msg = "a volume's I/O is paced by the drive under it",
+                    path = %path.display(),
+                    volume = %device_name(volume),
+                    drive = %device_name(drive),
+                );
+                drive
+            }
+            None => {
+                tracing::event!(
+                    tracing::Level::INFO,
+                    msg = "sysfs lists no drive under a volume, which is paced on its own",
+                    path = %path.display(),
+                    volume = %device_name(volume),
+                );
+                volume
+            }
+        };
+        volumes.push((volume, drive));
+        drive
     }
 
     /// A device's pace, made by what is known of its disk: a rotational one keeps the pace every
@@ -1878,6 +1962,16 @@ impl Paces {
     pub fn all(&self) -> Vec<Arc<TablePace>> {
         self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+}
+
+/// A device's number as the kernel writes it, `major:minor`
+///
+/// # Arguments
+///
+/// * `device` - The device, by its number
+fn device_name(device: u64) -> String {
+    // its two halves, as sysfs and ls write them
+    format!("{}:{}", libc::major(device), libc::minor(device))
 }
 
 /// A media's name as a config writes it
@@ -1927,7 +2021,7 @@ impl ScanResources {
     ///
     /// # Errors
     ///
-    /// When two storage roots on one device name different media (F175).
+    /// When two storage roots on one drive name different media (F175, item 549).
     pub fn new(conf: &Conf, shards: usize, objects: usize) -> Result<Self, String> {
         // every device's pace, the devices whose roots name their media taken as named (F175), a slot
         // a shard and one an object executor after them (F179)
@@ -1959,7 +2053,7 @@ impl ScanResources {
 
 #[cfg(test)]
 mod tests {
-    use super::{burst_of, IoKind, PagePace, PaceSlot, Paces, Placement, ReadAt, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
+    use super::{burst_of, device_of, IoKind, PagePace, PaceSlot, Paces, Placement, ReadAt, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
     use crate::server::conf::BulkLevel;
     use crate::shared::levels::LatencyLevel;
     use crate::shared::pools::Media;
@@ -2756,6 +2850,66 @@ mod tests {
         assert!(!named.open_to_bulk(now + Duration::from_secs(5)));
         drop(write);
         assert!(named.open_to_bulk(now + Duration::from_secs(5)));
+    }
+
+    /// [Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md). Two volumes of one drive
+    /// share the drive's pace, so a Standard read through either shuts Bulk on both, within the hold after it
+    /// ends, and a volume on another drive keeps a gate of its own, open throughout
+    #[test]
+    fn two_volumes_of_one_drive_share_its_gate() {
+        // a path for every volume, whose media each ask names solid state, and the default hold
+        let dir = std::env::temp_dir();
+        let hold = Duration::from_millis(5);
+        // volumes 1 and 2 on drive 10, as LVM's volumes on one SSD are, and volume 3 on drive 20
+        let paces = Paces::new(2, &BulkLevel::default().hold(hold)).with_drives(&[(1, 10), (2, 10), (3, 20)]);
+        let first = paces.of_volume(1, &dir, Some(false));
+        let second = paces.of_volume(2, &dir, Some(false));
+        let other = paces.of_volume(3, &dir, Some(false));
+        // one pace for the drive's two volumes, kept by the drive, and another for the other drive
+        assert!(Arc::ptr_eq(&first, &second), "two volumes of one drive have a pace each: {} and {}", first.device(), second.device());
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!((first.device(), other.device()), (10, 20));
+        assert_eq!(paces.all().len(), 2);
+        let now = Instant::now();
+        assert!(second.open_to_bulk(now) && other.open_to_bulk(now));
+        // a get's read at Standard through the first volume shuts the gate the second sees, and never the other drive's
+        let read = first.foreground(0, LatencyLevel::Standard);
+        assert!(!second.open_to_bulk(now + Duration::from_secs(1)));
+        assert!(other.open_to_bulk(now + Duration::from_secs(1)));
+        drop(read);
+        // shut within the hold past the look that saw it end, open past it
+        let later = now + Duration::from_secs(2);
+        assert!(!second.open_to_bulk(later));
+        assert!(!second.open_to_bulk(later + Duration::from_millis(4)));
+        assert!(second.open_to_bulk(later + hold));
+        assert!(other.open_to_bulk(later + Duration::from_millis(4)));
+    }
+
+    /// Two roots on volumes of one drive that name different media are refused, as two on one volume are: a
+    /// media is its drive's ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
+    #[test]
+    fn roots_on_volumes_of_one_drive_name_one_media() {
+        let bulk = BulkLevel::default();
+        // two roots on two filesystems, the temporary directory's and the crate's, taken as one drive's
+        let (tmp, crate_dir) = (std::env::temp_dir(), std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let volumes = [device_of(&tmp).expect("a volume"), device_of(&crate_dir).expect("a volume")];
+        let drives = [(volumes[0], u64::MAX), (volumes[1], u64::MAX)];
+        // naming one media is taken, and two refused by name
+        assert!(Paces::new(1, &bulk)
+            .with_drives(&drives)
+            .with_media(&[(tmp.clone(), Media::Rotational), (crate_dir.clone(), Media::Rotational)])
+            .is_ok());
+        let refused = Paces::new(1, &bulk)
+            .with_drives(&drives)
+            .with_media(&[(tmp.clone(), Media::Rotational), (crate_dir.clone(), Media::SolidState)])
+            .expect_err("two media for one drive were taken");
+        assert!(refused.contains(&tmp.display().to_string()) && refused.contains(&crate_dir.display().to_string()), "{refused}");
+        // and the media named is the drive's, whichever volume's path asks
+        let named = Paces::new(1, &bulk)
+            .with_drives(&drives)
+            .with_media(&[(tmp.clone(), Media::Rotational)])
+            .expect("one media for the drive");
+        assert_eq!(named.of_media(&crate_dir, Some(false)).expect("a device").gate(), None);
     }
 
     /// A solid state device's gate lets Bulk on unpaced while no Standard or Critical I/O was in flight

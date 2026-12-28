@@ -81,7 +81,9 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   counted. Standard and Critical are in flight on the device until the request is answered. Bulk is counted at its
   level and is in flight nowhere, so it holds nothing back.
 - A pace made for an object device and a table's are one pace, so **a Standard object read shuts a table scan's gate
-  on the same device, and a Standard get's read shuts a rebuild's.**
+  on the same device, and a Standard get's read shuts a rebuild's.** Since [Resolved #549](../appendix/resolved/device-gate-by-drive.md) the device is the
+  drive under the volume, so a slice on one LVM volume and a table's root on another of the same drive share one pace
+  too: a get on the tables' volume shuts a rebuild's writes to a pool volume beside it.
 
 **A Bulk piece passes its slice's gate or takes its floor**
 ([`bulk_gate`](code:shoal-core/src/server/objects/executor.rs::bulk_gate)).
@@ -174,8 +176,9 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
 - **A floor piece's time includes the executor's queueing.** It is measured from the gate to the answer, so under
   saturating cpu load a piece is charged more than the device's time.
 - **A device's slices on different executors share its one share**, but each has a floor permit of its own. Two slices
-  of one device may each have a piece at its floor at once, both taking from the one share.
-- **Two roots on one device that name different media are refused only with scans on.** With `scans.enabled: true`
+  of one device may each have a piece at its floor at once, both taking from the one share. Since
+  [Resolved #549](../appendix/resolved/device-gate-by-drive.md) so may the slices of two volumes of one drive, whose share is the drive's.
+- **Two roots on one ~~device~~ drive that name different media are refused only with scans on.** With `scans.enabled: true`
   the node's paces are the scans' and its start is refused by name (`ScanResources::new`). With scans off the object
   store makes its own (`own_paces`, `shoal-core/src/server/objects/mod.rs`): the node starts, says so once at WARN,
   and drops every root's named media, the agreeing ones too, so each object device's claim decides its pace.
@@ -193,8 +196,10 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
   load among them.~~ [M40's exit](../future-work/scans/m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation) measured
   the levels whole on the lab. Beside `get100` at saturation a failed device's moves settled in 126 s and a deep scrub
   ended in 85 s, each doing the same Bulk I/Os as at 2 in flight, at its floor where the gate was shut. A failed device
-  halved the gets' rate beside it at 2 in flight and raised their p99 four times, its cause not isolated
-  ([item 549](../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times)).
+  halved the gets' rate beside it at 2 in flight and raised their p99 four times, ~~its cause not isolated~~ the
+  rebuild's own I/O at an open gate on a pool volume of a drive whose other volumes took the foreground
+  ([item 549](../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times)),
+  whose gate is the drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md).
 
 ## Invariants to uphold
 

@@ -248,6 +248,44 @@ fn disk_of(name: &str) -> String {
     name.to_string()
 }
 
+/// The name of the whole disk under a block device, by the device's number
+///
+/// Returns none for a device sysfs lists no block device for: an anonymous one, which btrfs,
+/// tmpfs, overlayfs and NFS give a filesystem.
+///
+/// # Arguments
+///
+/// * `major` - The device's major number
+/// * `minor` - The device's minor number
+fn disk_name(major: u32, minor: u32) -> Option<String> {
+    // the block device sysfs lists under the number, where it lists one
+    let real = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    let name = real.file_name()?.to_string_lossy().into_owned();
+    // and the whole disk under it, through a device mapper's slaves and a partition's parent
+    Some(disk_of(&name))
+}
+
+/// The drive under a filesystem's device: the whole disk sysfs finds under it, through a device
+/// mapper's first slave and a partition's parent, by the disk's own number
+///
+/// Two LVM volumes or two partitions of one drive name one drive, which a device's pace is kept by
+/// ([Resolved #549](../../../../docs/src/appendix/resolved/device-gate-by-drive.md)). Returns none
+/// for an anonymous device, which btrfs, tmpfs, overlayfs and NFS give a filesystem, or one sysfs
+/// does not list.
+///
+/// # Arguments
+///
+/// * `device` - The filesystem's device, by its number, as `stat` gives it
+#[must_use]
+pub fn drive_of(device: u64) -> Option<u64> {
+    // the whole disk under the device, by its name
+    let disk = disk_name(libc::major(device), libc::minor(device))?;
+    // and its own number, as sysfs writes it
+    let text = std::fs::read_to_string(format!("/sys/class/block/{disk}/dev")).ok()?;
+    let (major, minor) = text.trim().split_once(':')?;
+    Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+}
+
 /// One attribute of a disk's queue, trimmed, if sysfs has it
 ///
 /// # Arguments
@@ -290,10 +328,7 @@ pub fn probe(path: &Path) -> std::io::Result<Facts> {
     let size_bytes = (fs.f_blocks as u64).saturating_mul(block);
     let free_bytes = (fs.f_bavail as u64).saturating_mul(block);
     // the disk under it, through sysfs, where it has one: a btrfs device is anonymous
-    let disk = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}"))
-        .ok()
-        .and_then(|real| real.file_name().map(|name| name.to_string_lossy().into_owned()))
-        .map(|name| disk_of(&name));
+    let disk = disk_name(major, minor);
     let rotational = disk
         .as_deref()
         .and_then(|disk| queue_attribute(disk, "rotational"))
@@ -352,7 +387,9 @@ fn lay_over(facts: &mut Facts, path: &Path, over: &ProbeOverride) {
 mod tests {
     use std::path::Path;
 
-    use super::{filesystem_name, lay_over, probe, stood_in_cache, Facts, ProbeOverride};
+    use std::os::unix::fs::MetadataExt;
+
+    use super::{drive_of, filesystem_name, lay_over, probe, stood_in_cache, Facts, ProbeOverride};
 
     /// [Resolved #457](../../../../docs/src/appendix/resolved/test-disk-that-names-no-cache.md).
     /// An override can say the kernel names no write cache, which reports none whatever sysfs said;
@@ -414,6 +451,49 @@ mod tests {
         assert!(on("xfs").refusal().is_none() && on("xfs").measured());
         assert!(on("ext4").refusal().is_none() && on("ext4").measured());
         assert!(on("zfs").refusal().is_none() && !on("zfs").measured());
+    }
+
+    /// [Resolved #549](../../../../docs/src/appendix/resolved/device-gate-by-drive.md). Every block
+    /// device sysfs lists is on a drive, a whole disk with no partition and built on nothing, which is
+    /// the device itself where it is one; an anonymous device, a btrfs or tmpfs filesystem's, has none
+    #[test]
+    fn a_volumes_drive_is_the_whole_disk_under_it() {
+        // a block device's number as sysfs writes it
+        let number = |dir: &Path| -> Option<u64> {
+            let text = std::fs::read_to_string(dir.join("dev")).ok()?;
+            let (major, minor) = text.trim().split_once(':')?;
+            Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+        };
+        // whether a block device is a whole disk: no partition of one, and built on nothing
+        let whole = |dir: &Path| {
+            !dir.join("partition").exists()
+                && std::fs::read_dir(dir.join("slaves")).map_or(true, |mut slaves| slaves.next().is_none())
+        };
+        // every block device sysfs lists, where it lists any
+        let class = Path::new("/sys/class/block");
+        let Ok(entries) = std::fs::read_dir(class) else {
+            return;
+        };
+        for entry in entries {
+            let dir = entry.expect("a block device").path();
+            let Some(device) = number(&dir) else {
+                continue;
+            };
+            let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            // its drive is the whole disk under it, which sysfs lists by that number
+            let drive = drive_of(device).unwrap_or_else(|| panic!("{name} is on no drive"));
+            let disk = std::fs::canonicalize(format!("/sys/dev/block/{}:{}", libc::major(drive), libc::minor(drive)))
+                .unwrap_or_else(|_| panic!("{name}'s drive {drive} is no block device"));
+            assert!(whole(&disk), "{name}'s drive {} is not a whole disk", disk.display());
+            // and a whole disk is its own drive
+            if whole(&dir) {
+                assert_eq!(drive, device, "{name} is a whole disk on another drive");
+            }
+        }
+        // an anonymous device, as /proc's is, is on none
+        let anonymous = std::fs::metadata("/proc").expect("/proc").dev();
+        assert_eq!(libc::major(anonymous), 0);
+        assert_eq!(drive_of(anonymous), None);
     }
 
     /// A real directory is probed: some filesystem, a device and a size

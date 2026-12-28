@@ -59,6 +59,11 @@ Two choices were made with the user on 2026-12-26:
   - `gate_takes()` counts the takes let through open and those held shut.
 - **A rotational device keeps today's pace**, whatever else uses it: its ceiling, its trickle while a Standard or
   Critical read is in flight, and its share.
+- **A device is the drive under a volume** since [Resolved #549](../appendix/resolved/device-gate-by-drive.md) (2026-12-28): every pace is keyed by the whole
+  disk sysfs finds under a path's filesystem, through a device mapper's slaves and a partition's parent
+  (`probe::drive_of`), so the Standard I/O of every volume on one drive shuts Bulk on all of them. ~~A device is its
+  filesystem's `major:minor`, so each LVM volume of one drive has a gate of its own.~~ A volume sysfs lists no drive
+  under, an anonymous one, keeps a pace of its own. A node logs each volume's drive once at INFO as it is first seen.
 - **A scan's level reaches its pace.** `ScanAsk.latency` is `LatencyLevel::or_default(page.latency, page_kind(page))`
   as admission resolves it, so an ordered page is Standard and a scan, a listing and an aggregate are Bulk. It is
   carried in `WalkAsk.latency` to the page's `PagePace` as a `ReadAt`.
@@ -93,8 +98,8 @@ Two choices were made with the user on 2026-12-26:
 - **A root's `media`** (`storage.default.filesystem.latency_sensitive.media`, `throughput_sensitive.media`, and a
   table's own) overrides the kernel's probe for that root's device.
   - `Storage::named_media()` lists every root that names one, and `Paces::with_media` maps each to its device before
-    any pace is made.
-  - Two roots on one device that name different media are refused by name at the start of a node whose scans are on
+    any pace is made, by its drive since [Resolved #549](../appendix/resolved/device-gate-by-drive.md): a media is the drive's, whichever volume names it.
+  - Two roots on one ~~device~~ drive that name different media are refused by name at the start of a node whose scans are on
     (`ScanResources::new`). With `scans.enabled: false` a node makes no table pace and no root's media is checked
     for its tables; since [F179](latency-levels-in-the-object-store.md) the object store's own paces read them, and
     there such a pair is said once at WARN and every root's named media dropped, each object device's claim deciding
@@ -148,7 +153,12 @@ Two choices were made with the user on 2026-12-26:
   foreground in the lab's workloads.
 - **A root whose device the probe cannot read is gated as solid state**, with no ceiling, a rotational disk under btrfs,
   ZFS, NFS or overlay among them ([item 541](../appendix/known-issues.md)). A root's `media` names it.
-- **Two roots on one device that name different media are refused only with scans on**; with scans off the object
+- ~~**A gate is a volume's.** Two LVM volumes of one drive have a gate each, so Bulk on a volume the foreground never
+  touches runs unpaced beside it (item 549).~~ A gate is its drive's since [Resolved #549](../appendix/resolved/device-gate-by-drive.md). **An anonymous
+  device (btrfs, tmpfs, overlay, NFS) still has a gate of its own volume**, a loop device is its own drive and not its
+  backing file's, and an LVM volume spanning drives is its first drive's. The depth, the floor's share, the learned cost
+  and a disk's ceiling and trickle are a drive's too, so two volumes of one drive share them.
+- **Two roots on one ~~device~~ drive that name different media are refused only with scans on**; with scans off the object
   store warns and drops them ([F179](latency-levels-in-the-object-store.md#limitations)).
 - **A Standard or Critical page is bounded by nothing at its device**: no place and no depth, only its own page's
   reads and `scans.pages_in_flight`.
@@ -191,6 +201,8 @@ Two choices were made with the user on 2026-12-26:
 | `a_standard_scan_read_is_never_held_and_is_counted_as_the_devices_read` | `shoal-core/src/server/scans.rs` | A Standard scan read waits for a place, teaches a cost, or leaves the gate open |
 | `a_devices_pace_follows_what_is_known_of_its_disk` | `shoal-core/src/server/scans.rs` | A solid state device is ungated, or a rotational one gated or given another ceiling |
 | `a_roots_named_media_overrides_the_probe` | `shoal-core/src/server/scans.rs` | A root's media is ignored, or two roots on one device naming different media are taken |
+| `two_volumes_of_one_drive_share_its_gate` (since [Resolved #549](../appendix/resolved/device-gate-by-drive.md)) | `shoal-core/src/server/scans.rs` | Two volumes of one drive have a gate each, so Standard I/O on one leaves Bulk open on the other |
+| `roots_on_volumes_of_one_drive_name_one_media` (since Resolved #549) | `shoal-core/src/server/scans.rs` | Two roots on volumes of one drive naming different media are taken |
 | `a_wal_batch_is_standard_io_on_its_device` | `shoal-core/src/server/wal/tests.rs` | A WAL's batch is not counted, or counted at another level |
 | `an_old_scans_pace_key_is_refused_by_name` | `shoal-core/src/server/conf.rs` | An old key is read, taken as absent when `null`, refused without its new name, or written back |
 | `a_disks_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` | `shoal-core/src/server/conf.rs` | `levels.bulk.disk` is read otherwise, or a zero is taken |
@@ -217,5 +229,6 @@ The ordered pages' pacing tests in `shoal/tests/ordered_pages.rs` name their pag
 - [F173](latency-levels-on-the-wire.md) and [F174](latency-levels-in-the-shard.md), M40's first two steps, and
   [F176](latency-levels-io-priority.md), its fourth
 - [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device), struck
+- [Resolved #549](../appendix/resolved/device-gate-by-drive.md): a device's gate kept by the drive under its volume
 - [O250](../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)
   and [O252](../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)

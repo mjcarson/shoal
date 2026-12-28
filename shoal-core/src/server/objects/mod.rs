@@ -105,7 +105,7 @@ pub fn plan(
 /// The object store's own device paces on a node whose scans are off, made from its Bulk level and the
 /// media its roots name as the scans' would be (F179)
 ///
-/// Two roots on one device that name different media are refused at the start of a node whose scans
+/// Two roots on one drive that name different media are refused at the start of a node whose scans
 /// are on; here the names are dropped, said once, and each device's claim decides it.
 ///
 /// # Arguments
@@ -119,7 +119,7 @@ fn own_paces(conf: &Conf, slots: usize) -> Paces {
         Err(why) => {
             tracing::event!(
                 tracing::Level::WARN,
-                msg = "two storage roots on one device name different media; each object device's claim decides its pace",
+                msg = "two storage roots on one drive name different media; each object device's claim decides its pace",
                 why = %why,
             );
             Paces::new(slots, &conf.levels.bulk)

@@ -528,7 +528,6 @@ async fn resident_in(client: &Client, tablet: u16) -> u32 {
 /// ([Resolved #443](../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
 #[tokio::test]
 async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Result<(), TestError> {
-    use std::os::unix::fs::MetadataExt;
     let temp_dir = utils::test_dir();
     // the archives on a device of their own, the maps and the index on the test's
     let Some(archives) = utils::second_device_dir(&temp_dir) else {
@@ -548,7 +547,8 @@ async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Re
     let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
     // the pages at Bulk, whose reads alone take their device's pace (F175)
     let _bulk = at_bulk();
-    let device = |path: &std::path::Path| std::fs::metadata(path).expect("a root").dev();
+    // each root's pace by the drive under it, as the node keys them (Resolved #549)
+    let device = |path: &std::path::Path| utils::drive_of(path).expect("a root");
     let pace_of = |device: u64| pool.scan_paces().into_iter().find(|pace| pace.device() == device);
     let archived = pace_of(device(archives.path())).expect("the archives' device's pace");
     // what a device's pace gave Bulk reads, through its gate open or held to its floor shut (F175)
@@ -624,7 +624,6 @@ async fn wait_index_committed(pool: &ShoalPool<PageDb>) {
 /// delta in memory, fewer than a mebibyte of them reached the device, and no window was learned from (2026-11-23)
 #[tokio::test]
 async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> Result<(), TestError> {
-    use std::os::unix::fs::MetadataExt;
     let temp_dir = utils::test_dir();
     // sensor 9's 36,000 days, its index committed by the next start
     let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_config(&temp_dir)).await?;
@@ -637,7 +636,8 @@ async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> R
     let conf = utils::with_media(conf, Media::Rotational);
     let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
     let _bulk = at_bulk();
-    let device = std::fs::metadata(temp_dir.path()).expect("a root").dev();
+    // the index's pace by the drive under its root, as the node keys it (Resolved #549)
+    let device = utils::drive_of(temp_dir.path()).expect("a root");
     let index_device = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the index's device's pace");
     assert_eq!((index_device.cost(), index_device.busy_time()), (0, Duration::ZERO), "something scanned the device first");
     // every entry in the index's runs on its device, none in its delta
@@ -661,7 +661,6 @@ async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> R
 /// disk joined into runs, and these 400 came to a few dozen reads, far short of the mebibyte a cost is learned from
 #[tokio::test]
 async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Result<(), TestError> {
-    use std::os::unix::fs::MetadataExt;
     let temp_dir = utils::test_dir();
     // the archives on a device of their own, which only the rows' reads read
     let Some(archives) = utils::second_device_dir(&temp_dir) else {
@@ -691,7 +690,8 @@ async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Res
         assert!(Instant::now() < deadline, "the rows never left memory");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let device = std::fs::metadata(archives.path()).expect("a root").dev();
+    // the archives' pace by the drive under their root, as the node keys it (Resolved #549)
+    let device = utils::drive_of(archives.path()).expect("a root");
     let archived = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the archives' device's pace");
     assert_eq!(archived.cost(), 0, "something scanned the archives' device first");
     // a page a row, its one partition a lone read of its archive

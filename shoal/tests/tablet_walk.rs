@@ -760,7 +760,6 @@ async fn a_scan_of_a_few_tablets_reads_its_map_no_further_than_its_last() -> Res
 /// ([item 445](../../docs/src/appendix/known-issues.md))
 #[tokio::test]
 async fn a_scans_map_reads_are_paced_by_the_device_the_map_lies_on() -> Result<(), TestError> {
-    use std::os::unix::fs::MetadataExt;
     let temp_dir = utils::test_dir();
     // the archives on a device of their own, the maps on the test's
     let Some(archives) = utils::second_device_dir(&temp_dir) else {
@@ -778,7 +777,8 @@ async fn a_scans_map_reads_are_paced_by_the_device_the_map_lies_on() -> Result<(
     pool.exit()?;
     drop(client);
     let (client, pool) = utils::start_with_conf::<WalkDb>(conf).await?;
-    let device = |path: &std::path::Path| std::fs::metadata(path).expect("a root").dev();
+    // each root's pace by the drive under it, as the node keys them (Resolved #549)
+    let device = |path: &std::path::Path| utils::drive_of(path).expect("a root");
     let pace_of = |device: u64| pool.scan_paces().into_iter().find(|pace| pace.device() == device);
     let maps = pace_of(device(temp_dir.path())).expect("a pace of the device the maps lie on");
     let taken = |pace: &shoal::server::scans::TablePace| pace.idle_bytes() + pace.trickled_bytes();

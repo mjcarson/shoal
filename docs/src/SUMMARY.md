@@ -845,6 +845,7 @@
   - [530. Seeded grants made where they are owed](appendix/resolved/seeded-grants-on-crossing.md)
   - [531. A bundle's connections in node order](appendix/resolved/critical-checkout-in-order.md)
   - [548. A scrub of a pool with nothing placed served at once](appendix/resolved/empty-pool-scrub-served.md)
+  - [549. A device's gate kept by its drive](appendix/resolved/device-gate-by-drive.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

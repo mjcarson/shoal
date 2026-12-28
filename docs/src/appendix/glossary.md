@@ -733,7 +733,8 @@ has fired, so a merge holds a write behind it for a goal and an item, never for 
 Medium's 100 ms goal made no such step real ([Compaction](../storage/compaction.md#a-merge-gives-its-shard-up-between-items)).
 
 **Scan pace** — One device's pace for the scans of the tables whose archives are on it, shared by
-every shard on it ([F119](../features/scan-pacing.md)). ~~A *ceiling*, `scans.ceiling` where named and
+every shard on it ([F119](../features/scan-pacing.md)), a device being the drive under the volumes its paths are on
+since [Resolved #549](resolved/device-gate-by-drive.md). ~~A *ceiling*, `scans.ceiling` where named and
 otherwise the one the kind of disk the kernel says it is on takes, 256 MiB a solid state one and 100 MiB a
 rotational one (O208), every byte a scan's page reads of an archive is drawn from, and a *trickle*,
 `scans.trickle`, it is drawn from too while any shard has a foreground read in flight on the device.~~

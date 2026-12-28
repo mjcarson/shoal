@@ -62,7 +62,8 @@ their second's worth, unchanged.
 
 A pace is made the first time a shard asks for the device a table's archives are on
 (`Paces::of`, by the device number of the archive directory, or of the nearest directory above it
-that exists), kept in the node's `ScanResources`, and set once on each table's `ArchiveMap` once the
+that exists, since [Resolved #549](../appendix/resolved/device-gate-by-drive.md) by the drive sysfs finds under that
+number), kept in the node's `ScanResources`, and set once on each table's `ArchiveMap` once the
 shard's tables are made (`FullArchiveMap::pace_every`). Every shard asking for one device is handed
 the one pace. A node that answers no scans makes none.
 
@@ -191,9 +192,12 @@ The two are kept apart, and the limitation is recorded.
   beside it ([W7](../future-work/scans/isolation.md#device)).~~ Since [F175](latency-levels-at-a-device.md) a solid
   state device's gate counts a WAL's batches and syncs, an intent log's writes and syncs, a merge and an order
   index's commit and merge as Standard I/O. **A rotational device's trickle still binds beside a read alone.**
-- **A device is its device number.** A btrfs subvolume or a stack of device-mapper targets can give
-  one disk two numbers, and so two paces; and a table root on a pool device's disk is paced apart
-  from that device's recovery ceiling.
+- ~~**A device is its device number.** A btrfs subvolume or a stack of device-mapper targets can give
+  one disk two numbers, and so two paces;~~ **A device is the drive under its number** since
+  [Resolved #549](../appendix/resolved/device-gate-by-drive.md), through a device mapper's slaves and a partition's
+  parent, so LVM volumes and partitions of one disk share one pace, ceiling and trickle. A btrfs subvolume's number is
+  anonymous and still has a pace of its own, as do a loop device and the drives past an LVM volume's first. And a table
+  root on a pool device's disk is paced apart from that device's recovery ceiling.
 - ~~**A device's ceiling knows only whether its disk is rotational** (O208). The probe tells a disk
   from a solid state device and nothing finer, so an Optane and a 970 EVO take one default, 256 MiB;
   the 970 EVO's share holds it far under that.~~ Since [F175](latency-levels-at-a-device.md) a solid state device has
