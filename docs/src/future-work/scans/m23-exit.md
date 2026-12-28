@@ -323,7 +323,11 @@ evidence. The puts' p99 before an event moved both ways: it was 5 ms worse befor
 and half a millisecond better before a scrub, in windows where only the build differed.
 
 The deep scrub of the pool, four thousand placement groups of 1 MiB objects, outlasted its event's
-600 s on both sides. A device failure settled in 26 s when no group had to wait for a slice it had
+600 s on both sides. (The cluster also had the tmdb schema's `bulk`, which no bucket is bound
+to, and a scrub of such a pool was never called served until
+[Resolved #548](../../appendix/resolved/empty-pool-scrub-served.md) (2026-12-28), so the event may
+have waited on `bulk` alone; when `fast`'s groups finished was not recorded.) A device failure
+settled in 26 s when no group had to wait for a slice it had
 left, and at the readers' grace, 300 s, when one did, as three of the four did
 ([item 348](../../appendix/known-issues.md#348-a-failed-devices-left-slice-waits-out-the-readers-grace-and-a-move-that-needs-it-waits-with-it)).
 

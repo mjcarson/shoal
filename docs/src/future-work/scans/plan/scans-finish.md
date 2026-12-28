@@ -46,14 +46,17 @@ nodes:
       - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
   - id: "I548"
     title: "Item 548: a scrub asked of a pool with nothing placed is never called served"
-    docs: ["../../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served"]
+    status: done
+    docs: ["../../../appendix/resolved/empty-pool-scrub-served.md"]
     description:
       why: "A pool's scrub is served once a counted group has reported the request, and a pool no bucket is bound to counts none, so following its scrub never ends and the bench's deep_scrub runs out its timeout."
       what: "A scrub asked of a pool whose map places no group is served at once, and the bench's deep_scrub finishes on a cluster with such a pool."
-      details: "Filed 2026-12-27 by M40's exit, whose drivers ran a deep scrub of fast and bulk on the tmdb schema: fast's 90 groups finished in about 100 s beside gets at concurrency 16, and the arm ran out its 1,200 s as unfinished, bulk never served. As old as the object store's follow (deep_against needs a counted group since F68 to F114); M23's exit's unfinished deep scrub had the same bulk. The exit measured its scrub with bulk left out (m23-lab.sh DRIVERS_NO_BULK=1). Its page is known-issues.md's item 548, in m40-exit's commit."
+      details: "Filed 2026-12-27 by M40's exit, whose drivers ran a deep scrub of fast and bulk on the tmdb schema: fast's 90 groups finished in about 100 s beside gets at concurrency 16, and the arm ran out its 1,200 s as unfinished, bulk never served. As old as the object store's follow (deep_against needs a counted group since F68 to F114); M23's exit's unfinished deep scrub had the same bulk. The exit measured its scrub with bulk left out (m23-lab.sh DRIVERS_NO_BULK=1). Fixed 2026-12-28 (Resolved #548, docs/src/appendix/resolved/empty-pool-scrub-served.md), in the admin's judgement alone, with no wire change: ScrubFigures::served holds at once where nothing_to_scrub does (no group placed, none counted, the kind's against None and none pending), and PoolReadiness::scrub_served never reads an answer with no source, one from before item 491, as nothing placed. shoaladm's follow names such a pool \"nothing placed: no bucket is bound to it\". The three rows failed against the unfixed tree and pass since; the fixture row passes alone in 39 s, and the eleven fixture rows that ask or read a scrub pass beside it. Decided with the user: criterion 2 met by the fixture row, which asks a deep scrub of every pool as deep_scrub does and judges each by PoolReadiness::scrub_served as Follow::Scrub does, and the shoaladm follow row, with no lab run of the bench."
     acceptance:
-      - unit: "ScrubFigures::served is true for a request of a pool with nothing placed and nothing counted, by a row in shoal-proto's scrub tests"
-      - integration: "The bench's deep_scrub on a cluster with a pool no bucket is bound to finishes once the bound pools' groups are served"
+      - unit: { text: "ScrubFigures::served is true for a request of a pool with nothing placed and nothing counted, by a row in shoal-proto's scrub tests", test: "shoal-proto/src/shared/scrub/tests.rs::a_scrub_of_a_pool_with_nothing_placed_is_served_at_once" }
+        status: met
+      - integration: { text: "The bench's deep_scrub on a cluster with a pool no bucket is bound to finishes once the bound pools' groups are served", test: "shoal/tests/cluster_fixture.rs::a_scrub_of_a_pool_with_nothing_placed_is_served_at_once" }
+        status: met
   - id: "I549"
     title: "Item 549: a failed device's rebuild beside light gets halves their rate and raises their p99 four times"
     docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]

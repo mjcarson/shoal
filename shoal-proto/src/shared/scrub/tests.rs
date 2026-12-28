@@ -293,6 +293,59 @@ fn a_scrub_is_served_only_once_every_placed_group_is_counted_once() {
     assert!(older.served(ScrubKind::Light, 1, &GroupTally::default()));
 }
 
+/// A scrub of a pool with nothing placed is served at once: the map places no group, no member's
+/// figures count one and none judged one against a request, so nothing is left to scrub at any
+/// count of requests. Figures that judge or count a group, and a pool with groups placed, are
+/// judged as before ([item 548](../../../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
+#[test]
+fn a_scrub_of_a_pool_with_nothing_placed_is_served_at_once() {
+    // no group placed, as the control leader's map places none for a pool no bucket is bound to
+    let nothing = GroupTally::default();
+    // nothing counted and nothing judged: served for either kind, however many requests were made
+    for kind in ScrubKind::ALL {
+        for requested in [1, 2, 40] {
+            assert!(
+                ScrubFigures::default().served(kind, requested, &nothing),
+                "a {kind:?} scrub of a pool with nothing placed was not served at request {requested}"
+            );
+        }
+    }
+    // figures that judge a group against an empty tally are an answer from before item 491, which
+    // counts and places none: judged by their pending groups alone, as they were
+    let pending = ScrubFigures {
+        deep_against: Some(1),
+        deep_pending: 2,
+        ..ScrubFigures::default()
+    };
+    assert!(!pending.served(ScrubKind::Deep, 1, &nothing), "{pending:?}");
+    let finished = ScrubFigures {
+        deep_against: Some(1),
+        ..ScrubFigures::default()
+    };
+    assert!(finished.served(ScrubKind::Deep, 1, &nothing), "{finished:?}");
+    assert!(!finished.served(ScrubKind::Deep, 2, &nothing), "judged against an older request: {finished:?}");
+    // a pending group with no request judged is not nothing to scrub
+    let unjudged = ScrubFigures {
+        light_pending: 1,
+        ..ScrubFigures::default()
+    };
+    assert!(!unjudged.served(ScrubKind::Light, 1, &nothing), "{unjudged:?}");
+    // figures that count a group against an empty tally, as a member still leading a group of a
+    // pool the map places none for: not served
+    let mut one = GroupTally::default();
+    one.add(GroupId(7));
+    let counted = ScrubFigures {
+        counted: one,
+        ..ScrubFigures::default()
+    };
+    assert!(!counted.served(ScrubKind::Light, 1, &nothing), "{counted:?}");
+    assert!(!noted(&[GroupId(7)]).served(ScrubKind::Light, 1, &nothing));
+    // and a pool with a group placed is never served by figures that count nothing
+    for kind in ScrubKind::ALL {
+        assert!(!ScrubFigures::default().served(kind, 1, &one), "{kind:?}");
+    }
+}
+
 /// A tally's sum wraps, and tallies add up to the tally of every group they counted, whichever
 /// way they are grouped (item 491)
 #[test]

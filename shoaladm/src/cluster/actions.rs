@@ -1270,7 +1270,8 @@ impl Follow {
             }
             Follow::Move => record["phase"] == "Done",
             // every pool an operator asked a scrub of has every stripe group the map places
-            // counted once and none pending, judged against its latest request (item 491)
+            // counted once and none pending, judged against its latest request (item 491), or
+            // places none at all (item 548)
             Follow::Scrub(kind) => {
                 let Ok(pools) = shoal::serde_json::from_value::<Vec<PoolReadiness>>(record.clone()) else {
                     return false;
@@ -1365,7 +1366,10 @@ impl Follow {
                         scrub.stale,
                         scrub.corrupt
                     ));
-                    if against.is_none_or(|against| against < pool.scrub_requests.of(kind)) {
+                    // a pool with nothing placed has nothing to report, and is served at once (item 548)
+                    if pool.nothing_to_scrub(kind) {
+                        lines.push("  (nothing placed: no bucket is bound to it)".to_string());
+                    } else if against.is_none_or(|against| against < pool.scrub_requests.of(kind)) {
                         lines.push("  (no member has reported the request yet)".to_string());
                     }
                     // a group no member's figures count, or one counted twice, holds the scrub as a
@@ -2029,6 +2033,65 @@ mod tests {
         let local = follow.render(Uuid::nil(), &counted(2, 3, "local"));
         assert!(local.iter().any(|line| line.contains("read through the leader at 10.0.0.9:12000")), "{local:?}");
         assert!(!follow.render(Uuid::nil(), &counted(3, 6, "leader")).iter().any(|line| line.contains("read through")));
+    }
+
+    /// A scrub asked of a pool with nothing placed is followed as served: no bucket is bound to
+    /// it, so it places no group and its figures judge none, and following every pool asked waits
+    /// on the others alone and names it so. An answer from a node before item 491, which names no
+    /// source, is judged as it was ([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
+    #[test]
+    fn a_scrub_of_a_pool_with_nothing_placed_is_followed_as_served() {
+        use shoal::shared::scrub::ScrubKind;
+        use uuid::Uuid;
+        let follow = Follow::Scrub(ScrubKind::Deep);
+        // fast holds three stripe groups, some pending; spare places none and no member's figures
+        // count one, as the control leader answers for a pool no bucket is bound to
+        let pools = |pending: u64| {
+            json!([
+                {
+                    "pool": "fast", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                    "devices": 3, "serving": 3, "domains": 3, "serving_domains": 3, "free_bytes": 0,
+                    "scrub_requests": {"deep": 1, "light": 0},
+                    "scrub_groups": {"count": 3, "sum": 6},
+                    "source": "leader",
+                    "recovery": {"scrub": {"deep_against": 1, "deep_pending": pending, "counted": {"count": 3, "sum": 6}}}
+                },
+                {
+                    "pool": "spare", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                    "devices": 3, "serving": 3, "domains": 3, "serving_domains": 3, "free_bytes": 0,
+                    "scrub_requests": {"deep": 1, "light": 0},
+                    "source": "leader"
+                }
+            ])
+        };
+        // not done while fast is pending, and done once it is served, spare holding nothing back
+        assert!(!follow.is_done(&pools(1)));
+        assert!(follow.is_done(&pools(0)));
+        // the render names spare as having nothing placed, never as waiting on a member's report
+        let lines = follow.render(Uuid::nil(), &pools(1));
+        assert!(lines.iter().any(|line| line.contains("spare deep scrub 1: 0 tablet groups pending")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("nothing placed: no bucket is bound to it")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("no member has reported")), "{lines:?}");
+        assert_eq!(follow.render(Uuid::nil(), &pools(0))[0], format!("following {}: done", Uuid::nil()));
+        // the same pools from a node before item 491, which names no source and places no group:
+        // fast is judged by its pending groups alone, and spare, judged by none, is not served
+        let older = json!([
+            {
+                "pool": "fast", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                "devices": 3, "serving": 3, "domains": 3, "serving_domains": 3, "free_bytes": 0,
+                "scrub_requests": {"deep": 1, "light": 0},
+                "recovery": {"scrub": {"deep_against": 1, "deep_pending": 0}}
+            },
+            {
+                "pool": "spare", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                "devices": 3, "serving": 3, "domains": 3, "serving_domains": 3, "free_bytes": 0,
+                "scrub_requests": {"deep": 1, "light": 0}
+            }
+        ]);
+        assert!(!follow.is_done(&older));
+        let lines = follow.render(Uuid::nil(), &older);
+        assert!(lines.iter().any(|line| line.contains("no member has reported the request yet")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("nothing placed")), "{lines:?}");
     }
 
     /// A scrub served short of a holder is followed as served and says so: in its first line, in a

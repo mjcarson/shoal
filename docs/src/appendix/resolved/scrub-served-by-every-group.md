@@ -64,7 +64,10 @@ groups the map places, none pending.**
   to the pool, its stripe table read from the bucket's committed record (`BucketRecord::stripe_table`) and its groups
   from `TabletMap::groups_of`, the same sets every node builds its own groups from (`placed_stripe_groups`).
 - **`ScrubFigures::served(kind, requested, placed)`** holds only when `counted` equals `placed` as well. A group
-  counted twice where another is missed has the right count and the wrong sum. Every reader asks
+  counted twice where another is missed has the right count and the wrong sum. Since
+  [Resolved #548](empty-pool-scrub-served.md) it holds at once for a pool with nothing placed, counted or judged
+  (`nothing_to_scrub`), which this rule alone never served: no member reports a request for a pool no bucket is bound
+  to. Every reader asks
   `PoolReadiness::scrub_served`: `shoaladm`'s `Follow::Scrub`, and so `shoalctl`'s, and the fixture's `scrub_served`.
 - **Where the scrubs stand is read from the members heard from lately.** The control leader keeps every member's last
   figures until its own lead changes, a removed member's too. A member gone quiet still counted the groups it led,
@@ -111,7 +114,8 @@ passed 10 runs of 10 (65 to 66 s), and item 475's two rows 20 of 20 each (`unexp
   from one set of reports and the tally from another would judge one group's cursor against another's count.
 - **A member's gauges count while its figures are younger than `stats_stale_after`.** Its counters always count.
 - **An answer from a node before this fix counts no group and places none**, and is judged by its pending groups
-  alone, as it was. A member before it counts none in a cluster whose leader places them, so no scrub is called
+  alone, as it was. It names no `source`, so since [Resolved #548](empty-pool-scrub-served.md) it is never read as a
+  pool with nothing placed. A member before it counts none in a cluster whose leader places them, so no scrub is called
   served until every member runs it: the safe side, through an upgrade.
 
 ## Still open
@@ -123,6 +127,10 @@ passed 10 runs of 10 (65 to 66 s), and item 475's two rows 20 of 20 each (`unexp
   `counted` ([todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).~~ ✅
   [F172](../../features/scrub-shortfall.md): a pool's figures count the placement groups its last passes judged without
   a holder (`light_short`, `deep_short`) beside `counted`, and a follow says a scrub was served short of one.
+
+- ~~**A pool with nothing placed is never served.**~~ ✅ Found by M40's exit and fixed as
+  [Resolved #548](empty-pool-scrub-served.md): its figures count no group and judge none against a request, so this
+  page's rule could not serve it. A pool with nothing placed, counted or judged is served at once.
 
 ## Tests
 

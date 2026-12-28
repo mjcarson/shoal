@@ -173,7 +173,9 @@ starts beside one.
   light is asked for: committed as a count of requests on the pool map, which every leader of the
   pool's groups begins a pass for at once, and followed until ~~no group of the pool is pending~~
   every stripe group the map places for the pool is counted once and none is pending
-  ([Resolved #491](../appendix/resolved/scrub-served-by-every-group.md)). A member that does not lead the control group holds
+  ([Resolved #491](../appendix/resolved/scrub-served-by-every-group.md)). A pool the map places no group of, as one no
+  bucket is bound to, has nothing to scrub and is served at once, its follow saying `nothing placed`
+  ([Resolved #548](../appendix/resolved/empty-pool-scrub-served.md)). A member that does not lead the control group holds
   its own groups' figures alone: its answer says so (`source: local`) and names the leader to read through.
   Since [F93](operations-and-the-real-cluster.md#the-operators-surface) a scrub is **narrowed** by
   `scrub <pool> [light|deep] [bucket <name> | device <id> | slice <id> <index>]`: the request still
@@ -193,7 +195,7 @@ starts beside one.
 - **`status`** shows a device's checksum failures and the chunks it holds set aside, once either is
   more than none.
 - **The bench** has a new object arm event, `deep_scrub`: every pool asked for a deep scrub at
-  `--event-at`, done once ~~no group of any is pending~~ every stripe group of each is counted once and none is pending. It takes no node down, so an attached cluster
+  `--event-at`, done once ~~no group of any is pending~~ every stripe group of each is counted once and none is pending, a pool with no group placed served at once ([Resolved #548](../appendix/resolved/empty-pool-scrub-served.md)). It takes no node down, so an attached cluster
   may run it with `--yes-events`.
 
 ### The fixture
@@ -453,13 +455,15 @@ rate leg left an empty device directory it had made on titan, removed by hand
 | `placement_state` `a_scrub_cursor_moves_only_forward_and_from_where_it_was_read`, `a_command_round_trips_its_bytes` | A step skips or repeats a placement group, a scrub moves an epoch, or a command does not read back |
 | `scrub` `a_span_reads_as_it_is_written`, `a_window_holds_its_hours`, `a_policy_reads_from_a_pool`, `a_pass_is_due_by_its_schedule`, `an_operators_request_runs_at_once`, `a_stagger_spreads_groups_over_the_interval`, `figures_count_pending_groups_and_the_oldest_finish`, `a_kind_reads_and_crosses` | The schedule begins a pass early, late, outside its window or never, or the figures say a pool is scrubbed when a group is pending |
 | `scrub` `a_scrub_is_served_only_once_every_placed_group_is_counted_once`, `group_tallies_add_up_wrapping`, `taking_cursors_keeps_the_counters` | Figures that count a group twice and miss another, or miss one, are served, or a quiet member's counters drop out of the sums (Resolved #491) |
+| `scrub` `a_scrub_of_a_pool_with_nothing_placed_is_served_at_once` | A scrub of a pool with nothing placed, counted or judged is never served, or figures that judge or count a group are served by an empty tally (Resolved #548) |
 | `placement_state` `a_scrubs_steps_count_what_they_passed_over`, `a_step_that_counts_is_a_tag_of_its_own`; `scrub` `figures_count_groups_judged_short_and_passes_that_did_not_count` | A pass's count of placement groups judged without a holder is wrong, or the figures do not add it up ([F172](scrub-shortfall.md)) |
 | `cluster_fixture` `a_scrub_served_short_of_a_holder_says_so_until_a_pass_reaches_it`, `a_scrub_pass_before_wire_29_does_not_count_what_it_passed_over` | A scrub served with a holder down does not say so, on every copy, until a later pass reaches it, or a step before wire 29 says it (F172) |
 | `cluster_fixture` `a_scrubs_end_is_not_read_from_one_members_groups` | A member that does not lead the control group calls a scrub served while the leader's groups have not begun it, or names no leader (Resolved #491) |
+| `cluster_fixture` `a_scrub_of_a_pool_with_nothing_placed_is_served_at_once` | A deep scrub asked of every pool never ends while one pool has no bucket bound to it (Resolved #548) |
 | `chunk` `a_verification_and_its_verdicts_round_trip`, `a_listing_and_a_background_request_round_trip` | A verification, its verdicts, the scrub flag or a listing's quarantined and staged chunks do not read back |
 | `slice` `a_placement_group_is_listed_in_pages` | A staged chunk is listed as one in place |
 | `admin` `admin_bodies_round_trip` | A scrub is not a mutation, so a principal who is not an admin may send one |
-| `actions` `a_scrub_parses_and_is_followed_until_no_group_is_pending`, `pools_are_read_and_drawn`, `a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so` | `scrub` sends another request, is called done while a group is pending or its figures do not count each placed group once, a `local` answer names no leader, or `pools` loses its scrub line |
+| `actions` `a_scrub_parses_and_is_followed_until_no_group_is_pending`, `pools_are_read_and_drawn`, `a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so`, `a_scrub_of_a_pool_with_nothing_placed_is_followed_as_served` | `scrub` sends another request, is called done while a group is pending or its figures do not count each placed group once, is never done while a pool asked places nothing (Resolved #548), a `local` answer names no leader, or `pools` loses its scrub line |
 | `spec` `object_arms_carry_device_and_node_events` | An object arm loses its deep scrub event, or an attached cluster is refused one |
 
 ## Related

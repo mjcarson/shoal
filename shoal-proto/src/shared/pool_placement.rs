@@ -708,12 +708,14 @@ impl PoolReadiness {
         self.short.is_empty()
     }
 
-    /// Whether an operator's latest request of a kind of scrub of it is served: asked, every stripe
-    /// group the map places counted once, and none of them pending
-    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md))
+    /// Whether an operator's latest request of a kind of scrub of it is served: asked, and every
+    /// stripe group the map places counted once and none of them pending
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)), or none
+    /// placed at all ([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
     ///
-    /// An answer from a node before item 491 counts no groups and places none, so it is judged by
-    /// its pending groups alone, as it was.
+    /// An answer from a node before item 491 names no source, counts no groups and places none, so
+    /// it is never read as a pool with nothing placed, and is judged by its pending groups alone,
+    /// as it was: an older leader that has heard from no member calls no pool served.
     ///
     /// # Arguments
     ///
@@ -722,7 +724,25 @@ impl PoolReadiness {
     pub fn scrub_served(&self, kind: crate::shared::scrub::ScrubKind) -> bool {
         // the latest request of the kind, if one was made
         let requested = self.scrub_requests.of(kind);
-        requested > 0 && self.recovery.scrub.served(kind, requested, &self.scrub_groups)
+        // an answer from before item 491 read as nothing placed, which its judgement never was
+        let older = self.source.is_empty() && self.recovery.scrub.nothing_to_scrub(kind, &self.scrub_groups);
+        requested > 0 && !older && self.recovery.scrub.served(kind, requested, &self.scrub_groups)
+    }
+
+    /// Whether a scrub of a kind of it has nothing to wait on: the map places none of its stripe
+    /// groups, as for a pool no bucket is bound to, and no member's figures count or judge one
+    /// ([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
+    ///
+    /// Never true of an answer from a node before item 491, which names no source and places no
+    /// group whatever its pool holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub fn nothing_to_scrub(&self, kind: crate::shared::scrub::ScrubKind) -> bool {
+        // an answer that names whose figures it holds, with nothing placed, counted or judged
+        !self.source.is_empty() && self.recovery.scrub.nothing_to_scrub(kind, &self.scrub_groups)
     }
 }
 

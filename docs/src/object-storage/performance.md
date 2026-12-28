@@ -138,7 +138,9 @@ Each is cut into before, during and after as a kill or a rebalance is today. As 
 restarted with a device added, set aside before the arm's preload by failing it and emptying its
 directory at the event. Both are done once every pool's moves settled. Object arms carry `kill` and
 `stop` too; ~~a deep scrub's event is M17's~~ and since [F89](../features/scrub-and-repair.md#operations)
-`deep_scrub`, every pool asked for a deep scrub, done once no group of any is pending.
+`deep_scrub`, every pool asked for a deep scrub, done once no group of any is pending; a pool with no group
+placed, such as one no bucket is bound to, is served at once since
+[Resolved #548](../appendix/resolved/empty-pool-scrub-served.md).
 
 ### The bench's own cluster
 

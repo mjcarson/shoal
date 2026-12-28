@@ -996,13 +996,40 @@ impl ScrubFigures {
         }
     }
 
+    /// Whether a pool has nothing for a scrub of a kind to wait on: the map places none of its
+    /// groups, no member's figures count one, and none judged one against a request
+    /// ([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
+    ///
+    /// A pool no bucket is bound to places no stripe group, so no member counts one or reports a
+    /// request for it, and a scrub of it has nothing to scrub. Figures that judge a group against
+    /// a request with none placed are an answer from a node before item 491, which counts and
+    /// places none: they are never nothing to scrub, and are judged by their pending groups.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    /// * `placed` - The groups the map places for the pool
+    #[must_use]
+    pub fn nothing_to_scrub(&self, kind: ScrubKind, placed: &GroupTally) -> bool {
+        // what any member judged of the kind: the request its groups were judged against, and
+        // how many are pending
+        let (against, pending) = match kind {
+            ScrubKind::Light => (self.light_against, self.light_pending),
+            ScrubKind::Deep => (self.deep_against, self.deep_pending),
+        };
+        // no group placed, none counted, none judged and none pending
+        placed.is_empty() && self.counted.is_empty() && against.is_none() && pending == 0
+    }
+
     /// Whether every group placed has finished a pass of a kind that serves a count of requests,
     /// judged against that count or a later one
     ///
     /// The figures must count every group placed, each once: a group no member's figures count is
     /// as unfinished as one they count pending, and a lead that moved between two members' reports
     /// leaves a group counted twice or not at all
-    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)). A pool
+    /// with nothing placed, counted or judged has nothing to scrub, so any request of it is served
+    /// at once ([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md)).
     ///
     /// # Arguments
     ///
@@ -1011,6 +1038,10 @@ impl ScrubFigures {
     /// * `placed` - The groups the map places for the pool
     #[must_use]
     pub fn served(&self, kind: ScrubKind, requested: u64, placed: &GroupTally) -> bool {
+        // a pool with no group to wait on is served whatever was asked of it (item 548)
+        if self.nothing_to_scrub(kind, placed) {
+            return true;
+        }
         // every group placed counted, each once
         let covered = self.counted == *placed;
         // and none of them pending, judged against the request or a later one

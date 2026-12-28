@@ -32506,6 +32506,64 @@ async fn a_scrubs_end_is_not_read_from_one_members_groups() -> Result<(), Fixtur
     Ok(())
 }
 
+/// A scrub asked of a pool with nothing placed is served at once
+/// ([item 548](../../docs/src/appendix/resolved/empty-pool-scrub-served.md))
+///
+/// Three nodes on three hosts, a device each. `fast` holds the object bucket, and `spare`, three
+/// copies on the same devices, holds no bucket, as the tmdb schema's `bulk` holds none. A deep scrub
+/// is asked of both, as the bench's `deep_scrub` asks every pool. Read through the control leader,
+/// `spare` places no stripe group and is served at once, and both are served once `fast`'s groups
+/// finish: what `shoaladm`'s follow of the scrub waits on, `PoolReadiness::scrub_served` on every
+/// pool asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrub_of_a_pool_with_nothing_placed_is_served_at_once() -> Result<(), FixtureError> {
+    use shoal::shared::pool_placement::PoolReadiness;
+    use shoal::shared::pools::{BindingSpec, PoolsConf};
+    // fast holds the object bucket; spare, on the same devices, holds none
+    let mut pools = PoolsConf::default();
+    pools.pools.insert("fast".to_string(), three_copies());
+    pools.pools.insert("spare".to_string(), three_copies());
+    pools.buckets.insert(
+        cluster::schema::OBJECT_BUCKET.to_string(),
+        BindingSpec {
+            pool: "fast".to_string(),
+        },
+    );
+    let mut builder = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .pools(pools);
+    for node in 0..3 {
+        builder = builder.host(node, format!("h{node}")).devices(node, &[("d0", "ssd", 1)]);
+    }
+    let mut cluster = builder.start().await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    // an object, so fast's stripe groups hold placement state, as every scrub row's do
+    let client = objects_client(cluster.node(0).endpoints.client.to_string()).await?;
+    put_when_ready(&client, "spare.bin", &object_bytes(1 << 20, 670), Duration::from_secs(60)).await?;
+    drop(client);
+    // a deep scrub of both, as the bench's deep_scrub asks every pool
+    scrub_pool_now(&mut cluster, 0, "fast", "deep")?;
+    scrub_pool_now(&mut cluster, 0, "spare", "deep")?;
+    // read through the control leader, which holds every member's figures: spare is served at once
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    let status = wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(30), "the spare pool's deep scrub served", |status| {
+        pool_scrub_served(status, "spare", "deep")
+    })?;
+    // since the map places none of its groups and no member's figures count one
+    let spare = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "spare").cloned().unwrap_or_default();
+    let readiness: PoolReadiness = serde_json::from_value(spare.clone()).expect("the spare pool's answer decodes");
+    assert!(readiness.scrub_groups.is_empty(), "the map places groups of a pool no bucket is bound to: {spare}");
+    assert!(readiness.recovery.scrub.counted.is_empty(), "{spare}");
+    assert_eq!(readiness.source, "leader", "{spare}");
+    // and both once fast's groups have finished, as shoaladm's follow judges every pool asked
+    wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(300), "both pools' deep scrubs served", |status| {
+        ["fast", "spare"].iter().all(|pool| pool_scrub_served(status, pool, "deep"))
+    })?;
+    Ok(())
+}
+
 /// A scrub served while a holder's node is down says so until a pass reaches it
 /// ([F172](../../docs/src/features/scrub-shortfall.md))
 ///
@@ -36806,6 +36864,19 @@ fn flip_unit(cluster: &Cluster, node: usize, object: u128, stripe: u64, unit: u6
 /// * `via` - The node
 /// * `kind` - `light` or `deep`
 fn scrub_now(cluster: &mut Cluster, via: usize, kind: &str) -> Result<(), FixtureError> {
+    // the pool every scrub row's bucket is bound to
+    scrub_pool_now(cluster, via, "fast", kind)
+}
+
+/// Ask a pool for a scrub through a node, as an operator does
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `via` - The node
+/// * `pool` - The pool
+/// * `kind` - `light` or `deep`
+fn scrub_pool_now(cluster: &mut Cluster, via: usize, pool: &str, kind: &str) -> Result<(), FixtureError> {
     use shoal::shared::protocol::error::ErrorCode;
     // one operation for every try, so a repeat of one that landed is answered as it was
     let op = uuid::Uuid::new_v4();
@@ -36816,7 +36887,7 @@ fn scrub_now(cluster: &mut Cluster, via: usize, kind: &str) -> Result<(), Fixtur
         let request = serde_json::json!({
             "op": op,
             "expected_version": version,
-            "kind": { "Scrub": { "pool": "fast", "kind": kind } },
+            "kind": { "Scrub": { "pool": pool, "kind": kind } },
         });
         let reply = cluster.node_mut(via).command(&format!("ADMIN {request}"))?;
         // a version that moved between the read and the ask, as a node's view lagging its leader's
@@ -36871,8 +36942,22 @@ fn wait_scrubbed(cluster: &mut Cluster, via: usize, kind: &str, within: Duration
 /// * `status` - A `PoolStatus` read's answer
 /// * `kind` - `light` or `deep`
 fn scrub_served(status: &serde_json::Value, kind: &str) -> bool {
+    // the pool every scrub row's bucket is bound to
+    pool_scrub_served(status, "fast", kind)
+}
+
+/// Whether a `PoolStatus` read's answer calls a pool's latest request for a kind of scrub served,
+/// as `PoolReadiness::scrub_served` judges it for `shoaladm`: every stripe group the map places
+/// counted once and finished (item 491), or none placed at all (item 548)
+///
+/// # Arguments
+///
+/// * `status` - A `PoolStatus` read's answer
+/// * `name` - The pool
+/// * `kind` - `light` or `deep`
+fn pool_scrub_served(status: &serde_json::Value, name: &str, kind: &str) -> bool {
     // the pool's own answer, if it has one
-    let Some(pool) = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "fast") else {
+    let Some(pool) = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == name) else {
         return false;
     };
     // read as the readiness it is, and judged as every reader of it judges it

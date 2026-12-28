@@ -30,8 +30,8 @@ its unpaced rate ([item 549](../../appendix/known-issues.md#549-a-failed-devices
   held to 1.02 and 1.04 and the whole scan beside it took 3.5 s, against 24.8 s at the defaults
   ([O255](../../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain)).
   What A broke was the link's quarter: the cell's read p99 1.37 of before.
-- **Two items were found.** A scrub asked of a pool with nothing placed is never called served
-  ([item 548](../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served)),
+- **Two items were found.** A scrub asked of a pool with nothing placed ~~is~~ was never called served
+  ([item 548](../../appendix/resolved/empty-pool-scrub-served.md), fixed on 2026-12-28 before the merge),
   and alone a Critical get's p99 is now 1.18 of the same get at no level
   ([O254](../../appendix/optimizations.md#o254-alone-a-critical-gets-p99-is-a-fifth-above-the-same-get-at-no-level)).
 
@@ -79,7 +79,7 @@ between sides is a result only where their rounds are disjoint.
   shard on cpu 8, the client on cpus 12 to 14, storage on the Optane, the governor at performance and the tmdb node held
   by a trap.
 - **Row 4**: the same script in `DRIVERS_ONLY`, the bench's copy of `tmdb_cluster.yaml` on the three hosts, two SSD
-  pool devices a host, its roots moved, with `bulk` left out (`DRIVERS_NO_BULK=1`, item 548). The corpus is
+  pool devices a host, its roots moved, with `bulk` left out (`DRIVERS_NO_BULK=1`, [item 548](../../appendix/resolved/empty-pool-scrub-served.md), fixed since). The corpus is
   [exit-objects](../../../../shoal-spike-scan/results/m40/exit-objects/Posters.yaml): 8,192 objects of 1 MiB, 8 GiB a host
   at three copies against a 1 GiB object cache, so every get reads a device.
 - **The hosts**: each lab run held the tmdb node on all three hosts, the maintenance timers and the governors, and put
@@ -165,7 +165,7 @@ F181's runs found them level (O254).
 
 ## Row 4: a rebuild and a scrub at saturation
 
-The bench's copy of `tmdb_cluster.yaml`, `fast` alone ([item 548](../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served)),
+The bench's copy of `tmdb_cluster.yaml`, `fast` alone ([item 548](../../appendix/resolved/empty-pool-scrub-served.md), fixed since),
 on the exit's build: `get100` of the 8,192 1 MiB objects of
 [exit-objects](../../../../shoal-spike-scan/results/m40/exit-objects/Posters.yaml), at 2 in flight and at 16. 16 is
 saturation by the probe: 487 gets a second at 16, 504 at 64 and 506 at 256. Each event was asked 34.8 s into its
@@ -238,11 +238,12 @@ lengthened neither event much, since every Bulk I/O it needed was done at 16 as 
 
 ## What was found on the way
 
-- **[Item 548](../../appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served):
-  a scrub asked of a pool with nothing placed is never called served.** The bench's deep scrub asks every pool, and the
+- **[Item 548](../../appendix/resolved/empty-pool-scrub-served.md):
+  a scrub asked of a pool with nothing placed ~~is~~ was never called served.** The bench's deep scrub asks every pool, and the
   tmdb schema's `bulk` has no bucket bound to it. The first quick pass's scrub ran out its 1,200 s, though every one of
   `fast`'s 90 groups had finished its deep pass within about 100 s. M23's exit's deep scrub, which it read as four
-  thousand groups outlasting 600 s, ran on a cluster with the same `bulk`. Row 4 ran with `bulk` left out.
+  thousand groups outlasting 600 s, ran on a cluster with the same `bulk`. Row 4 ran with `bulk` left out. Fixed on 2026-12-28
+  before the merge: a pool with nothing placed is served at once ([Resolved #548](../../appendix/resolved/empty-pool-scrub-served.md)).
 - **[Item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times): a failed device's rebuild beside light gets halves their rate and raises their p99 four
   times**, and 1.41 times at saturation, past W7's budget. A scrub of the same pool costs them nothing. Its cause, the
   rebuild's I/Os at an open gate or the failed device's own gets, ~~is not isolated~~ was isolated before delivery: the
@@ -315,7 +316,8 @@ same day:
   starts, is unmeasured.
 - **O255: measured after delivery**, beside heavier writes and on the 970 EVOs past their change of flush, the
   solid state shut pace's default kept meanwhile.
-- **Item 548: after delivery.** It touches only the admin's follow, not a node.
+- **Item 548: ~~after delivery~~ fixed before the merge** (2026-12-28, [Resolved #548](../../appendix/resolved/empty-pool-scrub-served.md)). It touches only the
+  admin's follow, not a node.
 - **Item 549: its cause isolated before delivery**, its fix after ([above](#item-549s-cause-isolated)). Once it was
   isolated as the rebuild's own I/O at its unpaced rate, the user chose on 2026-12-28 to deliver M40 with it filed, its
   fix candidates each to be measured on the same harness, rather than fix it first.

@@ -81,8 +81,8 @@ preloaded in 111 s, no event): 487 gets a second at 16 in flight (p99 154 ms), 5
 at 284 a second meanwhile. Its deep scrub ran out the 1,200 s `unfinished`, though every one of `fast`'s 90 groups
 had finished its deep pass by about 100 s (the members' journals: 47, 21 and 23 passes begun and finished), its Bulk
 reads flat after 120 s. The bench asks every pool, and `tmdb_cluster.yaml`'s `bulk` has no bucket bound to it. A
-pool with nothing placed never counts a group, so its scrub is never called served
-([item 548](../../../docs/src/appendix/known-issues.md#548-a-scrub-asked-of-a-pool-with-nothing-placed-is-never-called-served)).
+pool with nothing placed never counts a group, so its scrub ~~is~~ was never called served
+([item 548](../../../docs/src/appendix/resolved/empty-pool-scrub-served.md), fixed on 2026-12-28).
 A second quick pass at 2 in flight showed the same: `fast` served after about a minute, `bulk` never. The counted
 rounds leave `bulk` out of the drivers' inventory, its disks kept as devices no pool takes, so the bench asks
 `fast` alone.

@@ -573,7 +573,8 @@ Standard saturation was 631 µs against 250 alone, its budget 350
 ([O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)); a failed
 device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. ~~M40 is delivered once the user has
 decided the record's questions.~~ It was delivered on the user's decisions
-([the record](m40-exit.md#decided-with-the-user-2026-12-27)). Since 2026-12-28 items 548 and 549 are fixed
+([the record](m40-exit.md#decided-with-the-user-2026-12-27)). Since 2026-12-28 items 548
+([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed
 [before the merge](whats-left-todo.md#before-the-merge), and O253, O254, O255 and X46 are carried to the filesystem
 plan's scan optimizations.
 

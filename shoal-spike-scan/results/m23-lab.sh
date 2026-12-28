@@ -173,8 +173,10 @@ DRIVER_ROUNDS=${DRIVER_ROUNDS:-2}
 # runs `after` alone, its rebuild and scrub on the exit's build under Standard load at saturation
 DRIVERS_SIDES=${DRIVERS_SIDES:-"before after"}
 # set, the drivers' inventory leaves out tmdb_cluster.yaml's `bulk` pool, its disks kept as devices no pool takes. No
-# bucket is bound to it, and a scrub of a pool with nothing placed is never called served (item 548), so the bench's
-# deep_scrub, which asks every pool, waits out its event's timeout whatever `fast` did; M40's exit sets it
+# bucket is bound to it, and a scrub of a pool with nothing placed was never called served (item 548), so the bench's
+# deep_scrub, which asks every pool, waited out its event's timeout whatever `fast` did; M40's exit sets it. Not needed
+# since item 548 was fixed (2026-12-28, a pool with nothing placed served at once): kept to reproduce M40's exit, whose
+# build waits on `bulk`
 DRIVERS_NO_BULK=${DRIVERS_NO_BULK:-}
 # a drivers side's Bulk level settings (item 549's cause, 2026-12-27): `side=keys` separated by "|", a side's keys
 # separated by "; " as LEVELS' are, written under `levels: bulk:` in that side's inventory and into its capture's
