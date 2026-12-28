@@ -107,3 +107,5 @@ map is installed.
 - [F86](../../features/replicated-pools.md), the object lane and each executor's links.
 - [F96](../../features/chunk-file-classes.md), a chunk file sized by class past wire 16.
 - [Resolved #152](kanal-receive-races.md), kanal's other trap: a raced receive loses its value.
+- [Resolved #550](discarded-std-receive-read-as-kept.md): this page's first test blocked its executor on a std receive written
+  `let _ = release_rx.recv();`, which the kanal guard read as a kept receive, until it was written `.ok()`.

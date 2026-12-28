@@ -3462,6 +3462,17 @@ nodes:
     acceptance:
       - performance: "The drivers' failure arm at 2 in flight says where the gets wait beside a rebuild, with the failed device's own gets counted apart and a source member's reads or link held apart, its rounds disjoint or not"
       - performance: "The gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio), or the cost left recorded as the rebuild's floor"
+  - id: "I550"
+    title: "Item 550: the kanal guard reads item 502's blocking std receive as a kept kanal receive"
+    status: done
+    docs: ["../../../appendix/resolved/discarded-std-receive-read-as-kept.md"]
+    description:
+      why: "`no_bare_kanal_receive_is_raced` failed from 2eccc7e6, since item 502's test blocked its executor on a `std::sync::mpsc` receive discarded with `let _ = release_rx.recv();`, which the guard's text scan reads as a kept kanal receive."
+      what: "The kanal guard passes again on a workspace run, with item 502's test still holding its executor until the test lets it go."
+      details: "Found 2026-12-28 by I503's workspace run (4,088 tests, three failed), at six threads in /optane/shoal-target, and failing the same alone. Item 502's change was checked by `shoal-core`'s lib suite, and the guard is a test of `shoal-channel`, so nothing that change ran read it. Decided with the user: filed and fixed as item 550 in a change of its own after I503's, the test line written so the scan passes, not the scan changed. Reproduced at 3825a925, then fixed (Resolved #550): the line is `release_rx.recv().ok();`, a shape the guard passes. The guard passes since, item 502's row too, and `shoal-core`'s lib suite (1,041 passed, 3 ignored)."
+    acceptance:
+      - unit: { text: "The kanal guard passes over the workspace, and item 502's test still holds its executor until it lets it go", test: "shoal-channel/tests/no_raced_receives.rs::no_bare_kanal_receive_is_raced" }
+        status: met
 ---
 # Found on the way, any time
 

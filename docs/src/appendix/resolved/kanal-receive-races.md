@@ -131,6 +131,9 @@ Run against copies of the unfixed files, it names all of them.
   holds every group's checkpoint on its shard, which is the shape of the *"checkpoint never
   reached 5"* failure. The suite runs of [round 12](../../cluster-testing/correctness.md#13-round-12)
   record the rate on the fixed tree.
+- The guard reads text, not types, so a std receive discarded as `let _ = rx.recv();` reads as a kanal receive kept
+  rather than awaited. Item 502's test did, and failed the guard on every run until
+  [Resolved #550](discarded-std-receive-read-as-kept.md) wrote it `.ok()`. Write a std receive `.expect(..)`, `.ok()` or `.is_ok()`.
 
 ## Tests
 
@@ -152,3 +155,4 @@ Run against copies of the unfixed files, it names all of them.
   whose paced archive pass made the racing wait the common one.
 - [#158](runtime-waker-lists.md), the other defect found in a primitive's behaviour under
   cancellation.
+- [#550](discarded-std-receive-read-as-kept.md), the guard's false positive on a std receive discarded in a test.

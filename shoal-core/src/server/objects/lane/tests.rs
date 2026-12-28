@@ -406,8 +406,11 @@ fn a_map_installed_while_an_executors_mailbox_is_full_is_the_one_it_dials_by() {
         .run(Box::new(move |_| {
             Box::pin(async move {
                 held_tx.send(()).expect("the test waits");
-                // the executor's thread blocked on purpose, until the test lets it go
-                let _ = release_rx.recv();
+                // the executor's thread blocked on purpose, until the test lets it go. A std
+                // receive, its answer (the release, or the test gone) not judged, and written
+                // with `ok()` since the kanal guard reads `let _ = rx.recv();` as a kanal
+                // receive kept rather than awaited (item 550)
+                release_rx.recv().ok();
             })
         }))
         .expect("the job is handed over");
