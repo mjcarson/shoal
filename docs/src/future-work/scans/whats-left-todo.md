@@ -1180,6 +1180,13 @@ of membership a client can cause. It fixed items 511 to 536 but 525, and 546, ea
 [Q64](contract.md#questions-to-answer): whether Standard on a kind whose default is Bulk, a whole scan, a listing or
 an aggregate, needs a grant. Q63 stands meanwhile.
 
+**M40's exit** (2026-12-27, [the record](m40-exit.md)) met W43's rows 1, 2 and 4 and measured row 3 unmet, a Critical
+get's p99 beside Standard saturation 631 µs against a budget of 350. **M40 is delivered** (2026-12-28), as decided
+with the user ([the record](m40-exit.md#decided-with-the-user-2026-12-27)): row 3 recorded unmet, O253 and O254 left
+optional; F177's quarter of a link kept and X46 filed after it; O255 and item 548 after delivery; and item 549's cause
+isolated first (`i549-cause`): a rebuild's own I/O at its unpaced rate, on a volume whose gate sees too few Standard
+I/Os to shut, delivered with as filed.
+
 ```reef
 focus = "latency-levels"
 expand = ["m40steps", "review40"]

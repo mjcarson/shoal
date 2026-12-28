@@ -129,6 +129,11 @@ levels:
 
 - **The lab's NICs read no priority.** Every lab host runs `fq_codel`, which has no bands, so Bulk's lowered
   priority orders nothing there. The share does the work, as it did.
+- **A Bulk scan alone is held to a quarter of its link.** The share is taken whether anything competes or not, so at
+  [M40's exit](../future-work/scans/m40-exit.md#big-alone) each Zen1 member's part of a whole scan of `Big` alone read
+  35 MiB a second over its 1 GbE link, against 131 with every Bulk limit lifted. The user kept the share at M40's
+  delivery (2026-12-27); a gate that opens for a scan alone is
+  [X46](../future-work/scans/spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced)'s to price.
 - **A Standard scan of resident rows may fill its link.** That is what a Standard request is under W43, and a whole
   scan, a listing or an aggregate is Standard by naming it, with no grant ([item 537](../appendix/known-issues.md)). What it
   costs another Standard request beside it was M40's exit's to measure (`m40-exit`), which [ran no Standard

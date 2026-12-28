@@ -853,7 +853,8 @@ still quarantined, its reason and the map version that set it.
 `shoal-core/src/server/objects/executor.rs` (a Bulk piece at its device's gate, [F179](../features/latency-levels-in-the-object-store.md));
 the device's gate and its hold ([F175](../features/latency-levels-at-a-device.md), `levels.bulk.hold` and `depth`)
 
-**Medium, established by a lab run, its cause not isolated.** Found by [M40's exit](../future-work/scans/m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation)
+**Medium, established by a lab run, ~~its cause not isolated~~ its cause isolated on 2026-12-27: the rebuild's own I/O
+at its unpaced rate** (`i549-cause`, below). Found by [M40's exit](../future-work/scans/m40-exit.md#row-4-a-rebuild-and-a-scrub-at-saturation)
 (2026-12-27), on the tmdb schema's side cluster at the exit's build, `get100` of 1 MiB objects, two rounds. With a
 pool device failed, the gets beside its moves fell from 242 a second to 130 at 2 in flight, their p99 from 21.3 ms to
 86.9 [76.5, 97.3]; at 16 in flight, saturation, from 413 a second to 355, their p99 from 159 ms to 224 [185, 263],
@@ -873,10 +874,42 @@ against 29.0 with no event.
   scrub's open-gate takes are reads alone.
 - **The failed device's own gets**: a get whose copy was on it, answered from another copy after a failure.
 
-**Fix direction:** isolate first. Run the drivers' failure arm on a side whose gate stays shut between sparse gets
+**Isolated: the rebuild's own I/O** (2026-12-27, before M40 was delivered as decided with the user,
+[the record](../future-work/scans/m40-exit.md#item-549s-cause-isolated), its figures in
+[i549-drivers.md](../../../shoal-spike-scan/results/m40/i549-drivers.md)). The drivers' failure arm at 2 in flight, four
+rounds a side on the exit's build, the predictions first. At the defaults the gets beside the failure ran at 0.573
+[0.515, 0.594] of their rate before it and their p99 at 2.79 [2.59, 3.01] times. With every gate shut by a 1 s hold,
+the rebuild at its floor, at 0.832 [0.821, 0.867] and 1.50 [1.33, 1.54] times; with the rebuild's bytes held to 16 MiB a
+second by its devices' `recovery_ceiling`, titan's gate open as at the defaults, at 0.803 [0.790, 0.821] and 1.57
+[1.45, 1.64] times. Both are disjoint from the defaults on both figures and not from each other, so slowing the rebuild
+either way buys back most of the cost, which the failed device's own gets would not. A 50 ms hold left titan's gate
+open for 0.977 of its takes, and `depth: 4` moved nothing, titan's Bulk I/Os being writes; both were dropped after the
+quick passes.
+
+**Why titan's gate stays open.** A failed device's copies move by host, so the copies on titan's failed pool device
+are rewritten to its other pool device, 5.45 GiB to `/xfs2`. A device's gate is kept by its filesystem's
+`major:minor` (`probe`), so each of titan's LVM volumes, its root with the tables and its two pool volumes, has a gate
+of its own, though all three share its one 970 EVO. `/xfs2` takes few Standard I/Os of its own, so its gate stays open
+for 0.986 of the rebuild's takes and its writes go unpaced, up to the solid state recovery ceiling of 256 MiB a second,
+beside the foreground's reads on the same drive. Before M40 the same rebuild ran on its slice's idle time, which the
+same volume's slice also had, so whether M40 changed this cost is not measured: M23's exit ran another workload.
+
+**Fix direction:** ~~isolate first. Run the drivers' failure arm on a side whose gate stays shut between sparse gets
 (`levels.bulk.hold: 50ms`) and on one at `depth: 4`, against the defaults, at 2 in flight. If the open gate is the
 cause, [O252](optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)'s
-learned hold, or a lower depth while a Standard read is recent, is the candidate.
+learned hold, or a lower depth while a Standard read is recent, is the candidate.~~ Isolated, above. The candidates,
+each measured on the same harness against W7's budget and the rebuild's time:
+- a gate kept by the drive under a volume rather than by the volume, so the tables' and the other volume's Standard
+  I/O shut the rebuild's destination's gate;
+- a lower solid state recovery ceiling, which at 16 MiB a second held the gets at 0.80 and settled the moves in 302 s
+  [298, 309] against 91 s;
+- [O252](optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)'s
+  learned hold.
+
+A floor alone is too slow: with every gate shut the moves were unfinished at 400 s, titan's Bulk I/Os about a third of
+what the rebuild did at the defaults. What is left beside a slowed rebuild, the gets at 0.80 to 0.83 of before and
+their p99 1.5 times, is still past W7's budget, and the failed device's own gets and the slowed rebuild are not told
+apart in it.
 
 ### 548. A scrub asked of a pool with nothing placed is never called served
 

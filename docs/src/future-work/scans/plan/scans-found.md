@@ -2177,13 +2177,14 @@ nodes:
   - id: "I549"
     title: "Item 549: a failed device's rebuild beside light gets halves their rate and raises their p99 four times"
     docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
+    needs: ["i549-cause"]
     helps: ["O252"]
     description:
-      why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing; the cause is not isolated."
+      why: "With a pool device failed, the gets beside its moves fall to half their rate and four times their p99 at 2 in flight, and 1.41 times at saturation, past W7's budget, while a scrub of the same pool costs them nothing."
       what: "The cause is known, the rebuild's I/Os at an open gate or the failed device's own gets, and a failed device's moves cost the gets beside them no more than W7's budget, or the cost is recorded as the rebuild's floor."
-      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. During the failure titan's gate was open for 0.98 of its Bulk takes; a 970 EVO taking a 1 MiB Standard read every 10 to 20 ms is past the 5 ms hold between most of them, and a rebuild's I/Os include writes and syncs. M23's exit, before M40, under rw50 at 2 in flight: get p99 32.5 ms during a failure against 29.0. Isolate with the drivers' failure arm on a side with levels.bulk.hold 50ms and one at depth 4. Its page is known-issues.md's item 549, in m40-exit's commit."
+      details: "Filed 2026-12-27 by M40's exit on the tmdb schema's side cluster at 4a52dd19, get100 of 1 MiB objects, two rounds (shoal-spike-scan/results/m40/exit-drivers.md): at 2 in flight the gets fell from 242 a second to 130, their p99 from 21.3 ms to 86.9 [76.5, 97.3]; at 16 from 413 to 355, their p99 from 159 ms to 224 [185, 263]. A deep scrub left them at 0.97 and 1.00. Its cause isolated by i549-cause (2026-12-27, four rounds a side, shoal-spike-scan/results/m40/i549-drivers.md): the rebuild's own I/O at its unpaced rate. At the defaults the gets ran at 0.573 of before and their p99 2.79 times; with every gate shut (hold 1s) 0.832 and 1.50; with the rebuild held to 16 MiB a second (recovery_ceiling) 0.803 and 1.57, both disjoint from the defaults. A failed device's copies move by host to the host's other pool volume, whose gate is its own (a filesystem's major:minor) though it shares titan's one 970 EVO with the tables, so it stayed open (0.986) and its writes went unpaced up to the 256 MiB a second ceiling. Fix candidates, each measured on the same harness against W7's budget and the rebuild's time: a gate kept by the drive under a volume; a lower solid state recovery ceiling (16 MiB settled the moves in 302 s against 91); O252's learned hold. A floor alone left the moves unfinished at 400 s. Left beside a slowed rebuild: 0.80 to 0.83 of the rate and 1.5 times the p99, the failed device's own gets and the slowed rebuild not told apart. Delivered with M40 as filed, by the user's decision of 2026-12-28. Its page is known-issues.md's item 549."
     acceptance:
-      - performance: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not"
+      - performance: { text: "The drivers' device_fail arm at 2 in flight on a side whose gate stays shut between gets against the defaults says which cause it is, its rounds disjoint or not", test: "shoal-spike-scan/results/m40/i549-drivers.md", status: met }
       - performance: "With the cause fixed, the gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio)"
   - id: "Q64"
     title: "Q64 Whether Standard on a kind whose default is Bulk needs a grant"
@@ -3873,6 +3874,19 @@ nodes:
       details: "Filed 2026-12-27 by M40's exit, four rounds a side on M23's side cluster (`shoal-spike-scan/results/m40/exit-w7-B.md`, `exit-w7-C.md`, `exit-big-BC.md`): the cell's read p99 during a whole scan of Big was 1.02 of before at the defaults and with `device_time: 1s` and the link's quarter kept, its insert p99 1.06 and 1.04, none of the cell's figures disjoint; the whole scan beside it 24.8 s [24.3, 25.2] against 3.5 [3.4, 3.6]. The gate was shut for 0.997 of europa's Bulk takes beside the cell. With the link's quarter lifted too the cell's read p99 rose 1.37, so the link's quarter is what protected the cell here. One cluster, its scan mostly on europa's Optane; writes beside the scan and the 970 EVOs past their change of flush are untested."
     acceptance:
       - performance: { text: "The reference cell within W7's budget beside a whole scan of Big at a looser solid state shut pace, and the whole scan beside it at most half its time at the defaults (whole-scan-beside-cell-s)" }
+  - id: "X46"
+    title: "X46 A link's gate for a Bulk scan alone, priced"
+    optional: true
+    needs: ["M40"]
+    docs: ["../spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced"]
+    description:
+      why: "F177 takes F147's share of a link whatever competes, so at M40's exit each Zen1 member's part of a whole scan alone read 35 MiB a second over its 1 GbE link, against 131 unpaced."
+      what: "A link's gate for Bulk, unpaced while nothing above Bulk is sent on the link, is priced against F147's share, one and two members answering one client, and kept or rejected by its rule."
+      details: "Filed 2026-12-27 by the user's decision at M40's delivery: the link's quarter kept for M40, this spike after it (`docs/src/future-work/scans/m40-exit.md`, its decisions). X43's leg 3 rejected a link's gate at 3.7 to 3.8 times the share's Standard p99 where two members answered one client; a scan alone was not its question. Method: X43's link leg at holds from milliseconds to a second, then M23's harness, Big alone and the cell beside a whole scan of Big, the gate against the share."
+    acceptance:
+      - feature: "The spike's predictions and the rule that would change the design are committed before any run"
+      - performance: "A Standard connection's p99 beside a Bulk stream under a link's gate, one member and two answering one client, against F147's share, and a Bulk scan alone's rate under the gate, by hold (link-gate-standard-p99-ratio)"
+      - feature: "spikes.md's X46 says Reported, and F177's page carries what it settled"
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

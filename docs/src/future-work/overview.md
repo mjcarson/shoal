@@ -194,7 +194,8 @@ begins at W14~~ Block volumes W14 to W27 and A network filesystem W28 to W41, an
 requirements from R19, contract properties from P20, questions from Q33, spikes from X16 and milestones
 from M22 were Scans'; from R27, P27, Q43, X23 and M29 Block volumes'; from R34, P36, Q53, X31 and M35 A
 network filesystem's; Scans then took Q62 and X37, X38 on 2026-11-14, X39 to X41 on 2026-11-15, X42 on 2026-11-18, and Q63, X43 and M40
-on 2026-11-22, and X44 on 2026-11-27; and the next are R42, P45, ~~Q62, X37~~ ~~Q63~~ ~~Q64~~ Q65, ~~X38~~ ~~X39~~ ~~X42~~ ~~X44~~ X45 and ~~M40~~ M41. When a plan's work ships, `F` pages say
+on 2026-11-22, and X44 on 2026-11-27; the `shoalctl` plan, drawn in reef, Q64, Q65 and X45 on 2026-12-22; Scans
+Q64 again on 2026-12-27, in M40's review, so two questions bear that number, and X46 the same day; and the next are R42, P45, ~~Q62, X37~~ ~~Q63~~ ~~Q64~~ ~~Q65~~ Q66, ~~X38~~ ~~X39~~ ~~X42~~ ~~X44~~ ~~X45~~ ~~X46~~ X47 and ~~M40~~ M41. When a plan's work ships, `F` pages say
 what was built and what it cost, and the `W` pages stay the design record, as the object storage part's
 `S` pages did.
 

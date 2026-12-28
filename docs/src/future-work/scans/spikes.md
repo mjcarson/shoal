@@ -51,6 +51,7 @@ filesystem.
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
 | ✅ X43 | Latency levels, priced, [reported](latency-levels-priced.md): the latency ring built, a device's gate by kind, the link at F147's share | Q63 | Item 449 | ~~Two days to build, a day on the lab~~ Done 2026-12-25 |
 | ✅ X44 | Polled NVMe queues and the WAL apart, priced, [reported](host-settings-priced.md): polling measured, not worth taking; the WAL apart worth taking | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | ~~A day to build, six hours on the lab~~ Done 2026-11-27 |
+| X46 | A link's gate for a Bulk scan alone, priced *(optional)* | Whether a Bulk scan's link share opens where nothing competes, by the user's decision at M40's delivery (2026-12-27) | M40 | A day to build, half a day on the lab |
 
 ## The spikes
 
@@ -372,6 +373,28 @@ Neither is a setting Shoal makes: one is a host's kernel option, and the other a
 | **Records** | The cell's rate and p99 beside the scan and alone, the scan's time beside the cell and its rate and cpu alone, by side; each drive's interrupts a completed request, flushes a second and queues by type; the WAL device's writes and flushes |
 | **Depends on** | M23 (done), O149's 40 MiB segments (done) |
 | **Cost** | A day to build the harness, five to six hours on the lab |
+
+### X46. A link's gate for a Bulk scan alone, priced
+
+**Filed 2026-12-27**, optional and after M40, by the user's decision at M40's delivery
+([the record](m40-exit.md#decided-with-the-user-2026-12-27)). [M40's exit](m40-exit.md#big-alone) found each Zen1
+member's share of a whole scan alone at Bulk read at 35 MiB a second, against 131 with every Bulk limit lifted: a
+quarter of its 1 GbE link, by [F177](../../features/latency-levels-at-a-link.md)'s design, which takes F147's share of a
+link whether anything competes or not. Row 2 read met on the whole scan because europa's Optane carries most of it.
+X43 rejected a link's gate, Bulk unpaced while no higher level had sent on its link within a hold, at 3.7 to 3.8 times
+the share's Standard p99 where two members answered one client
+([leg 3](latency-levels-priced.md#leg-3-a-link-the-gate-against-f147s-share-and-fqs-bands)). The user kept the
+quarter for M40 and asked for this spike after it. Nothing is built for it.
+
+| Field | |
+| --- | --- |
+| **Question** | Can a Bulk scan's answers go unpaced on a link while nothing above Bulk is sent on it, and still keep a Standard connection's p99 within W7's budget once one starts, where one member and where two answer one client? |
+| **What would change the design** | Written before any run: if some hold keeps a Standard connection's p99 within W7's budget of its p99 beside F147's share, with one member and with two answering one client, while a Bulk scan alone reads at least three quarters of its link, a link takes a gate as a solid state device did (F175); otherwise F177's share stays, its limitation recorded as measured |
+| **Method** | X43's link leg, a Standard connection beside a Bulk stream on one gigabit link, a gate at holds from milliseconds to a second against F147's share, one member and then two answering one client; then M23's harness, `Big` alone and the reference cell beside a whole scan of `Big`, the gate against the share |
+| **Where** | titan's and hyperion's 1 GbE links, a gigabit client |
+| **Records** | A Standard connection's p99 and rate beside the Bulk stream, by hold and member count; the Bulk stream's rate alone; the cell's clauses against W7's budget |
+| **Depends on** | M40 (delivered) |
+| **Cost** | A day to build, half a day on the lab |
 
 ## What has to be on the record before each gate
 

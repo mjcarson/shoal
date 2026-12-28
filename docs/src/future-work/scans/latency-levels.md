@@ -4,11 +4,12 @@
 ~~honoured nowhere yet~~ honoured in a shard ([F174](../../features/latency-levels-in-the-shard.md)), at a device
 ([F175](../../features/latency-levels-at-a-device.md), [F176](../../features/latency-levels-io-priority.md)) and on a
 link ([F177](../../features/latency-levels-at-a-link.md)) since 2026-12-26, and a Critical read completes on glommio's
-latency ring since 2026-12-27 ([F181](../../features/latency-levels-latency-ring.md)).** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
+latency ring since 2026-12-27 ([F181](../../features/latency-levels-latency-ring.md)); delivered as M40 on 2026-12-28
+([its exit](m40-exit.md)).** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
 [Q63](contract.md#questions-to-answer) ~~settles~~ settled its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
-rests on ([its record](latency-levels-priced.md), 2026-12-25), and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
+rests on ([its record](latency-levels-priced.md), 2026-12-25), and [M40](milestones.md#m40-latency-levels-a-request-names) ~~builds~~ built it.
 **What X43 moved**: a Critical request's way in is Critical's too; a device's hold is its kind's, 0.5 ms on an Optane
 and 5 ms on a 970 EVO, and a disk keeps today's pace; a link keeps F147's share; and the latency ring is built ([F181](../../features/latency-levels-latency-ring.md)). On
 M23's cluster the gate read `Big` alone at its unpaced rate and kept the cell within W7's budget beside a whole scan,

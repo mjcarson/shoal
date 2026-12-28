@@ -40,7 +40,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
 | M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); ~~its stalls inside a unit ([item 434](../../appendix/resolved/memory-wide-stalls.md))~~ ✅ europa's memory's, not the index's ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md), traced 2026-11-22) |
 | M28 | The ordered listing | Q41 | — |
-| M40 | Latency levels a request names, proposed 2026-11-22 ([W43](latency-levels.md)) | Q63 | Items 446 and 449, M27's fixes |
+| M40 | ✅ Latency levels a request names, proposed 2026-11-22 ([W43](latency-levels.md)), delivered 2026-12-28 (F173 to F181), its exit's row 3 recorded unmet | ✅ Q63 (settled 2026-12-25) | Items 446 and 449, M27's fixes |
 
 ## The gates
 
@@ -521,7 +521,31 @@ continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listin
 
 ### M40. Latency levels a request names
 
-**Proposed 2026-11-22, with the user, not to be built yet.** The number continues the book's sequence: M29 to M39 are
+**Delivered** (2026-12-28), as [F173](../../features/latency-levels-on-the-wire.md) to
+[F181](../../features/latency-levels-latency-ring.md). It brought:
+
+- a request's latency level, Critical, Standard or Bulk, in two of its frame's flag bits, an older node running it at
+  its kind's default; Critical by the `critical` grant alone, never in `all`, and a level past its grant refused by
+  name, behind wire 30 (F173);
+- a shard's loop and task queues by level (F174), and a Critical read's completion on glommio's latency ring (F181);
+- a solid state device's gate by level, every I/O counted at its level, a WAL's syncs among them, Bulk unpaced while
+  nothing higher has been on the device within its hold and at its floor otherwise, a disk at today's pace (F175), and
+  each SQE's I/O priority by level (F176);
+- a link's Bulk answers at F147's share, Standard and Critical never paced (F177);
+- a shard's scan places and its scan budget by level (F178), and the object store's executors by level (F179);
+- the bench's levels and a node's figures by level (F180);
+- the pace's keys under `levels.bulk`, the old `scans.*` ones refused by name at a node's start.
+
+Its review found no way to Critical without its grant, and no panic, hang or loss of membership a client can cause;
+it fixed items 511 to 536 but 525, and 546, and filed items 525, 537 to 545 and 547 and Q64. Its exit was run on the
+lab ([the record](m40-exit.md)): rows 1, 2 and 4 met, row 3 unmet. It closed on the decisions taken with the user
+([2026-12-27](m40-exit.md#decided-with-the-user-2026-12-27)): delivered with row 3 recorded unmet, O253 and O254 left
+optional; F177's quarter of a link kept, a gate for a scan alone filed as
+[X46](spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced); O255 and item 548 after delivery; and item 549's cause
+isolated first, as a rebuild's own I/O at its unpaced rate on a volume whose gate sees too few Standard I/Os to shut
+([the record](m40-exit.md#item-549s-cause-isolated)), which the user chose on 2026-12-28 to deliver with, filed.
+
+~~**Proposed 2026-11-22, with the user, not to be built yet.**~~ **Proposed 2026-11-22, with the user.** The number continues the book's sequence: M29 to M39 are
 the volumes' and the filesystem's. **Closed before it.** Q63, by [X43](spikes.md#x43-latency-levels-priced) and design
 ([W43](latency-levels.md)), with the user, ✅ settled 2026-12-25 ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). **Needs** M27's fixes of items
 [446](../../appendix/resolved/scans-served-in-turn.md) (resolved)
@@ -544,8 +568,9 @@ rows 1, 2 and 4 met, row 3 unmet. The cell held to 1.02 of its read p99 beside a
 0.998 of its rate with the device's pace lifted and 0.829 with every Bulk limit lifted; a Critical get's p99 beside
 Standard saturation was 631 µs against 250 alone, its budget 350
 ([O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)); a failed
-device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. M40 is delivered once the user has
-decided the record's questions.
+device's moves settled in 126 s and a deep scrub ended in 85 s at saturation. ~~M40 is delivered once the user has
+decided the record's questions.~~ It was delivered on the user's decisions
+([the record](m40-exit.md#decided-with-the-user-2026-12-27)).
 
 ## Beside the gates
 

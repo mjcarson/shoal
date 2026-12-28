@@ -80,6 +80,11 @@ def figures(run):
             out[f"gets/s {name}"] = rate
         if p99 is not None:
             out[f"get p99 ms {name}"] = p99
+    # each run's gets during over before, paired within the run, which a side's rounds are judged by (item 549's cause)
+    if out.get("gets/s before") and "gets/s during" in out:
+        out["gets during over before"] = out["gets/s during"] / out["gets/s before"]
+    if out.get("get p99 ms before") and "get p99 ms during" in out:
+        out["get p99 during over before"] = out["get p99 ms during"] / out["get p99 ms before"]
     if not windows:
         rate, p99 = gets(run.get("measured"))
         out["gets/s measured"], out["get p99 ms measured"] = rate, p99

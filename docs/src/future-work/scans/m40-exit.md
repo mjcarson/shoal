@@ -23,7 +23,9 @@ the quick passes and before the counted rounds.
 - **Row 4 is met.** At saturation, 16 in flight, a failed device's moves settled in 126 s [122, 129] and a deep scrub
   of `fast` ended in 85.1 s [80.1, 90.1], against 75.6 and 68.1 s at 2 in flight. Each did the same Bulk I/Os at
   both loads. The scrub cost the gets beside it nothing measurable; a failed device cost them half their rate and four
-  times their p99 at 2 in flight, its cause not isolated ([item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times)).
+  times their p99 at 2 in flight, ~~its cause not isolated~~ its cause isolated before delivery as the rebuild's own I/O at
+its unpaced rate ([item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times),
+[below](#item-549s-cause-isolated)).
 - **The device's pace bought nothing W7 measures here.** With it lifted and the link's quarter kept (side C), the cell
   held to 1.02 and 1.04 and the whole scan beside it took 3.5 s, against 24.8 s at the defaults
   ([O255](../../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain)).
@@ -243,7 +245,8 @@ lengthened neither event much, since every Bulk I/O it needed was done at 16 as 
   thousand groups outlasting 600 s, ran on a cluster with the same `bulk`. Row 4 ran with `bulk` left out.
 - **[Item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times): a failed device's rebuild beside light gets halves their rate and raises their p99 four
   times**, and 1.41 times at saturation, past W7's budget. A scrub of the same pool costs them nothing. Its cause, the
-  rebuild's I/Os at an open gate or the failed device's own gets, is not isolated.
+  rebuild's I/Os at an open gate or the failed device's own gets, ~~is not isolated~~ was isolated before delivery: the
+  rebuild's own I/O ([below](#item-549s-cause-isolated)).
 - **[O254](../../appendix/optimizations.md#o254-alone-a-critical-gets-p99-is-a-fifth-above-the-same-get-at-no-level):
   alone, a Critical get's p99 is a fifth above the same get at no level**, since `m40-review`, its cause not placed.
 - **[O255](../../appendix/optimizations.md#o255-a-shut-gates-pace-holds-a-whole-scan-beside-the-cell-to-a-seventh-of-its-rate-for-no-measured-gain):
@@ -265,19 +268,57 @@ lengthened neither event much, since every Bulk I/O it needed was done at 16 as 
   at 2, at the floor where the gate was shut and unpaced where it was open, lengthened by a quarter to two thirds. What
   an open gate costs a sparse Standard load beside a rebuild is item 549's to settle.
 
-## Before M40 is delivered
+## Item 549's cause, isolated
 
-These are put to the user, as M27's misses were:
+Decided with the user (below): isolated before M40 is delivered, its fix after (`i549-cause`). The drivers' failure
+arm, `get100` of 1 MiB objects at 2 in flight, on the exit's build as three sides, four rounds, 2026-12-27 21:48 to
+23:30, the predictions and their addendum first
+([predictions](../../../shoal-spike-scan/results/m40/i549-predictions.md),
+[the report](../../../shoal-spike-scan/results/m40/i549-drivers.md)). Medians over the rounds and their ranges:
 
-- **Row 3, unmet**: whether to take O253's two changes in glommio's fork within M40, or deliver M40 with the row
-  recorded unmet.
-- **Row 2 against A**: met on the whole scan, but each Zen1 member's scan alone runs at a quarter of its link. Whether
-  a Bulk scan's link share should open where nothing competes, as the device's gate does, is the user's.
-- **O255**: whether to measure a looser shut pace for solid state devices before delivery, or after.
-- **Item 548**: to fix before delivery or after. It touches only the admin's follow, not a node.
-- **Item 549, row 4's cost**: a failed device halved the gets' rate beside it at 2 in flight and raised their p99 four
-  times. Whether to isolate its cause before delivery (the drivers' failure arm on a side with a longer hold and one at
-  depth 4, about 40 minutes on the lab), or deliver M40 with it filed.
+| Side | Gets during over before | Get p99 during over before | titan's Bulk gate shut | The moves settled after |
+| --- | --- | --- | --- | --- |
+| base, the defaults | 0.573 [0.515, 0.594] | 2.79 [2.59, 3.01] | 0.014 | 91.1 s [91.1, 101] |
+| shut, `levels.bulk.hold: 1s` | **0.832** [0.821, 0.867] | **1.50** [1.33, 1.54] | 1.00 | unfinished at 400 s |
+| ceiling, `recovery_ceiling: 16MiB` | **0.803** [0.790, 0.821] | **1.57** [1.45, 1.64] | 0.11 | 302 s [298, 309] |
+
+**The cause is the rebuild's own I/O at its unpaced rate.** Shut and ceiling are each disjoint from base on both
+figures and not from each other: holding the rebuild to its floor, or its bytes to 16 MiB a second with titan's gate
+open, buys back most of the cost, which the failed device's own gets would not. A failed device's copies move by host,
+so titan's are rewritten to its other pool device, `/xfs2`, whose gate is its own volume's (a device is its filesystem's
+`major:minor`) though it shares titan's one 970 EVO with the tables and the other volume. It took too few Standard I/Os
+to shut, and was open for 0.986 of the rebuild's takes at the defaults. What is left beside a slowed rebuild, 0.80 to
+0.83 of the rate and 1.5 times the p99, is still past W7's budget, the failed device's own gets and the slowed rebuild
+not told apart in it. A floor alone is too slow: shut, the moves were about a third done at 400 s.
+
+The quick passes found the predicted hold side, `hold: 50ms`, leaving titan's gate open for 0.977 of its takes, and
+`depth: 4` moving nothing (titan's Bulk I/Os are writes), so both were dropped and shut and ceiling put in before the
+counted rounds. Every counted prediction of the addendum held; of the first predictions, base's p99 at 3 to 5 times
+missed at 2.79, and the hold and depth sides' missed in the quick passes. The fix is item 549's, after delivery: a gate
+kept by the drive under a volume, a lower solid state recovery ceiling, or O252's learned hold, each measured on this
+harness.
+
+## Decided with the user, 2026-12-27
+
+~~These are put to the user, as M27's misses were~~ These were put to the user, as M27's misses were, and decided the
+same day:
+
+- **Row 3, unmet: M40 is delivered with the row recorded as measured.**
+  [O253](../../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)'s two
+  changes in glommio's fork, and
+  [O254](../../appendix/optimizations.md#o254-alone-a-critical-gets-p99-is-a-fifth-above-the-same-get-at-no-level)'s
+  bisect, stay optional, each to be taken as work of its own with its own A/B. The other choices were to take O253
+  before delivery, or O253 and O254.
+- **Row 2 against A: the link's quarter is kept**, and a gate that opens a link to a Bulk scan alone is filed as
+  [X46](spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced), after M40. X43 measured a link's gate worse beside
+  Standard where two members answered one client; what one would buy a scan alone, and cost once a Standard connection
+  starts, is unmeasured.
+- **O255: measured after delivery**, beside heavier writes and on the 970 EVOs past their change of flush, the
+  solid state shut pace's default kept meanwhile.
+- **Item 548: after delivery.** It touches only the admin's follow, not a node.
+- **Item 549: its cause isolated before delivery**, its fix after ([above](#item-549s-cause-isolated)). Once it was
+  isolated as the rebuild's own I/O at its unpaced rate, the user chose on 2026-12-28 to deliver M40 with it filed, its
+  fix candidates each to be measured on the same harness, rather than fix it first.
 - **Predictions 3, 14, 15, 16 and 17**: recorded as missed, with their reasons above.
 
 ## Limitations
