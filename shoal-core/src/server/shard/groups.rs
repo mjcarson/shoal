@@ -196,8 +196,16 @@ const BALANCE_SETTLE: Duration = Duration::from_secs(10);
 /// back, so a transfer never lands on, or restarts the stream to, a member still catching up
 const BALANCE_LAG: u64 = 16;
 
-/// How long after trying to hand a group back a shard waits before trying that group again
+/// How long after handing a group back a shard waits before trying that group again
 const BALANCE_RETRY: Duration = Duration::from_secs(60);
+
+/// How long a shard waits to try a group again after its primary said it may not lead, or did not
+/// answer
+///
+/// Shorter than `BALANCE_RETRY`, since a refusal costs no leader change: a member that refused
+/// while it applied its backlog has its leads back soon after it is through, not up to a minute
+/// later ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+const MAY_LEAD_RETRY: Duration = Duration::from_secs(10);
 
 /// How often a proposal waiting in openraft asks whether its leader has gone quiet
 /// ([Resolved #143](../../../../docs/src/appendix/resolved/silent-partition-hops.md))
@@ -612,6 +620,54 @@ pub(super) fn grants_above_floor(
     candidate_last.is_some_and(|candidate| candidate >= floor)
 }
 
+/// Whether this node's copy of a group may take the group's lead now
+///
+/// Not while the node is under the append reserve
+/// ([Resolved #156](../../../../docs/src/appendix/resolved/wal-failure-stops-the-node.md)) or its
+/// links are judged slow
+/// ([Resolved #182](../../../../docs/src/appendix/resolved/slow-link-leadership.md)), and not while
+/// the copy is still applying more than `BALANCE_LAG` of what it was told committed: a member
+/// restarted behind is matched in a second or two and may have tens of thousands of entries left to
+/// apply, and every write to a group it led would wait behind them ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+///
+/// # Arguments
+///
+/// * `disk_low` - Whether the node is under the append reserve
+/// * `links_impaired` - Whether the node's links are judged slow
+/// * `applied` - The last index the copy applied
+/// * `committed` - The last index the copy was told is committed
+#[must_use]
+pub(super) fn may_lead(disk_low: bool, links_impaired: bool, applied: u64, committed: u64) -> bool {
+    // a node with no room to append, or links too slow to lead over
+    if disk_low || links_impaired {
+        return false;
+    }
+    // and a copy within the lag of what it was told committed
+    committed <= applied.saturating_add(BALANCE_LAG)
+}
+
+/// Whether a handback goes ahead on what its ask of `MayLead` came to
+///
+/// The primary's own answer decides, and a refusal, which is what a member on an older build that
+/// does not know the question gives, goes ahead. An ask never sent, or not answered within
+/// `MAY_LEAD_TIMEOUT`, is a no: a member too busy to answer, or one its link cannot reach, is
+/// no member to hand a lead to ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+///
+/// # Arguments
+///
+/// * `asked` - What the ask came to
+#[must_use]
+pub(super) fn takes_lead(asked: &Result<bool, RpcFailure>) -> bool {
+    match asked {
+        // the primary's own answer
+        Ok(may) => *may,
+        // a refusal: an older build that does not know the question
+        Err(RpcFailure::Remote(_)) => true,
+        // no answer at all
+        Err(RpcFailure::NotSent(_) | RpcFailure::Unreachable(_)) => false,
+    }
+}
+
 /// Forget a durable copy's log, holding it to a floor on its vote until it is fed past it
 ///
 /// The floor is written, synced, before the log is forgotten, and the copy's last vote is
@@ -851,9 +907,12 @@ pub(super) struct Replication<D: ShoalDatabase> {
     pub(super) led_since: HashMap<GroupId, Instant>,
     /// When this shard last looked for a group to hand back
     pub(super) last_balance: Instant,
-    /// When this shard last tried to hand each group back, so a transfer that did not take is
-    /// not tried again, with the leader change each try costs, until `BALANCE_RETRY` has passed
-    pub(super) handed_back: HashMap<GroupId, Instant>,
+    /// When this shard may next try to hand each group back: `BALANCE_RETRY` after a handback,
+    /// so a transfer that did not take is not tried again, with the leader change each try costs,
+    /// for a minute, and `MAY_LEAD_RETRY` after its primary said it may not lead or did not
+    /// answer, which the ask's task sets
+    /// ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md))
+    pub(super) handed_back: Rc<RefCell<HashMap<GroupId, Instant>>>,
     /// The free bytes of this node's storage and the reserve they are under, while they are
     ///
     /// Below `replication.append_reserve` the shard leads nothing: a write it would append as
@@ -1077,7 +1136,7 @@ where
             stopping: false,
             led_since: HashMap::new(),
             last_balance: Instant::now(),
-            handed_back: HashMap::new(),
+            handed_back: Rc::new(RefCell::new(HashMap::new())),
             disk_low: None,
             disk_checked: None,
             disk_handoff: None,
@@ -3011,10 +3070,29 @@ where
             }
             return;
         }
-        // whether this node may lead now: not while it is under the append reserve
+        // whether this copy may lead now: not while its node is under the append reserve
         // ([Resolved #156](../../../../docs/src/appendix/resolved/wal-failure-stops-the-node.md))
+        // or its links are slow, nor while it still applies more than the lag of what it was told
+        // committed ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md))
         if head.kind == ReplicateKind::MayLead {
-            let may = replication.disk_low.is_none() && !replication.links_impaired;
+            let disk_low = replication.disk_low.is_some();
+            let links_impaired = replication.links_impaired;
+            // what this copy applied, and the most it was told committed: the leader's commit runs
+            // past what this copy's log holds until it is fed
+            let applied = slot.state.borrow().applied_index();
+            let committed = raft.as_ref().map_or(0, |raft| {
+                let receiver = raft.metrics();
+                let metrics = receiver.borrow_watched();
+                std::cmp::max(
+                    metrics.local_committed.as_ref().map_or(0, |log_id| log_id.index),
+                    metrics.cluster_committed.as_ref().map_or(0, |log_id| log_id.index),
+                )
+            });
+            let may = may_lead(disk_low, links_impaired, applied, committed);
+            // a copy refused for its backlog alone says so, the line a stalled lab run looks for
+            if !may && !disk_low && !links_impaired {
+                event!(Level::INFO, msg = "a copy still applying what it was told committed may not lead", group = %group, applied, committed);
+            }
             let _ = reply.try_send(encode_reply(head.id, &may));
             return;
         }
@@ -4818,7 +4896,10 @@ where
     /// ([O63](../../../../docs/src/appendix/optimizations.md#o63-leadership-never-returns-to-a-groups-placement-primary)).
     /// Every `BALANCE_INTERVAL` a shard hands at most one group back, and only one it has led
     /// for `BALANCE_SETTLE` whose primary is an up voter and whose every voter is within
-    /// `BALANCE_LAG` of its log, so no member's catch-up is restarted by the move.
+    /// `BALANCE_LAG` of its log, so no member's catch-up is restarted by the move. The primary
+    /// is asked first, and takes the lead only once its copy has applied within `BALANCE_LAG` of
+    /// what it was told committed; one that says no, or does not answer, is asked again after
+    /// `MAY_LEAD_RETRY` ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
     pub(super) fn balance_leadership(&mut self) {
         let node = self.node_id();
         let map = self.map.get();
@@ -4877,8 +4958,9 @@ where
                 || group.state.borrow().quarantined.is_some()
                 || replication
                     .handed_back
+                    .borrow()
                     .get(id)
-                    .is_some_and(|tried| now.duration_since(*tried) < BALANCE_RETRY)
+                    .is_some_and(|next| now < *next)
             {
                 continue;
             }
@@ -4921,22 +5003,32 @@ where
             return;
         };
         replication.led_since.remove(&group);
-        replication.handed_back.insert(group, now);
-        replication
-            .handed_back
-            .retain(|_, tried| now.duration_since(*tried) < BALANCE_RETRY);
+        // not tried again for the retry, or sooner once the ask's task says its primary refused;
+        // the borrow ends here, before the task is spawned
+        {
+            let mut next_tries = replication.handed_back.borrow_mut();
+            next_tries.insert(group, now + BALANCE_RETRY);
+            next_tries.retain(|_, next| *next > now);
+        }
         event!(Level::INFO, msg = "handing a group to the voter its lead belongs with", group = %group, to = %primary);
         let network = replication.network.clone();
+        let next_tries = replication.handed_back.clone();
         glommio::spawn_local(async move {
             // the primary is asked first: a transfer once started cannot be taken back, and one
-            // to a member that cannot lead leaves the group leaderless until an election. An
-            // error is a yes, since a member on an older build does not know the question
-            // ([Resolved #156](../../../../docs/src/appendix/resolved/wal-failure-stops-the-node.md))
+            // to a member that cannot lead leaves the group leaderless until an election
+            // ([Resolved #156](../../../../docs/src/appendix/resolved/wal-failure-stops-the-node.md)),
+            // or, to a member still applying its backlog, holds every write to the group behind it.
+            // A refusal is a yes, since a member on an older build does not know the question; no
+            // answer is a no ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md))
             let asked = ShardPeer::new(primary, network)
                 .may_lead(group, MAY_LEAD_TIMEOUT)
                 .await;
-            if asked == Ok(false) {
-                event!(Level::INFO, msg = "the voter a lead belongs with may not lead now; its group stays here", group = %group, to = %primary);
+            if !takes_lead(&asked) {
+                event!(Level::INFO, msg = "the voter a lead belongs with may not lead now, or did not answer; its group stays here", group = %group, to = %primary, ?asked);
+                // tried again sooner than a handback is, since a refusal moved no lead
+                next_tries
+                    .borrow_mut()
+                    .insert(group, Instant::now() + MAY_LEAD_RETRY);
                 return;
             }
             if let Err(error) = raft.trigger().transfer_leader(primary).await {
@@ -6833,7 +6925,10 @@ fn peer_client(id: u64) -> Uuid {
 
 #[cfg(test)]
 mod tests {
-    use super::{grants_above_floor, grants_to_empty_candidate, send_report, ReportParts, ReportSent, WalLogId};
+    use super::{
+        grants_above_floor, grants_to_empty_candidate, may_lead, send_report, takes_lead, ReportParts, ReportSent,
+        RpcFailure, WalLogId, BALANCE_LAG,
+    };
     use crate::server::control::{offer, ControlRequest, NotTaken};
     use crate::server::replication::ShardReplication;
     use crate::shared::identity::ShardAddr;
@@ -6943,6 +7038,48 @@ mod tests {
         // a candidate at or past it holds what this copy held
         assert!(grants_above_floor(Some(&floor), None, Some(&at(3, 40))));
         assert!(grants_above_floor(Some(&floor), None, Some(&at(4, 10))));
+    }
+
+    /// A copy still applying more than the lag of what it was told committed may not lead, and
+    /// one within it may, as the disk and the links allow (item 494)
+    ///
+    /// The answer looked at the disk and the links alone, so a member restarted behind was handed
+    /// its leads while it still applied tens of thousands of entries, and every write to those
+    /// groups waited behind its backlog
+    /// ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+    #[test]
+    fn a_copy_still_applying_may_not_lead() {
+        // caught up, or within the lag: yes
+        assert!(may_lead(false, false, 100, 100));
+        assert!(may_lead(false, false, 100, 100 + BALANCE_LAG));
+        // applied past a commit it heard of before it was fed, or nothing either way: yes
+        assert!(may_lead(false, false, 120, 100));
+        assert!(may_lead(false, false, 0, 0));
+        // one past the lag behind, or a backlog of thousands: no
+        assert!(!may_lead(false, false, 100, 101 + BALANCE_LAG));
+        assert!(!may_lead(false, false, 7, 40_000));
+        // the disk and the links still decide for a copy that is caught up
+        assert!(!may_lead(true, false, 100, 100));
+        assert!(!may_lead(false, true, 100, 100));
+        assert!(!may_lead(true, true, 7, 40_000));
+    }
+
+    /// A `MayLead` ask never sent or never answered keeps the lead where it is, and a refusal, an
+    /// older build's, hands it back (item 494)
+    ///
+    /// Any failed ask counted as a yes, so a member too busy to answer within the timeout was
+    /// handed the lead all the same
+    /// ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+    #[test]
+    fn an_unanswered_may_lead_keeps_the_lead() {
+        // the primary's own answer
+        assert!(takes_lead(&Ok(true)));
+        assert!(!takes_lead(&Ok(false)));
+        // a refusal: a member on an older build that does not know the question
+        assert!(takes_lead(&Err(RpcFailure::Remote("unknown kind".to_string()))));
+        // never sent, or not answered in time: a member too busy or too far to lead
+        assert!(!takes_lead(&Err(RpcFailure::NotSent("queue full".to_string()))));
+        assert!(!takes_lead(&Err(RpcFailure::Unreachable("deadline passed".to_string()))));
     }
     /// The timers a group runs with are the ones derived from the base, not openraft's defaults (O65)
     ///

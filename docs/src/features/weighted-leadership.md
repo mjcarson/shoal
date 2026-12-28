@@ -39,8 +39,11 @@ the handback is O63's: at most one group a shard every five seconds, only a lead
 only when every voter is within 16 entries of the log, never a group a repair, move, backup or
 restore is working on, and only after the target says it `MayLead`. A node that says it may not
 lead is refused under the append reserve
-([#156](../appendix/resolved/wal-failure-stops-the-node.md)) or while its links are slow
-([#182](../appendix/resolved/slow-link-leadership.md)), and its group stays where it is.
+([#156](../appendix/resolved/wal-failure-stops-the-node.md)), while its links are slow
+([#182](../appendix/resolved/slow-link-leadership.md)) or, since
+[#494](../appendix/resolved/handback-waits-for-apply.md), while its copy still applies more than 16 entries of what
+it was told committed, and its group stays where it is, asked again after ten seconds. A target that does not answer
+within half a second is a no.
 
 ## Design choices
 
@@ -100,7 +103,8 @@ which moved its logarithm onto placement's table so the frozen bits hold on ever
 - **Equal weights must return `voters[0]`.** O63's behaviour, and the fixture tests built on it,
   depend on that.
 - **The balancer's guards stay in front of the target.** A lead is only handed to a voter that
-  is up, caught up, not busy with an operation and willing (`MayLead`). The weight chooses among
+  is up, caught up in its log and in what its copy applied
+  ([#494](../appendix/resolved/handback-waits-for-apply.md)), not busy with an operation and willing (`MayLead`). The weight chooses among
   those, and never overrides one.
 
 ## Performance

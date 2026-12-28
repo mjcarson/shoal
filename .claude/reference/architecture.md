@@ -547,6 +547,14 @@ go through `shoal`.**
   every root a move writes by one rule, `shoal::shared::capacity::RootCapacity::need`: every root
   keeps the reserve, and the primary or a throughput root keeps the move's bytes too. The append
   reserve reads the WAL's root alone
+- Since [O63](docs/src/appendix/optimizations.md#o63-leadership-never-returns-to-a-groups-placement-primary) a shard
+  hands a group it has led for `BALANCE_SETTLE` back to the voter its lead belongs with (`balance_leadership`: the
+  placement primary, or F58's weighted choice), one a `BALANCE_INTERVAL`, only when every voter's matched index is
+  within `BALANCE_LAG` of its log and the target answers `MayLead` yes. **A lead is handed only to a copy that has
+  applied within `BALANCE_LAG` of what it was told committed** ([Resolved #494](docs/src/appendix/resolved/handback-waits-for-apply.md)):
+  `MayLead` answers no while the copy still applies, under the append reserve or with slow links; an ask never sent
+  or unanswered within `MAY_LEAD_TIMEOUT` is a no; a refused group is asked again after `MAY_LEAD_RETRY` (10 s), a
+  handed one after `BALANCE_RETRY` (60 s). Never take an unanswered ask as a yes: a transfer cannot be taken back
 - Since [F41](docs/src/features/read-consistency.md) a read is served at `One` or `Quorum`: a
   `Quorum` read obtains a `ReadIndex` barrier from its group's leader - its own handle when it
   leads, `ReplicateKind::ReadBarrier` over the lane when not - and waits for its own apply

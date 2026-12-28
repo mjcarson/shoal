@@ -70,6 +70,10 @@ pub const REMEMBERED_REQUESTS: usize = 4096;
 /// ([O158](../../../../docs/src/appendix/optimizations.md#o158-what-openraft-holds-of-every-nodes-floor)).
 const REMEMBERED_INITIAL: usize = 64;
 
+/// How often a batch held by a test's apply hold looks again whether it may go to the loop
+/// ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md))
+const APPLY_HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// A fresh retry table, at its initial room
 fn fresh_retries() -> LruCache<RequestId, Remembered> {
     LruCache::new(NonZeroUsize::new(REMEMBERED_INITIAL).expect("a positive room"))
@@ -752,6 +756,12 @@ impl<D: ShoalDatabase> RaftStateMachine<DataConfig> for GroupMachine<D> {
         }
         if batch.is_empty() {
             return Ok(());
+        }
+        // a test may hold this node's applies, here on openraft's state machine task and never on
+        // the loop, so the copy goes on being fed and matched while it applies nothing
+        // ([Resolved #494](../../../../docs/src/appendix/resolved/handback-waits-for-apply.md))
+        while crate::server::faults::applies_held() {
+            glommio::timer::sleep(APPLY_HOLD_POLL).await;
         }
         let (done, through) = oneshot::channel();
         self.tx

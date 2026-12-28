@@ -75,7 +75,9 @@ this one still reads the WAL's root alone, as decided then. Under the reserve:
   isolated shard's do). The placement's handback
   ([O63](../optimizations.md#o63-leadership-never-returns-to-a-groups-placement-primary)) asks
   a primary `MayLead` before it transfers a group to it, and the node answers no. Its own
-  handback stands down.
+  handback stands down. Since [#182](slow-link-leadership.md) `MayLead` answers no for slow links too, and since
+  [#494](handback-waits-for-apply.md) for a copy still applying more than `BALANCE_LAG` of what it was told
+  committed, and an ask with no answer is a no.
 - **It appends nothing it would lead.** A write it would append as a leader is refused `NotLeader`
   before `client_write`. Writes through it to groups led elsewhere hop as ever.
 - **It takes no entries.** An `AppendEntries` that carries entries for a durable group is answered

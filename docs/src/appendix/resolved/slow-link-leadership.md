@@ -54,7 +54,9 @@ The judgement is process-wide (`links::impaired()`). Every shard reads it on its
 
 - hands every group it leads to the voter furthest along, again every five seconds, as a node
   under the append reserve does ([#156](wal-failure-stops-the-node.md));
-- answers `MayLead` with no, so the handback leaves the leads where they went;
+- answers `MayLead` with no, so the handback leaves the leads where they went (`MayLead` answers no as well, since
+  [#494](handback-waits-for-apply.md), for a copy still applying more than `BALANCE_LAG` of what it was told
+  committed, whatever its links);
 - skips its own handback.
 
 It goes on standing for election and taking writes: if every member judged itself slow, somebody

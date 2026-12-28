@@ -78,8 +78,9 @@ are after titan's restart.
 - A bare `reconfigure --force titan`, tried first, kept titan down about 4 s, and the fix's first judgment already
   read it at 0 behind. That is why each round stopped titan first.
 - **Found on the way:** in every round the whole load stalled while titan caught up, each stall beginning within a
-  second of a lead handed back to titan while it still applied its backlog. That is filed as
-  [item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls).
+  second of a lead handed back to titan while it still applied its backlog. That was filed as
+  item 494, ~~open~~ [resolved](handback-waits-for-apply.md) since 2026-12-28: a lead is handed back only to a copy
+  that has applied within `BALANCE_LAG` of what it was told committed.
 
 ## The fix
 
@@ -153,10 +154,11 @@ up.
 - **Nothing ties the poll to a cluster's `failure_detector.interval_ms`.** One set past a second reads a caught-up
   node as behind under a load, and the wait would time out.
 - The wait adds at least two polls a node: the first poll is never judged, and caught up has to hold twice.
-- **A node's catch-up under load is held back by its own leads**: the balancer hands a restarted member its leads
-  once it has matched the log, before it has applied it, and the group's writes wait on it
-  ([item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls)).
-  The wait judges the node correctly through it, but a round's catch-up ran 22.9 to 72.0 s on the lab.
+- ~~**A node's catch-up under load is held back by its own leads**: the balancer hands a restarted member its leads
+  once it has matched the log, before it has applied it, and the group's writes wait on it (item 494).~~ Since
+  [Resolved #494](handback-waits-for-apply.md) the balancer hands a restarted member its leads only once its copies
+  have applied within `BALANCE_LAG` of what they were told committed. The wait judged the node correctly through the
+  stalls, and a round's catch-up ran 22.9 to 72.0 s on the lab, which was not measured again after the fix.
 
 ## Tests
 
@@ -177,5 +179,5 @@ The wait's path itself, the dials and the polls, is covered by the lab run (`sho
 - [Resolved #209, #379](bench-catch-up-on-the-victim.md): the bench's catch-up, whose judgment this shares.
 - [Resolved #137](upgrade-waits-for-groups.md): the wait's other conditions, a node's shards and groups started.
 - [Runbook 7](../../operations/runbooks.md#7-rolling-upgrade): the procedure by hand.
-- [Item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls):
-  found by the lab run, a restarted member handed its leads while it still applies.
+- [Resolved #494](handback-waits-for-apply.md): found by the lab run, a restarted member handed its leads while it
+  still applied.

@@ -773,6 +773,16 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_burst_on_a_lead
 # and `LINKS` answers whether a node judges its links slow, which hands its leads on, and how often it has
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_source_resuming_a_move_hands_the_lead_on a_held_copy_stays_held
 cargo test -p shoal-core --lib a_group_held_from_standing_is_held_until_let_go
+# a lead is handed back only to a copy that has applied what it was told committed (item 494): `HOLD_APPLIES on|off`
+# holds every batch a node's group machines are handed on openraft's state machine task, off the loop, so its copies
+# are fed and matched and apply nothing (`faults::hold_applies`); the row pauses node one with its applies held, writes
+# past it, and judges by nodes zero's and two's views that no group it still applies is handed to it, then that it
+# leads its share once let go; `MayLead`'s rule and the handback's reading of an unanswered ask are unit tests
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_lead_is_handed_back_only_once_its_member_has_applied \
+    a_returning_node_is_handed_back_its_groups leads_follow_the_members_lead_weights \
+    a_node_under_the_append_reserve_leads_nothing_and_serves a_node_with_slow_links_hands_its_leads_on \
+    a_routed_clients_strong_reads_follow_a_lead_moved_back
+cargo test -p shoal-core --lib a_copy_still_applying_may_not_lead an_unanswered_may_lead_keeps_the_lead
 # a row that acts on a move at a phase holds it there, never reads the phase once and acts after it (item 490):
 # `MOVE_HOLD_BEFORE <phase> [group hex] | none | status` holds a node's move drivers - of one group, or of any - before
 # they commit the phase, and answers `held` and how many wait (`waiting`), as `MOVE_CRASH_AT` dies just after one; the

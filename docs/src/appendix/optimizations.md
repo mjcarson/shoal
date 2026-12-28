@@ -3030,7 +3030,12 @@ most one group back to its placement primary, and only when all of these hold:
 - every voter is within 16 entries of its log, and a voter it has no progress for counts as behind;
 - no repair, move, backup or restore is working on the group, and none of its copies here is
   quarantined;
-- it has not tried to hand this group back in the last minute.
+- ~~it has not tried to hand this group back in the last minute.~~ it has not handed this group back in the last
+  minute, nor been told no for it in the last ten seconds;
+- the primary answers `MayLead` yes: not under the append reserve ([Resolved #156](resolved/wal-failure-stops-the-node.md)),
+  its links not slow ([Resolved #182](resolved/slow-link-leadership.md)), and since
+  [Resolved #494](resolved/handback-waits-for-apply.md) its copy within 16 entries of what it was told committed in
+  what it applied. An ask with no answer is a no.
 
 **The first cut restarted a snapshot install.** `snapshot_duplicates_and_resume_are_safe` failed
 three times in three. A member being fed a snapshot had no progress in the leader's metrics, which

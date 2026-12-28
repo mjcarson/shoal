@@ -2476,6 +2476,30 @@ pub fn propose_answer_hold() -> std::time::Duration {
     std::time::Duration::from_millis(PROPOSE_ANSWER_HOLD_MS.load(Ordering::Acquire))
 }
 
+/// Whether this node's group machines hold every batch openraft hands them to apply
+static APPLIES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every batch this node's group machines are handed to apply, or let them through again
+///
+/// A held batch waits on openraft's state machine task, before it is posted to the shard loop, so
+/// the loop goes on taking appends, votes and `MayLead` asks. Its copies stay matched, as their
+/// leaders read them, while what they have applied stays where it was: a member restarted behind
+/// with a backlog to apply, as I483's lab run found titan
+/// ([Resolved #494](../../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+///
+/// # Arguments
+///
+/// * `held` - Whether applies are held
+pub fn hold_applies(held: bool) {
+    APPLIES_HELD.store(held, Ordering::Release);
+}
+
+/// Whether this node's applies are held: one load
+#[must_use]
+pub fn applies_held() -> bool {
+    APPLIES_HELD.load(Ordering::Acquire)
+}
+
 /// How many of this node's next forwards a test sends with a body no node can read
 static FORWARDS_TO_CORRUPT: AtomicU64 = AtomicU64::new(0);
 

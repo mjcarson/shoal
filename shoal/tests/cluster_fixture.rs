@@ -3562,6 +3562,19 @@ where
             }
             None => Err("HOLD_PROPOSE_ANSWERS needs milliseconds".to_string()),
         },
+        // hold every batch this node's group machines are handed to apply, so its copies are fed
+        // and matched but apply nothing, or let them through again (item 494)
+        "HOLD_APPLIES" => match parts.next() {
+            Some("on") => {
+                shoal::server::faults::hold_applies(true);
+                Ok(serde_json::json!({ "applies_held": true }))
+            }
+            Some("off") => {
+                shoal::server::faults::hold_applies(false);
+                Ok(serde_json::json!({ "applies_held": false }))
+            }
+            _ => Err("HOLD_APPLIES needs on or off".to_string()),
+        },
         // send this node's next forwards with bodies no node can read (Resolved #362)
         "CORRUPT_FORWARDS" => match parts.next().and_then(|count| count.parse::<u64>().ok()) {
             Some(count) => {
@@ -23838,6 +23851,255 @@ async fn a_returning_node_is_handed_back_its_groups() -> Result<(), FixtureError
         "node one led {} groups before it crashed and only {after} a minute after it came back",
         before[1]
     );
+    Ok(())
+}
+
+/// Write a row, a note and an entry under each key through one node, each tried again until it
+/// lands
+///
+/// Every write is a bundle of its own, so each key adds an entry to the log of the group of each
+/// table it lands in.
+///
+/// # Arguments
+///
+/// * `addr` - The node to write through
+/// * `keys` - The keys
+/// * `within` - How long the writes may take together
+async fn write_every_table(
+    addr: &str,
+    keys: std::ops::Range<u64>,
+    within: Duration,
+) -> Result<(), FixtureError> {
+    let deadline = Instant::now() + within;
+    // one client pinned to the node, made again after any failure
+    let mut client: Option<Shoal<TestDbClient>> = None;
+    for key in keys {
+        for table in 0..3 {
+            loop {
+                // a client, if the last one failed or there was none
+                if client.is_none() {
+                    client = pinned(addr).await.ok();
+                }
+                // the row, the note or the entry, one bundle each
+                let written = match &client {
+                    Some(client) => match table {
+                        0 => client
+                            .send_one(Row {
+                                key,
+                                data: format!("row-{key}"),
+                            })
+                            .await
+                            .is_ok(),
+                        1 => client
+                            .send_one(Note {
+                                key,
+                                text: format!("note-{key}"),
+                            })
+                            .await
+                            .is_ok(),
+                        _ => client
+                            .send_one(cluster::schema::Entry {
+                                bucket: key,
+                                name: format!("entry-{key}"),
+                                version: 1,
+                            })
+                            .await
+                            .is_ok(),
+                    },
+                    None => false,
+                };
+                if written {
+                    break;
+                }
+                // a failed write is tried again on a new client, until the deadline
+                client = None;
+                if Instant::now() > deadline {
+                    return Err(FixtureError::NotReady(format!(
+                        "key {key} of table {table} never landed through {addr}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each group a node's copies report, by the group's id
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node
+fn groups_by_id(
+    cluster: &mut Cluster,
+    node: usize,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, FixtureError> {
+    let view = groups_of(cluster, node)?;
+    Ok(view["shards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|shard| shard["groups"].as_array().into_iter().flatten())
+        .map(|group| (group["group"].to_string(), group.clone()))
+        .collect())
+}
+
+/// A lead is handed back only to a member that has applied what it was told committed (item 494)
+///
+/// The balancer handed a group back to its preferred voter once that voter's log was matched
+/// within `BALANCE_LAG`, and `MayLead` answered only for the disk and the links, so a member
+/// restarted behind was handed its leads while it still applied tens of thousands of entries,
+/// and every write to those groups waited behind its backlog: on the lab a closed-loop load fell
+/// to nearly nothing for 2 to 23 s after each hand-back. Here node one's applies are held while
+/// it is fed past them, so its copies hold the log, matched, and apply none of it. No peer hands
+/// it a group whose backlog it still applies, and once it applies again it leads its share
+/// ([Resolved #494](../../docs/src/appendix/resolved/handback-waits-for-apply.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_is_handed_back_only_once_its_member_has_applied() -> Result<(), FixtureError> {
+    // how far behind its leader's log a voter may be for its lead to be handed back, as
+    // `BALANCE_LAG` in the engine's `groups.rs` says
+    const LAG: u64 = 16;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .primary_failover_after(Duration::from_secs(1))
+        .write_timeout(Duration::from_secs(3))
+        .query_deadline(Duration::from_secs(3))
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    // write through every table's groups so each has a log
+    let addr = cluster.node(0).endpoints.client.to_string();
+    write_every_table(&addr, 15_000..15_020, Duration::from_secs(30)).await?;
+    // every node leads a share once the placement's primaries have taken their groups, and the
+    // groups node one leads then are those its lead belongs with
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (before, own) = loop {
+        let led: Vec<usize> = (0..3)
+            .map(|node| groups_led(&mut cluster, node))
+            .collect::<Result<_, _>>()?;
+        if led.iter().all(|count| *count > 0) || Instant::now() > deadline {
+            let own: std::collections::BTreeSet<String> = groups_by_id(&mut cluster, 1)?
+                .into_iter()
+                .filter(|(_, group)| group["is_leader"].as_bool().unwrap_or(false))
+                .map(|(id, _)| id)
+                .collect();
+            break (led, own);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(
+        before[1] > 0 && !own.is_empty(),
+        "node one led nothing to begin with: {before:?}"
+    );
+    // node one's applies are held, then it stops where it stands: its leads move to the others
+    cluster.node_mut(1).command("HOLD_APPLIES on")?;
+    cluster.node(1).pause()?;
+    let total = groups_by_id(&mut cluster, 0)?.len();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let led = groups_led(&mut cluster, 0)? + groups_led(&mut cluster, 2)?;
+        if led >= total {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nodes zero and two lead {led} of {total} groups with node one paused"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // enough writes through node zero, to every table, that each group commits far past what
+    // node one applied
+    write_every_table(&addr, 15_100..15_400, Duration::from_secs(120)).await?;
+    // node one runs again: it is fed what it missed and holds it, and applies none of it
+    cluster.node(1).resume()?;
+    cluster.wait_joined(&[1])?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let behind: std::collections::BTreeSet<String> = loop {
+        let views = groups_by_id(&mut cluster, 1)?;
+        // a copy matched to within the lag of what it was told committed, and more than twice
+        // the lag short of it in what it applied
+        let behind: std::collections::BTreeSet<String> = views
+            .iter()
+            .filter(|(_, group)| {
+                let applied = group["applied"].as_u64().unwrap_or(0);
+                let committed = group["committed"].as_u64().unwrap_or(0);
+                let last_log = group["last_log"].as_u64().unwrap_or(0);
+                last_log + LAG >= committed && committed > applied + 2 * LAG
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if own.is_subset(&behind) {
+            break behind;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node one's copies of the groups it led are not all fed far past what it applied: {own:?} against {views:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // what node one holds of each group it is behind on, applied against committed
+    let held = |views: &std::collections::BTreeMap<String, serde_json::Value>| -> Vec<String> {
+        views
+            .iter()
+            .filter(|(id, _)| behind.contains(*id))
+            .map(|(id, group)| {
+                format!(
+                    "{id}: applied {} committed {} last log {}",
+                    group["applied"], group["committed"], group["last_log"]
+                )
+            })
+            .collect()
+    };
+    let views = groups_by_id(&mut cluster, 1)?;
+    eprintln!("node one is behind on {} groups: {:?}", behind.len(), held(&views));
+    // past the settle and two intervals, no peer names node one the leader of a group whose
+    // backlog it still applies; their views are read, since node one's own of itself is stale
+    // for a moment after it runs again
+    let one = cluster.node_ids()[1].clone();
+    let watch = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < watch {
+        for observer in [0, 2] {
+            let handed: Vec<String> = groups_by_id(&mut cluster, observer)?
+                .into_iter()
+                .filter(|(id, group)| {
+                    behind.contains(id) && group["leader"]["node"].as_str() == Some(one.as_str())
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if !handed.is_empty() {
+                let views = groups_by_id(&mut cluster, 1)?;
+                panic!(
+                    "node {observer} names node one the leader of {handed:?} while it still applies: {:?}",
+                    held(&views)
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // node one applies again, and within a minute it leads its share
+    cluster.node_mut(1).command("HOLD_APPLIES off")?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let after = loop {
+        let led = groups_led(&mut cluster, 1)?;
+        if led >= before[1] || Instant::now() > deadline {
+            break led;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    eprintln!(
+        "node one led {} groups before it was held and {after} once it applied again",
+        before[1]
+    );
+    assert!(
+        after >= before[1],
+        "node one led {} groups before it was held and only {after} a minute after it applied again",
+        before[1]
+    );
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
     Ok(())
 }
 
