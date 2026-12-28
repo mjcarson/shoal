@@ -55,3 +55,44 @@ mostly at its floor and the gets recover toward i549-cause's shut side, which st
 very likely missed at 2 in flight. If after lands with shut (0.83, 1.5), what is left is the rebuild at its floor and
 the failed device's own gets, item 549's remainder; if it lands with base, the gate did not shut and the side did not
 run as meant, whatever its shut share says.
+
+## Addendum: the quick pass, before the counted rounds (2026-12-28)
+
+One round a side at `--event-timeout 1200`: before at `338166ef` (node `b86abb36…`, loader `7c33633b…`), after at the
+fix, `9c3b3718` (node `293ae065…`, loader `ee3e178d…`). On both sides the failed device was titan's `/xfs`, and its
+copies moved to titan's `/xfs2`.
+
+| Side | In flight | Gets during over before | p99 during over before | titan's Bulk gate shut share | The moves settled after |
+| --- | --- | --- | --- | --- | --- |
+| before | 2 | 0.547 | 5.16 | 0.022 | 65.1 s |
+| after | 2 | 0.542 | 4.61 | 0.035 | 67.1 s |
+| before | 16 | 0.816 | 2.21 | 0.087 | 124.1 s |
+| after | 16 | 0.819 | 2.08 | 0.059 | 92.1 s |
+
+**The after side ran as built.** Every one of its nodes logged its volumes by their drive: titan's and hyperion's
+`/optane` (252:0), `/xfs` (252:1) and `/xfs2` (252:2) all paced as 259:0, europa's `/optane` (259:1) as 259:0 and its
+`/optane2` (`loop0`, 7:0) as its own. So titan's shut share under 0.5 does not say the side failed to run; ~~**Under 0.5
+the side did not run as meant**~~ that rule is withdrawn, since it is the prediction's premise that was wrong:
+
+- **Titan's drive carries almost none of the gets' reads.** Over the whole arm at 2 in flight its `/xfs` took 1,626
+  reads and its `/xfs2` 1,846: the gets read from europa's and hyperion's copies.
+- **Its Standard I/O is the tables' WAL**, about 130 I/Os a second during the failure and 50 before it, on `/` (dm-0:
+  123,241 writes and no reads over the arm). Much of it is the moves' own commits, which run in turn with each move's
+  Bulk writes, and so seldom end within the 5 ms hold before the next one asks.
+
+A drive's gate shuts on the Standard I/O on that drive, and what the gets wait on here is not on titan's drive. What
+slowed the gets in i549-cause, and what its shut side (every gate shut for 1 s) and its ceiling side bought back, is not
+told apart by this pass: both slowed the whole rebuild, its reads on europa and hyperion as well as its writes on titan.
+
+**Revised predictions for the counted rounds** (four a side, `--event-timeout 400`, the moves having settled within
+125 s):
+
+| Figure | Prediction | Its rule |
+| --- | --- | --- |
+| after against before, 2 and 16 in flight: gets during over before; p99 during over before | No difference: the sides' rounds overlap | A difference only where the rounds are disjoint |
+| after: titan's Bulk gate shut share during the failure | Under 0.1 at both | None |
+| both: the moves settled after | 60 to 130 s | Within the timeout |
+| **W7** | **missed at 2 and at 16 in flight** | Unchanged: held iff after's p99 during is within `max(1.10 x, +0.1 ms)` of its p99 before at both, judged on the median over rounds with its range |
+
+If W7 is missed as expected, the decision of 2026-12-28 holds: the drive's gate ships, item 549 is narrowed to what
+is left, now the whole of the gets' cost beside the rebuild at the defaults, and the fallbacks are filed with it.
