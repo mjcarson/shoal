@@ -131,13 +131,15 @@ nodes:
         status: met
   - id: "I541"
     title: "Item 541: a root whose device the probe cannot read is gated as solid state, with no ceiling"
-    docs: ["../../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling"]
+    status: done
+    docs: ["../../../appendix/resolved/root-media-unread.md"]
     description:
       why: "A btrfs, ZFS, NFS or overlay root sits on an anonymous device the probe reads as solid state, so a rotational disk under it reads Bulk unpaced while its gate is open, where it kept O208's ceiling before M40."
-      what: "A root whose media the probe cannot read keeps a ceiling or is warned of at start, and an inventory can name a root's media."
-      details: "Filed 2026-12-27 by M40's review. A root's `media` names it today, but shoaladm renders none. Its page is known-issues.md's item 541, in m40-review's commit."
+      what: "A btrfs root is read and paced by the drive its mount names; a root whose media stays unread (ZFS, NFS, overlay) is gated as before and warned of once a drive; and an inventory names a root's media as `latency_media` and `throughput_media`."
+      details: "Filed 2026-12-27 by M40's review. Its page was known-issues.md's item 541, in m40-review's commit. Fixed 2026-12-29 (Resolved #541, docs/src/appendix/resolved/root-media-unread.md), as decided with the user that day: resolve btrfs through its mount, warn for the rest, and per-root media in shoaladm's inventory. `probe::source_in` finds a path's mount by path, never by number, since btrfs's `st_dev` (0:31 on europa) is not its mount's (0:30); `anonymous_disk` takes a block device the mount names as its source, so `probe` and `drive_of(device, path)` read europa's btrfs as nvme0n1. `Facts::media_guessed` marks a media no disk named (never tmpfs), and `Paces::of_volume` warns once a drive. A device claim of class hdd on a guess is warned of as served by a guess. Reproduced at 1bd7cdf1: `drive_of` found no drive for the crate's btrfs directory, and `/proc`'s pace was made with no warning. Found item 552: an object device's guess overrules its class. The workspace run (2026-12-29, its diff over 1bd7cdf1, in /optane/shoal-target, europa's tmdb node running) failed 1 of 4,105: item 501's a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired, which passed alone after three times in three; its new rows passed."
     acceptance:
-      - unit: "`Paces::of` a root whose device the probe cannot read keeps a ceiling, or the node warns that its media is a guess"
+      - unit: { text: "`Paces::of` a root whose device the probe cannot read keeps a ceiling, or the node warns that its media is a guess", test: "shoal-core/src/server/scans.rs::tests::a_root_whose_media_the_probe_cannot_read_is_warned_of" }
+        status: met
   - id: "I547"
     title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
     docs: ["../../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued"]

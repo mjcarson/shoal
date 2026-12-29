@@ -92,9 +92,10 @@ pub fn second_device_dir(beside: &TempDir) -> Option<TempDir> {
     (drive_of(dir.path())? != drive_of(beside.path())?).then_some(dir)
 }
 
-/// The device a node keys a path's pace by: the drive sysfs finds under its filesystem, or the
-/// filesystem's own device where sysfs lists none, as an anonymous one's
-/// ([Resolved #549](../../docs/src/appendix/resolved/device-gate-by-drive.md))
+/// The device a node keys a path's pace by: the drive sysfs finds under its filesystem, or under the
+/// block device an anonymous filesystem's mount names, as btrfs's names one
+/// ([Resolved #541](../../docs/src/appendix/resolved/root-media-unread.md)), or the filesystem's own
+/// device where neither names one, as tmpfs's ([Resolved #549](../../docs/src/appendix/resolved/device-gate-by-drive.md))
 ///
 /// Returns none for a path that cannot be stat'ed.
 ///
@@ -105,7 +106,7 @@ pub fn drive_of(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     // the filesystem's device, then the drive under it, as `Paces` finds it
     let volume = std::fs::metadata(path).ok()?.dev();
-    Some(shoal::server::devices::probe::drive_of(volume).unwrap_or(volume))
+    Some(shoal::server::devices::probe::drive_of(volume, path).unwrap_or(volume))
 }
 
 /// The same config, its default roots naming the media of the device under them, which a node takes in

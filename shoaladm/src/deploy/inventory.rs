@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use shoal::shared::devices::DeviceSpec;
 use shoal::shared::domains::FailureDomains;
 use shoal::shared::grants::Grants;
-use shoal::shared::pools::{BindingSpec, PoolSpec};
+use shoal::shared::pools::{BindingSpec, Media, PoolSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
@@ -181,13 +181,50 @@ pub struct StorageSpec {
     /// Where the archives live (`throughput_sensitive`), the latency directory if none is set
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throughput: Option<String>,
+    /// What the device under the latency directory is, `rotational` or `solid_state`, which its
+    /// node takes in place of what the kernel says of it, rendered as `latency_sensitive.media`
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md),
+    /// [Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md)); named only beside
+    /// the latency directory it describes, and taken with it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_media: Option<Media>,
+    /// What the device under the throughput directory is, rendered as `throughput_sensitive.media`;
+    /// named only beside the throughput directory it describes, and taken with it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_media: Option<Media>,
 }
 
 impl StorageSpec {
     /// Whether this sets nothing, so it is left out of a written inventory
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.latency.is_none() && self.throughput.is_none()
+        self.latency.is_none() && self.throughput.is_none() && self.latency_media.is_none() && self.throughput_media.is_none()
+    }
+
+    /// Refuse a media named with no directory beside it, which would describe a directory some other
+    /// level names (item 541)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - Where it was written, for the error
+    ///
+    /// # Errors
+    ///
+    /// When a media is named with no directory of its own at this level.
+    pub fn check_media(&self, level: &str) -> color_eyre::Result<()> {
+        // each media against the directory it describes
+        for (media, dir, field) in [
+            (self.latency_media, &self.latency, "latency"),
+            (self.throughput_media, &self.throughput, "throughput"),
+        ] {
+            if media.is_some() && dir.is_none() {
+                bail!(
+                    "the storage of {level} names {field}_media but no {field} directory; a media is named beside \
+                     the directory whose device it describes"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -237,6 +274,10 @@ pub struct NodeStorage {
     pub latency: String,
     /// The throughput sensitive directory
     pub throughput: String,
+    /// What the device under the latency directory is, where the level that named the directory says
+    pub latency_media: Option<Media>,
+    /// What the device under the throughput directory is, where the level that named the directory says
+    pub throughput_media: Option<Media>,
 }
 
 impl NodeStorage {
@@ -1012,6 +1053,20 @@ impl Inventory {
                 bail!("the group name {name:?} has to be non-empty ascii letters, digits, '-' or '_'");
             }
         }
+        // a root's media is named beside its directory, at whichever level names it (item 541)
+        if let Some(storage) = &self.storage {
+            storage.check_media("the deployment")?;
+        }
+        for (name, group) in &self.groups {
+            if let Some(storage) = &group.storage {
+                storage.check_media(&format!("the group {name:?}"))?;
+            }
+        }
+        for spec in &self.nodes {
+            if let Some(storage) = &spec.storage {
+                storage.check_media(&format!("the node {:?}", spec.name))?;
+            }
+        }
         // the remote directory is removed whole by destroy, so it is held to the storage rules
         let remote_dir = self.remote_dir();
         check_dir("remote_dir", &remote_dir)?;
@@ -1097,6 +1152,19 @@ impl Inventory {
                             bail!("{what} is in or around its device {other}");
                         }
                     }
+                }
+            }
+            // one directory is one device, which two media cannot both describe (F175)
+            if let (true, Some(latency), Some(throughput)) =
+                (storage.latency == storage.throughput, storage.latency_media, storage.throughput_media)
+            {
+                if latency != throughput {
+                    bail!(
+                        "the node {:?}'s latency and throughput storage are both {} but name its media {latency:?} \
+                         and {throughput:?}; name one media for a directory",
+                        spec.name,
+                        storage.latency
+                    );
                 }
             }
             // two roots one inside the other would be deleted and locked twice
@@ -1427,23 +1495,25 @@ impl Inventory {
             ),
             (self.storage.as_ref(), Source::Deployment),
         ];
-        // the first level that sets a field wins it
-        let pick = |field: fn(&StorageSpec) -> Option<&String>| {
+        // the first level that sets a directory wins it, with the media that level names beside it, so a
+        // media never describes a directory another level named (item 541)
+        let pick = |field: fn(&StorageSpec) -> Option<&String>, media: fn(&StorageSpec) -> Option<Media>| {
             levels.iter().find_map(|(level, source)| {
-                level
-                    .and_then(|level| field(level))
-                    .map(|path| (trim_dir(path), source.clone()))
+                level.and_then(|level| field(level).map(|path| (trim_dir(path), source.clone(), media(level))))
             })
         };
-        // latency falls back to the remote directory, and throughput to latency
-        let (latency, latency_source) = pick(|level| level.latency.as_ref())
-            .unwrap_or_else(|| (self.default_data_dir(spec), Source::Default));
-        let (throughput, throughput_source) = pick(|level| level.throughput.as_ref())
-            .unwrap_or_else(|| (latency.clone(), latency_source.clone()));
+        // latency falls back to the remote directory, and throughput to latency, with its media
+        let (latency, latency_source, latency_media) = pick(|level| level.latency.as_ref(), |level| level.latency_media)
+            .unwrap_or_else(|| (self.default_data_dir(spec), Source::Default, None));
+        let (throughput, throughput_source, throughput_media) =
+            pick(|level| level.throughput.as_ref(), |level| level.throughput_media)
+                .unwrap_or_else(|| (latency.clone(), latency_source.clone(), latency_media));
         (
             NodeStorage {
                 latency,
                 throughput,
+                latency_media,
+                throughput_media,
             },
             [latency_source, throughput_source],
         )
@@ -2123,6 +2193,49 @@ mod tests {
         assert_eq!(node.resources.memory, "1Gi");
         assert!(inventory.node("b").is_err());
     }
+    /// [Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md). A root's media is taken
+    /// with its directory from the level that names both, never alone onto a directory another level
+    /// named, and follows the latency directory where the archives do; one named with no directory, or
+    /// two named for one directory, are refused
+    #[test]
+    fn a_roots_media_comes_with_its_directory() {
+        // the deployment's archives on disks, a group's logs on solid state, and a node that moves its archives
+        let inventory = parse(
+            "name: lab\nreplication_factor: 1\nstorage: {latency: /srv/shoal/logs, throughput: /hdd/shoal, throughput_media: rotational}\n\
+             groups:\n  fast: {storage: {latency: /mnt/nvme/shoal, latency_media: solid_state}}\n\
+             nodes:\n  - {name: a, address: 10.0.0.1, group: fast}\n  - {name: b, address: 10.0.0.2, group: fast, storage: {throughput: /mnt/nvme2/shoal}}\n  - {name: c, address: 10.0.0.3}\n",
+        );
+        inventory.validate().expect("a valid inventory");
+        // a takes the group's logs and their media, and the deployment's archives and theirs
+        let a = inventory.node("a").unwrap();
+        assert_eq!((a.storage.latency_media, a.storage.throughput_media), (Some(Media::SolidState), Some(Media::Rotational)));
+        // b's own archives take no media the deployment named for its disks
+        let b = inventory.node("b").unwrap();
+        assert_eq!(b.storage.throughput, "/mnt/nvme2/shoal");
+        assert_eq!((b.storage.latency_media, b.storage.throughput_media), (Some(Media::SolidState), None));
+        // c names its logs' media nowhere
+        let c = inventory.node("c").unwrap();
+        assert_eq!((c.storage.latency_media, c.storage.throughput_media), (None, Some(Media::Rotational)));
+        // archives that follow the logs follow their media
+        let one = parse(
+            "name: lab\nreplication_factor: 1\nstorage: {latency: /hdd/shoal, latency_media: rotational}\nnodes:\n  - {name: a, address: 10.0.0.1}\n",
+        );
+        let (storage, _) = one.resolve_storage(&one.nodes[0]);
+        assert_eq!((storage.latency_media, storage.throughput_media), (Some(Media::Rotational), Some(Media::Rotational)));
+        // a media with no directory beside it is refused by the level and field that named it
+        let alone = parse(
+            "name: lab\nreplication_factor: 1\ngroups:\n  disks: {storage: {throughput_media: rotational}}\nnodes:\n  - {name: a, address: 10.0.0.1, group: disks}\n",
+        );
+        let error = alone.validate().expect_err("a media with no directory").to_string();
+        assert!(error.contains("\"disks\"") && error.contains("throughput_media"), "{error}");
+        // and one directory named two media is refused
+        let both = parse(
+            "name: lab\nreplication_factor: 1\nstorage: {latency: /srv/shoal, latency_media: rotational, throughput: /srv/shoal, throughput_media: solid_state}\nnodes:\n  - {name: a, address: 10.0.0.1}\n",
+        );
+        let error = both.validate().expect_err("two media for one directory").to_string();
+        assert!(error.contains("/srv/shoal") && error.contains("one media"), "{error}");
+    }
+
     /// A group gives a node what the node does not set, and the deployment what the group does not
     #[test]
     fn a_group_supplies_what_a_node_does_not_set() {

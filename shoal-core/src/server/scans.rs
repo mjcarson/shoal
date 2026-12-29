@@ -1740,7 +1740,8 @@ pub struct Paces {
     /// (item 549)
     media: Vec<(u64, bool)>,
     /// The drive under every volume a pace was asked for, by their numbers: the whole disk sysfs finds
-    /// under it, or the volume itself where sysfs lists none, read once a volume
+    /// under it or under the block device its mount names (item 541), or the volume itself where neither
+    /// names one, read once a volume
     /// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
     volumes: Mutex<Vec<(u64, u64)>>,
     /// Every device's pace, few enough to find by a walk
@@ -1878,8 +1879,22 @@ impl Paces {
             (Some((_, named)), _) => *named,
             (None, Some(claimed)) => claimed,
             (None, None) => {
-                super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
-                    || super::devices::probe::test_rotational()
+                // what the kernel says of its disk, or of the disk its mount names (item 541)
+                let facts = super::devices::probe::probe(path).ok();
+                let tested = super::devices::probe::test_rotational();
+                // a media nothing named is a guess of solid state, said once as its pace is made, so an
+                // operator whose disk it is names the root's media
+                if let Some(facts) = facts.as_ref().filter(|facts| facts.media_guessed && !tested) {
+                    tracing::event!(
+                        tracing::Level::WARN,
+                        msg = "the kernel names no media for a root's device, which is gated as solid state; \
+                               name the root's media if it is a rotational disk",
+                        path = %path.display(),
+                        filesystem = %facts.filesystem,
+                        device = %device_name(device),
+                    );
+                }
+                facts.is_some_and(|facts| facts.rotational) || tested
             }
         };
         let pace = Arc::new(self.made(device, rotational));
@@ -1887,10 +1902,11 @@ impl Paces {
         pace
     }
 
-    /// The drive a volume is on, which its pace is kept by: the whole disk sysfs finds under it, or the
-    /// volume itself where sysfs lists none, as it lists none for an anonymous device (btrfs, tmpfs,
-    /// overlayfs, NFS), read once a volume and said once in the node's log
-    /// ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
+    /// The drive a volume is on, which its pace is kept by: the whole disk sysfs finds under it, or under
+    /// the block device an anonymous volume's mount names, as btrfs's names one
+    /// ([Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md)), or the volume itself
+    /// where neither names one, as for tmpfs, overlayfs, NFS and ZFS, read once a volume and said once in
+    /// the node's log ([Resolved #549](../../../docs/src/appendix/resolved/device-gate-by-drive.md))
     ///
     /// # Arguments
     ///
@@ -1902,8 +1918,9 @@ impl Paces {
         if let Some((_, drive)) = volumes.iter().find(|(known, _)| *known == volume) {
             return *drive;
         }
-        // the whole disk under it, as sysfs says, or the volume on its own where it says nothing
-        let drive = match super::devices::probe::drive_of(volume) {
+        // the whole disk under it, as sysfs says or as an anonymous volume's mount names it (item 541), or
+        // the volume on its own where neither says anything
+        let drive = match super::devices::probe::drive_of(volume, path) {
             Some(drive) => {
                 tracing::event!(
                     tracing::Level::INFO,
@@ -1917,7 +1934,7 @@ impl Paces {
             None => {
                 tracing::event!(
                     tracing::Level::INFO,
-                    msg = "sysfs lists no drive under a volume, which is paced on its own",
+                    msg = "sysfs lists no drive under a volume, nor its mount, so it is paced on its own",
                     path = %path.display(),
                     volume = %device_name(volume),
                 );
@@ -2883,6 +2900,101 @@ mod tests {
         assert!(!second.open_to_bulk(later + Duration::from_millis(4)));
         assert!(second.open_to_bulk(later + hold));
         assert!(other.open_to_bulk(later + Duration::from_millis(4)));
+    }
+
+    /// What a warning of a guessed media said, its path
+    #[derive(Default)]
+    struct Guess {
+        /// Its message
+        msg: Option<String>,
+        /// The path it named
+        path: Option<String>,
+    }
+
+    impl tracing::field::Visit for Guess {
+        /// Keep the message, which is recorded as a string
+        ///
+        /// # Arguments
+        ///
+        /// * `field` - The field being recorded
+        /// * `value` - Its value
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            // the message alone is a string
+            if field.name() == "msg" {
+                self.msg = Some(value.to_owned());
+            }
+        }
+
+        /// Keep the path, which is recorded by its display
+        ///
+        /// # Arguments
+        ///
+        /// * `field` - The field being recorded
+        /// * `value` - Its value
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            // the path a warning names, as it displays
+            if field.name() == "path" {
+                self.path = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    /// A layer keeping the path of every warning that a root's media is a guess
+    struct Guesses(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Guesses {
+        /// Keep this event's path if it warns that a media is a guess
+        ///
+        /// # Arguments
+        ///
+        /// * `event` - The event being logged
+        /// * `_ctx` - The context of the subscriber this layer is part of
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            // read what the event says, and keep a warning of a guess
+            let mut guess = Guess::default();
+            event.record(&mut guess);
+            let guessed = guess.msg.as_deref().is_some_and(|msg| msg.starts_with("the kernel names no media"));
+            if *event.metadata().level() == tracing::Level::WARN && guessed {
+                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(guess.path.unwrap_or_default());
+            }
+        }
+    }
+
+    /// [Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md). A root whose device
+    /// the probe cannot read the media of is still gated as solid state, and the node warns once, as its
+    /// pace is made, that its media is a guess; a tmpfs root's memory and a root that names its media
+    /// are no guess, and are not warned of
+    #[test]
+    fn a_root_whose_media_the_probe_cannot_read_is_warned_of() {
+        use tracing_subscriber::layer::SubscriberExt;
+        // a test that calls every device rotational has no guess to warn of
+        if crate::server::devices::probe::test_rotational() {
+            return;
+        }
+        let warned = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bulk = BulkLevel::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(Guesses(warned.clone())), || {
+            // every event's interest judged again with this subscriber among them
+            tracing::callsite::rebuild_interest_cache();
+            // /proc is on an anonymous device whose mount names no block device, so no disk is found
+            let paces = Paces::new(1, &bulk);
+            let proc = paces.of(std::path::Path::new("/proc")).expect("a device");
+            // gated as solid state still, and warned of once however often its device is asked for
+            assert_eq!(proc.gate(), Some(bulk.hold.0));
+            let again = paces.of(std::path::Path::new("/proc/self")).expect("a device");
+            assert!(Arc::ptr_eq(&proc, &again));
+            // tmpfs is memory, which no media need be named for
+            if std::path::Path::new("/dev/shm").is_dir() {
+                assert!(paces.of(std::path::Path::new("/dev/shm")).expect("a device").gate().is_some());
+            }
+            // and a root that names its media is taken at its word, with nothing guessed
+            let named = Paces::new(1, &bulk)
+                .with_media(&[(std::path::PathBuf::from("/proc"), Media::Rotational)])
+                .expect("one media for the device");
+            assert_eq!(named.of(std::path::Path::new("/proc")).expect("a device").gate(), None);
+        });
+        // one warning, of /proc alone
+        assert_eq!(*warned.lock().unwrap_or_else(std::sync::PoisonError::into_inner), vec!["/proc".to_string()]);
     }
 
     /// Two roots on volumes of one drive that name different media are refused, as two on one volume are: a

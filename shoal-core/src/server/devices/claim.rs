@@ -422,7 +422,15 @@ fn label_warnings(spec: &DeviceSpec, facts: &Facts) -> Vec<String> {
             spec.class
         ));
     }
-    if !facts.rotational && class.starts_with("hdd") {
+    // a kernel that names no media says nothing of it, so the device is warned as served by a guess
+    // (item 541)
+    if facts.media_guessed && class.starts_with("hdd") {
+        warnings.push(format!(
+            "the kernel names no media for this device, on {}, so it is served as solid state; its class \
+             says {}, which it keeps",
+            facts.filesystem, spec.class
+        ));
+    } else if !facts.rotational && class.starts_with("hdd") {
         warnings.push(format!(
             "the kernel calls this device non-rotational and its class says {}; it keeps its class",
             spec.class
@@ -1281,8 +1289,8 @@ impl Claimed {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{claim, DEVICE_MARKER};
-    use crate::server::devices::probe::{set_override, ProbeOverride};
+    use super::{claim, label_warnings, DEVICE_MARKER};
+    use crate::server::devices::probe::{set_override, Facts, ProbeOverride};
     use crate::server::errors::ShoalError;
     use crate::server::ServerError;
     use crate::shared::devices::DeviceSpec;
@@ -1400,6 +1408,34 @@ mod tests {
         assert!(error.to_string().contains("two failure domains"), "{error}");
         stand_in_xfs();
     }
+    /// [Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md). A disk's class on a
+    /// device whose kernel names no media is warned of as served by a guess of solid state, never as one
+    /// the kernel calls non-rotational, and a solid state class on one is no disagreement
+    #[test]
+    fn a_device_whose_media_is_guessed_is_warned_so() {
+        let disk = DeviceSpec::new("/tank/shoal", "hdd");
+        // a ZFS dataset, whose mount names no block device, so no disk's word on its media
+        let guessed = Facts {
+            filesystem: "zfs".to_string(),
+            media_guessed: true,
+            ..Facts::default()
+        };
+        let warnings = label_warnings(&disk, &guessed);
+        assert!(warnings.iter().any(|warning| warning.contains("names no media") && warning.contains("zfs")), "{warnings:?}");
+        assert!(!warnings.iter().any(|warning| warning.contains("non-rotational")), "{warnings:?}");
+        // a kernel that calls the disk solid state is said to
+        let solid = Facts {
+            filesystem: "xfs".to_string(),
+            ..Facts::default()
+        };
+        let warnings = label_warnings(&disk, &solid);
+        assert!(warnings.iter().any(|warning| warning.contains("non-rotational")), "{warnings:?}");
+        assert!(!warnings.iter().any(|warning| warning.contains("names no media")), "{warnings:?}");
+        // and an SSD's class on a guess agrees with what it is served as
+        let warnings = label_warnings(&DeviceSpec::new("/tank/shoal", "ssd"), &guessed);
+        assert!(!warnings.iter().any(|warning| warning.contains("names no media")), "{warnings:?}");
+    }
+
     /// Stand a disk in at a path, its cache writing through, on XFS
     fn on_a_disk(disk: &std::path::Path) {
         set_override(Some(ProbeOverride {

@@ -10,7 +10,7 @@ use serde::Serialize;
 use shoal::shared::auth::{StoredCredential, DEFAULT_ITERATIONS};
 use shoal::shared::domains::FailureDomains;
 use shoal::shared::grants::Grants;
-use shoal::shared::pools::{BindingSpec, PoolSpec};
+use shoal::shared::pools::{BindingSpec, Media, PoolSpec};
 use std::collections::BTreeMap;
 
 use super::inventory::{Inventory, IoWorkerCpus, Node, ReplicationSpec};
@@ -181,6 +181,10 @@ pub struct FilesystemConf {
 pub struct PathConf {
     /// The directory
     pub path: String,
+    /// What the device under it is, which the node takes over the kernel's word, where the inventory
+    /// names it ([F175](../../../docs/src/features/latency-levels-at-a-device.md), item 541)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
 }
 
 /// The archives' storage: a path, and the merge settings an inventory can name
@@ -188,6 +192,10 @@ pub struct PathConf {
 pub struct ThroughputConf {
     /// The directory
     pub path: String,
+    /// What the device under it is, which the node takes over the kernel's word, where the inventory
+    /// names it ([F175](../../../docs/src/features/latency-levels-at-a-device.md), item 541)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
     /// The smallest base record a merge writes fragments over
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fragment_min_bytes: Option<String>,
@@ -527,9 +535,12 @@ pub fn node_conf(
                 filesystem: FilesystemConf {
                     latency_sensitive: PathConf {
                         path: node.storage.latency.clone(),
+                        // each root's media, named with its directory (item 541)
+                        media: node.storage.latency_media,
                     },
                     throughput_sensitive: ThroughputConf {
                         path: node.storage.throughput.clone(),
+                        media: node.storage.throughput_media,
                         fragment_min_bytes: inventory
                             .replication
                             .as_ref()
@@ -948,6 +959,35 @@ mod tests {
         let filesystem = &conf["storage"]["default"]["filesystem"];
         assert_eq!(filesystem["latency_sensitive"]["path"].as_str(), Some("/mnt/nvme/shoal"));
         assert_eq!(filesystem["throughput_sensitive"]["path"].as_str(), Some("/mnt/bulk/shoal"));
+    }
+
+    /// [Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md). A root's media the
+    /// inventory names is rendered beside its directory, as the node's config reads it, and none is
+    /// rendered where none is named, so the kernel's word stands
+    #[test]
+    fn a_roots_media_is_rendered() {
+        // logs on solid state and archives on disks, named by a group, and a node in no group
+        let server = std::env::current_exe().expect("the test binary");
+        let inventory: Inventory = serde_yaml::from_str(&format!(
+            "server: {}\nname: lab\nreplication_factor: 1\ngroups:\n  split:\n    storage: {{latency: /mnt/nvme/shoal, latency_media: solid_state, throughput: /hdd/shoal, throughput_media: rotational}}\nnodes:\n  - {{name: a, address: 10.0.0.1, group: split}}\n  - {{name: b, address: 10.0.0.2}}\n",
+            server.display()
+        ))
+        .expect("an inventory");
+        inventory.validate().expect("a valid inventory");
+        // each root's media beside its path
+        let a = inventory.node("a").unwrap();
+        let file = render(&inventory, &a, &Entry::Bootstrap, &Passwords::admin_only("x")).unwrap();
+        let conf: serde_yaml::Value = serde_yaml::from_str(&file).unwrap();
+        let filesystem = &conf["storage"]["default"]["filesystem"];
+        assert_eq!(filesystem["latency_sensitive"]["media"].as_str(), Some("solid_state"), "{file}");
+        assert_eq!(filesystem["throughput_sensitive"]["media"].as_str(), Some("rotational"), "{file}");
+        // and none where none is named
+        let b = inventory.node("b").unwrap();
+        let file = render(&inventory, &b, &Entry::Bootstrap, &Passwords::admin_only("x")).unwrap();
+        let conf: serde_yaml::Value = serde_yaml::from_str(&file).unwrap();
+        let filesystem = &conf["storage"]["default"]["filesystem"];
+        assert!(filesystem["latency_sensitive"].get("media").is_none(), "{file}");
+        assert!(filesystem["throughput_sensitive"].get("media").is_none(), "{file}");
     }
 
     /// A deployment whose peer lanes are plaintext renders no `cluster.tls`, where one of mutual

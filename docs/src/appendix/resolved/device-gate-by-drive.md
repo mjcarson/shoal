@@ -99,8 +99,10 @@ one drive shares one gate.
 
 - **`probe::drive_of(device)`** (`devices/probe.rs`) returns the whole disk's own number: `/sys/dev/block/M:m`
   names the block device, `disk_of` follows a device mapper's first slave and a partition's parent to the disk, and
-  `/sys/class/block/<disk>/dev` gives its number. It returns none for an anonymous device (btrfs, tmpfs, overlayfs,
-  NFS), which sysfs does not list, and for any device it does not list. `probe` reads its disk through the same walk
+  `/sys/class/block/<disk>/dev` gives its number. It returns none for an anonymous device ~~(btrfs, tmpfs, overlayfs,
+  NFS)~~, which sysfs does not list, and for any device it does not list. Since
+  [Resolved #541](root-media-unread.md) it takes the path too, and follows an anonymous device through the block device
+  its mount names, as btrfs's names one, so it returns none only where the mount names none (tmpfs, overlayfs, NFS, ZFS). `probe` reads its disk through the same walk
   (`disk_name`) and is unchanged.
 - **`Paces::of_media(path, rotational)`** resolves the path's volume, then `Paces::of_volume` maps it to its drive
   (`Paces::drive_of`) and makes or finds the drive's pace. A volume sysfs lists no drive under keeps its own number,
@@ -117,7 +119,8 @@ one drive shares one gate.
   `probe::drive_of` of the path's volume, or the volume's own number where sysfs lists none, as the node keys it.
   `ordered_pages.rs`'s two rows that read their index's or archives' device and `tablet_walk.rs`'s that reads its
   maps' did so by the filesystem's `st_dev`, and failed in the fix's workspace run on the Optane, whose XFS is a
-  partition (259:1) of its drive (259:0); on europa's btrfs, an anonymous device, the two are one. `second_device_dir`
+  partition (259:1) of its drive (259:0); on europa's btrfs, an anonymous device, the two ~~are one~~ were one until
+  [Resolved #541](root-media-unread.md) read btrfs through its mount, which keys it by `nvme0n1` too. `second_device_dir`
   takes a directory on another drive, not another volume, since two volumes of one drive are one device now.
 
 What follows from it: **a device's depth, F128's floor share, the cost a byte its scans learn and a rotational disk's
@@ -165,9 +168,11 @@ volumes of one drive as one device and paces them as one, which is what item 445
   at 16 MiB a second, the moves settled in 302 s against 91) and
   [O252](../optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)'s
   learned hold, which this A/B makes less likely to help, the source devices' gates being mostly shut already.
-- **An anonymous device keeps a gate of its own volume**: a btrfs subvolume's, a tmpfs's, an overlay's or NFS's, which
-  sysfs does not list. europa's `/` is btrfs (`0:31`), so its paths there are paced apart from `nvme0n1`'s other
-  partitions. [Item 541](../known-issues.md) is the same probe failing to say whether such a device is rotational.
+- **An anonymous device keeps a gate of its own volume**: ~~a btrfs subvolume's,~~ a tmpfs's, an overlay's, NFS's or
+  a ZFS dataset's, whose mount names no block device. ~~europa's `/` is btrfs (`0:31`), so its paths there are paced
+  apart from `nvme0n1`'s other partitions. Item 541 is the same probe failing to say whether such a device is
+  rotational.~~ Since [Resolved #541](root-media-unread.md) a btrfs volume is followed through the block device its
+  mount names, so europa's `/` (`0:31`) is paced as `nvme0n1`, and a root whose media stays unread is warned of.
 - **A loop device is its own drive.** europa's `/optane2` is an XFS image on `/optane` through `loop0` (7:0), the
   side cluster's second pool device there, so its pace is apart from `/optane`'s (`nvme1n1`) though every byte of it
   lands on the Optane. Following a loop device to its backing file's drive is not done.

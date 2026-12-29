@@ -46,6 +46,11 @@ by `Inventory::resolve_storage` and `Inventory::resolve_resources`
 - **Storage is merged field by field.** The node is checked first, then its group, then the
   deployment. An unset `latency` is `<remote_dir>/data`. An unset `throughput` is the resolved
   latency.
+- **A root's media comes with its directory**, since [Resolved #541](../appendix/resolved/root-media-unread.md).
+  `latency_media` and `throughput_media` (`rotational` or `solid_state`) are taken from the level that names
+  the directory beside them, never alone onto a directory another level named, and a `throughput` that falls back
+  to the latency takes its media. Each is rendered as its root's `media`, which the node takes over the kernel's
+  word ([F175](latency-levels-at-a-device.md)).
 - **Resources are replaced whole.** A node's own resources win, otherwise its group's,
   otherwise the deployment's. This is F51's existing rule, extended by one level.
 - **A host is the node's, then its group's, then the node's name** (`resolve_failure_domains`,
@@ -53,7 +58,7 @@ by `Inventory::resolve_storage` and `Inventory::resolve_resources`
   say they share one machine. A rack and a zone, since [F83](rack-and-zone-domains.md), are the
   node's, then its group's, then left out.
 
-Resolved, a `Node` carries `storage: NodeStorage { latency, throughput }`. Its `roots()` lists
+Resolved, a `Node` carries `storage: NodeStorage { latency, throughput }`, and since Resolved #541 each one's media. Its `roots()` lists
 the distinct directories with the primary first, the same order the engine's `Storage::roots`
 gives. Everything that touches a node's data uses them:
 - `render` writes the two paths into `shoal.yml`;
@@ -71,7 +76,9 @@ resolves is still cleaned up.
   or `..`, or is fewer than two components deep (`/` and `/mnt` are refused by name);
 - a storage directory that is the remote directory, holds it, or overlaps its `bin` or `tls`;
 - a node whose latency and throughput directories are nested one inside the other (equal is
-  fine).
+  fine);
+- since [Resolved #541](../appendix/resolved/root-media-unread.md), a `latency_media` or `throughput_media` named at
+  a level with no directory of its own beside it, and one directory named two media.
 
 `validate` is split in two. `validate_shape` judges everything the file says, and `validate`
 adds the check that the server program exists.

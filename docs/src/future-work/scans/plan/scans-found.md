@@ -3482,6 +3482,15 @@ nodes:
       details: "Found 2026-12-29 while fixing item 538, by reading the source. Item 538's close on a revoke adds one reconnection for each Critical connection and no more, since the connection that replaces it is judged at its hello and carries no watch. Item 63 is the unauthenticated half: a peer that fails its proof is not limited either. Its page is known-issues.md's item 551."
     acceptance:
       - integration: "A principal past its bound on a node's connections, or on those it opens a second, is refused by name, and the node serves its other clients on"
+  - id: "I552"
+    title: "Item 552: an object device whose media the probe cannot read is served as solid state whatever its class says"
+    docs: ["../../../appendix/known-issues.md#552-an-object-device-whose-media-the-probe-cannot-read-is-served-as-solid-state-whatever-its-class-says"]
+    description:
+      why: "A device's `rotational()` is the probe's word alone, so a ZFS device of class hdd in a rotational pool, which no disk's word names, keeps none of a disk's rules, shares executors with SSD slices, takes an SSD's recovery ceiling and is gated."
+      what: "Where the probe guessed, a device's media is what the operator wrote, its pool's media or its class, or such a device is refused unless its configuration names its media."
+      details: "Found 2026-12-29 while fixing item 541, by reading the source: `DeviceState::rotational` returns `Facts::rotational`, read by `rotational_rules`, the executor split, `recovery_rate` and the object store's `Paces::of_media`. Since Resolved #541 the claim warns of it truly and a pool's readiness warns that its devices' kernels disagree; nothing else does. Its page is known-issues.md's item 552."
+    acceptance:
+      - integration: "A device of class hdd on a filesystem whose media the probe cannot read is served as a disk, or refused by name unless its configuration names its media"
 ---
 # Found on the way, any time
 

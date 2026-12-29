@@ -419,6 +419,8 @@ fn a_group_split_renders_the_roots_the_engine_claims() {
             storage: Some(shoaladm::deploy::inventory::StorageSpec {
                 latency: Some(fast.display().to_string()),
                 throughput: Some(format!("{}/", bulk.display())),
+                // the kernel's word on each root's device, as an inventory that names no media leaves it
+                ..Default::default()
             }),
             // the WAL commit delay belongs to the device, so a group sets it (O61)
             wal_commit_delay: Some("3ms".to_string()),

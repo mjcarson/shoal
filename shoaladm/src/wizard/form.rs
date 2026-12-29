@@ -17,7 +17,7 @@ use crate::deploy::inventory::{
     StorageSpec,
 };
 use shoal::shared::devices::DeviceSpec;
-use shoal::shared::pools::{BindingSpec, PolicyError, PoolSpec, PoolsConf};
+use shoal::shared::pools::{BindingSpec, Media, PolicyError, PoolSpec, PoolsConf};
 
 /// The tracing levels a node can log at, in the order the wizard cycles them
 pub const TRACING_LEVELS: [&str; 6] = ["Trace", "Debug", "Info", "Warn", "Error", "Off"];
@@ -669,6 +669,12 @@ pub struct StorageDraft {
     pub throughput: String,
     /// The devices, as typed: the inventory's own list on one line, blank to inherit (F93)
     pub devices: String,
+    /// The latency directory's media an inventory being edited named, kept as it was while the
+    /// directory is set (item 541)
+    pub latency_media: Option<Media>,
+    /// The throughput directory's media an inventory being edited named, kept as it was while the
+    /// directory is set (item 541)
+    pub throughput_media: Option<Media>,
 }
 
 impl StorageDraft {
@@ -687,6 +693,9 @@ impl StorageDraft {
                 .and_then(|spec| spec.throughput.clone())
                 .unwrap_or_default(),
             devices: devices.map(|devices| flow(devices)).unwrap_or_default(),
+            // each media the level named, which the wizard keeps and never edits (item 541)
+            latency_media: spec.and_then(|spec| spec.latency_media),
+            throughput_media: spec.and_then(|spec| spec.throughput_media),
         }
     }
 
@@ -704,9 +713,14 @@ impl StorageDraft {
     fn build(&self) -> Option<StorageSpec> {
         // a blank field sets nothing, so it inherits
         let field = |raw: &str| Some(raw.trim().to_string()).filter(|raw| !raw.is_empty());
+        let latency = field(&self.latency);
+        let throughput = field(&self.throughput);
+        // a media kept only while the directory it describes is set, since one named alone is refused
         let spec = StorageSpec {
-            latency: field(&self.latency),
-            throughput: field(&self.throughput),
+            latency_media: self.latency_media.filter(|_| latency.is_some()),
+            throughput_media: self.throughput_media.filter(|_| throughput.is_some()),
+            latency,
+            throughput,
         };
         (!spec.is_empty()).then_some(spec)
     }
@@ -2371,6 +2385,31 @@ mod tests {
             assert!(issues.is_empty(), "{issues:?}");
             assert_eq!(built, inventory);
         }
+    }
+
+    /// [Resolved #541](../../../docs/src/appendix/resolved/root-media-unread.md). A root's media, which the
+    /// form has no field for, comes back out of a draft as it went in, and is dropped with its directory
+    /// when that is blanked, since a media named alone is refused
+    #[test]
+    fn the_wizard_keeps_a_roots_media() {
+        // media at every level the inventory names storage at
+        let inventory = parse(
+            "name: lab\nreplication_factor: 1\nstorage: {latency: /srv/shoal, latency_media: solid_state}\n\
+             groups:\n  disks: {storage: {throughput: /hdd/shoal, throughput_media: rotational}}\n\
+             nodes:\n  - {name: a, address: 10.0.0.1, group: disks, storage: {latency: /mnt/a/shoal, latency_media: rotational}}\n",
+        );
+        inventory.validate().expect("a valid inventory");
+        // loaded and built, it is the same inventory with nothing wrong
+        let mut draft = Draft::from_inventory(&inventory);
+        let (built, issues) = draft.build(Path::new("/"));
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(built, inventory);
+        // a node's directory blanked takes its media with it, and the inventory stays valid
+        draft.nodes[0].storage.latency.clear();
+        let (built, issues) = draft.build(Path::new("/"));
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(built.nodes[0].storage, None);
+        built.validate().expect("a valid inventory");
     }
 
     /// The storage page edits devices at every level, the pools and the bindings as the

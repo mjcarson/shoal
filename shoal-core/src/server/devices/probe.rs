@@ -9,7 +9,12 @@
 //!   need space ([Q22](../../../../docs/src/object-storage/contract.md#q22-in-part-the-device-store-on-ssd-2026-10-04));
 //!   XFS is preferred and ext4 accepted;
 //! - **the disk under it**, from sysfs through a device mapper's slaves and a partition's parent:
-//!   whether the kernel calls it rotational, and what its write cache does.
+//!   whether the kernel calls it rotational, and what its write cache does. A filesystem on an
+//!   anonymous device, which sysfs lists nothing under, is followed through its mount's source where
+//!   that is a block device, as btrfs's is, so its disk is read as any other's
+//!   ([Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md)). Where nothing names
+//!   a disk (ZFS, NFS, overlayfs) its media is a guess, solid state, and says so (`media_guessed`);
+//!   tmpfs is memory, never a guess.
 //!
 //! # Invariants
 //!
@@ -23,7 +28,8 @@
 //! kernel's, so a test that means a kernel naming no write cache says so
 //! (`write_cache_unknown`), or it reads the host's disk (item 457).
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -64,6 +70,11 @@ pub struct Facts {
     pub rotational: bool,
     /// What the disk's write cache does, `write back` or `write through`, where sysfs says
     pub write_cache: Option<String>,
+    /// Whether nothing named the disk's media, so `rotational` is a guess of solid state: no disk
+    /// found under the device nor under its mount's source, and no tmpfs, which is memory
+    /// ([Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md))
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub media_guessed: bool,
     /// The bytes the filesystem holds
     pub size_bytes: u64,
     /// The bytes free on it
@@ -179,8 +190,9 @@ pub fn stand_in_rotational(facts: &mut Facts) {
     if !test_rotational() {
         return;
     }
-    // a disk, its cache as the test's override has it
+    // a disk, its cache as the test's override has it, its media the test's and no guess
     facts.rotational = true;
+    facts.media_guessed = false;
     facts.write_cache = stood_in_cache(current_override().as_ref());
 }
 
@@ -265,21 +277,117 @@ fn disk_name(major: u32, minor: u32) -> Option<String> {
     Some(disk_of(&name))
 }
 
+/// The source of the mount a path is under, as a mount table writes it: the deepest mount point
+/// above the path, the later of two at one point, as it is mounted over the first
+///
+/// Matched by the path and never by the device's number, which a btrfs subvolume's `stat` gives
+/// apart from its mount's line.
+///
+/// # Arguments
+///
+/// * `mountinfo` - A mount table, as `/proc/self/mountinfo` writes it
+/// * `path` - The path, absolute and with no link in it
+fn source_in(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    // the deepest mount point the path is under, and its source
+    let mut found: Option<(usize, PathBuf)> = None;
+    for line in mountinfo.lines() {
+        // the fields before the separator, the mount point the fifth, and the source the second after it
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(point), Some(source)) = (before.split(' ').nth(4), after.split(' ').nth(1)) else {
+            continue;
+        };
+        let point = unescape_mount(point);
+        if !path.starts_with(&point) {
+            continue;
+        }
+        // a deeper mount holds the path, and one at the same point mounted later lies over it
+        let depth = point.components().count();
+        if found.as_ref().is_none_or(|(known, _)| depth >= *known) {
+            found = Some((depth, unescape_mount(source)));
+        }
+    }
+    found.map(|(_, source)| source)
+}
+
+/// A field of a mount table, its octal escapes (a space, a tab, a newline, a backslash) read back
+///
+/// # Arguments
+///
+/// * `field` - The field as the table writes it
+fn unescape_mount(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        // a backslash and three octal digits stand for one byte, anything else for itself
+        match bytes.get(at + 1..at + 4) {
+            Some(digits) if byte == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) => {
+                out.push(digits.iter().fold(0u8, |byte, digit| byte.wrapping_mul(8).wrapping_add(digit - b'0')));
+                at += 4;
+            }
+            _ => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// The name of the whole disk under an anonymous device, through the block device its mount names
+/// as its source, as btrfs's names one
+/// ([Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md))
+///
+/// Returns none for a device sysfs lists, which [`disk_name`] finds, and for a mount whose source is
+/// no block device: tmpfs's, overlayfs's, NFS's or a ZFS dataset's.
+///
+/// # Arguments
+///
+/// * `major` - The device's major number, which is zero for an anonymous one
+/// * `path` - A path on it, which need not exist yet
+fn anonymous_disk(major: u32, path: &Path) -> Option<String> {
+    // a device sysfs lists is never anonymous
+    if major != 0 {
+        return None;
+    }
+    // the path as a mount table writes it, from the nearest directory above it that exists
+    let real = path.ancestors().find_map(|dir| std::fs::canonicalize(dir).ok())?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let source = source_in(&mountinfo, &real)?;
+    // only a source that is a block device names a disk, and a relative one names a dataset
+    if !source.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::metadata(&source).ok()?;
+    if !metadata.file_type().is_block_device() {
+        return None;
+    }
+    // and the whole disk under it, as under any device sysfs lists
+    let rdev = metadata.rdev();
+    disk_name(libc::major(rdev), libc::minor(rdev))
+}
+
 /// The drive under a filesystem's device: the whole disk sysfs finds under it, through a device
 /// mapper's first slave and a partition's parent, by the disk's own number
 ///
 /// Two LVM volumes or two partitions of one drive name one drive, which a device's pace is kept by
-/// ([Resolved #549](../../../../docs/src/appendix/resolved/device-gate-by-drive.md)). Returns none
-/// for an anonymous device, which btrfs, tmpfs, overlayfs and NFS give a filesystem, or one sysfs
-/// does not list.
+/// ([Resolved #549](../../../../docs/src/appendix/resolved/device-gate-by-drive.md)). An anonymous
+/// device is followed through the block device its mount names, as btrfs's names one
+/// ([Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md)). Returns none for
+/// an anonymous device whose mount names none, which tmpfs, overlayfs, NFS and ZFS give a
+/// filesystem, or one sysfs does not list.
 ///
 /// # Arguments
 ///
 /// * `device` - The filesystem's device, by its number, as `stat` gives it
+/// * `path` - A path on it, whose mount names the block device of an anonymous one
 #[must_use]
-pub fn drive_of(device: u64) -> Option<u64> {
-    // the whole disk under the device, by its name
-    let disk = disk_name(libc::major(device), libc::minor(device))?;
+pub fn drive_of(device: u64, path: &Path) -> Option<u64> {
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    // the whole disk under the device, by its name, or under the block device an anonymous one's mount names
+    let disk = disk_name(major, minor).or_else(|| anonymous_disk(major, path))?;
     // and its own number, as sysfs writes it
     let text = std::fs::read_to_string(format!("/sys/class/block/{disk}/dev")).ok()?;
     let (major, minor) = text.trim().split_once(':')?;
@@ -327,20 +435,23 @@ pub fn probe(path: &Path) -> std::io::Result<Facts> {
     let block = u64::try_from(fs.f_bsize).unwrap_or(0);
     let size_bytes = (fs.f_blocks as u64).saturating_mul(block);
     let free_bytes = (fs.f_bavail as u64).saturating_mul(block);
-    // the disk under it, through sysfs, where it has one: a btrfs device is anonymous
-    let disk = disk_name(major, minor);
-    let rotational = disk
-        .as_deref()
-        .and_then(|disk| queue_attribute(disk, "rotational"))
-        .is_some_and(|value| value == "1");
+    // the disk under it, through sysfs, or through its mount's source where the device is anonymous, as
+    // a btrfs device is (item 541)
+    let disk = disk_name(major, minor).or_else(|| anonymous_disk(major, path));
+    let named = disk.as_deref().and_then(|disk| queue_attribute(disk, "rotational"));
+    let filesystem = filesystem_name(magic);
+    // with no disk's word on it the media is a guess, unless the filesystem is memory
+    let media_guessed = named.is_none() && filesystem != "tmpfs";
+    let rotational = named.is_some_and(|value| value == "1");
     let write_cache = disk
         .as_deref()
         .and_then(|disk| queue_attribute(disk, "write_cache"));
     let mut facts = Facts {
-        filesystem: filesystem_name(magic),
+        filesystem,
         device: format!("{major}:{minor}"),
         rotational,
         write_cache,
+        media_guessed,
         size_bytes,
         free_bytes,
     };
@@ -369,9 +480,10 @@ fn lay_over(facts: &mut Facts, path: &Path, over: &ProbeOverride) {
     if let Some(filesystem) = &over.filesystem {
         facts.filesystem.clone_from(filesystem);
     }
-    // a disk the test names rotational
+    // a disk the test names rotational, whose media is no guess
     if over.rotational.iter().any(|named| named == path) {
         facts.rotational = true;
+        facts.media_guessed = false;
     }
     // a kernel the test says names no cache, whatever the disk under the directory says (item 457)
     if over.write_cache_unknown {
@@ -389,7 +501,7 @@ mod tests {
 
     use std::os::unix::fs::MetadataExt;
 
-    use super::{drive_of, filesystem_name, lay_over, probe, stood_in_cache, Facts, ProbeOverride};
+    use super::{drive_of, filesystem_name, lay_over, probe, source_in, stood_in_cache, Facts, ProbeOverride};
 
     /// [Resolved #457](../../../../docs/src/appendix/resolved/test-disk-that-names-no-cache.md).
     /// An override can say the kernel names no write cache, which reports none whatever sysfs said;
@@ -481,7 +593,7 @@ mod tests {
             };
             let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             // its drive is the whole disk under it, which sysfs lists by that number
-            let drive = drive_of(device).unwrap_or_else(|| panic!("{name} is on no drive"));
+            let drive = drive_of(device, &dir).unwrap_or_else(|| panic!("{name} is on no drive"));
             let disk = std::fs::canonicalize(format!("/sys/dev/block/{}:{}", libc::major(drive), libc::minor(drive)))
                 .unwrap_or_else(|_| panic!("{name}'s drive {drive} is no block device"));
             assert!(whole(&disk), "{name}'s drive {} is not a whole disk", disk.display());
@@ -493,7 +605,63 @@ mod tests {
         // an anonymous device, as /proc's is, is on none
         let anonymous = std::fs::metadata("/proc").expect("/proc").dev();
         assert_eq!(libc::major(anonymous), 0);
-        assert_eq!(drive_of(anonymous), None);
+        assert_eq!(drive_of(anonymous, Path::new("/proc")), None);
+    }
+
+    /// [Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md). A volume on btrfs,
+    /// whose device is anonymous and whose mount names a block device as its source, is on the drive
+    /// under that block device, a whole disk, and its media is read from that disk, never guessed
+    #[test]
+    fn an_anonymous_volumes_drive_is_its_mount_sources() {
+        // the crate's own directory, which is on btrfs on europa
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let volume = std::fs::metadata(dir).expect("the crate's directory").dev();
+        let facts = probe(dir).expect("probed");
+        // only a btrfs volume, anonymous and mounted from a block device, is any use here
+        if facts.filesystem != "btrfs" || libc::major(volume) != 0 {
+            return;
+        }
+        // its media read from its disk, never guessed
+        assert!(!facts.media_guessed, "a btrfs volume's media was guessed: {facts:?}");
+        // and its drive is a whole disk sysfs lists: no partition, and built on nothing
+        let drive = drive_of(volume, dir).expect("a btrfs volume is on no drive");
+        let disk = std::fs::canonicalize(format!("/sys/dev/block/{}:{}", libc::major(drive), libc::minor(drive)))
+            .expect("its drive is no block device");
+        assert!(!disk.join("partition").exists(), "{} is a partition", disk.display());
+        assert!(
+            std::fs::read_dir(disk.join("slaves")).map_or(true, |mut slaves| slaves.next().is_none()),
+            "{} is built on another device",
+            disk.display()
+        );
+    }
+
+    /// [Resolved #541](../../../../docs/src/appendix/resolved/root-media-unread.md). A path is under the
+    /// deepest mount point above it, the later of two lines at one point, as it is mounted over the
+    /// first, whose escaped spaces are read back; a path matched by a mount point's name alone is not under
+    /// it, and every path is under `/`
+    #[test]
+    fn a_path_is_under_its_longest_mount() {
+        // a root on btrfs, a tmpfs over a directory of it, a disk mounted twice at one point, and a
+        // mount point with a space in its name
+        let table = "\
+35 2 0:30 / / rw,relatime shared:1 - btrfs /dev/mapper/vg-root rw,ssd,subvolid=5,subvol=/
+36 35 0:32 / /dev/shm rw,nosuid,nodev shared:4 - tmpfs tmpfs rw,inode64
+40 35 259:2 / /srv/data rw,relatime shared:9 - xfs /dev/nvme1n1p1 rw
+41 40 259:3 / /srv/data rw,relatime shared:10 master:3 - xfs /dev/nvme2n1 rw
+42 35 0:50 / /mnt/my\\040disk rw - btrfs /dev/sdb\\0401 rw
+";
+        let under = |path: &str| source_in(table, Path::new(path)).map(|source| source.display().to_string());
+        assert_eq!(under("/").as_deref(), Some("/dev/mapper/vg-root"));
+        assert_eq!(under("/home/user/shoal/target").as_deref(), Some("/dev/mapper/vg-root"));
+        assert_eq!(under("/dev/shm/x").as_deref(), Some("tmpfs"));
+        // the later of two at one point lies over the first
+        assert_eq!(under("/srv/data/archives").as_deref(), Some("/dev/nvme2n1"));
+        // a name that only begins with a mount point's is not under it
+        assert_eq!(under("/srv/database").as_deref(), Some("/dev/mapper/vg-root"));
+        // and escaped spaces are read back, in the mount point and the source
+        assert_eq!(under("/mnt/my disk/shoal").as_deref(), Some("/dev/sdb 1"));
+        // an empty table holds no path
+        assert_eq!(source_in("", Path::new("/")), None);
     }
 
     /// A real directory is probed: some filesystem, a device and a size

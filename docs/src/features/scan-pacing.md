@@ -195,8 +195,10 @@ The two are kept apart, and the limitation is recorded.
 - ~~**A device is its device number.** A btrfs subvolume or a stack of device-mapper targets can give
   one disk two numbers, and so two paces;~~ **A device is the drive under its number** since
   [Resolved #549](../appendix/resolved/device-gate-by-drive.md), through a device mapper's slaves and a partition's
-  parent, so LVM volumes and partitions of one disk share one pace, ceiling and trickle. A btrfs subvolume's number is
-  anonymous and still has a pace of its own, as do a loop device and the drives past an LVM volume's first. And a table
+  parent, so LVM volumes and partitions of one disk share one pace, ceiling and trickle. ~~A btrfs subvolume's number is
+  anonymous and still has a pace of its own,~~ A btrfs subvolume's number is anonymous and is followed through the block
+  device its mount names since [Resolved #541](../appendix/resolved/root-media-unread.md); a tmpfs, overlay, NFS or ZFS
+  volume still has a pace of its own, as do a loop device and the drives past an LVM volume's first. And a table
   root on a pool device's disk is paced apart from that device's recovery ceiling.
 - ~~**A device's ceiling knows only whether its disk is rotational** (O208). The probe tells a disk
   from a solid state device and nothing finer, so an Optane and a 970 EVO take one default, 256 MiB;

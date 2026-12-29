@@ -454,6 +454,13 @@ The wizard keeps an inventory's `pools` and `buckets` as it read them, and offer
 either. A form for a pool's facts, checked as `PoolSpec::check` checks them, and a binding chosen
 from the schema's buckets, is the shape. Until then they are written by hand.
 
+#### Media in the inventory wizard
+
+The wizard keeps each root's `latency_media` and `throughput_media` as it read them while their directory is set,
+and offers no field for either ([Resolved #541](resolved/root-media-unread.md)). A choice beside each directory, of
+`rotational`, `solid_state` or what the kernel says, is the shape, offered where the host's probe could not read the
+root's media. Until then they are written by hand.
+
 #### Object bench gaps after M13
 
 - **No delete arm.** An arm's read-back needs what it wrote, so a mix that deletes would read back
