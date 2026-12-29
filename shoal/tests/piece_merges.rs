@@ -13,6 +13,10 @@
 //! A partition in pieces with a fragment over it is read decoded whatever the get, each piece decoded and then the
 //! fragment folded over them in the loader's task, a step a record
 //! ([O228](../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
+//!
+//! A delete's tombstone over a partition in pieces outlives the marking of its merge while a read of the partition
+//! looked up before that merge is in flight, since that read lands with the archive as it was
+//! ([item 506](../../docs/src/appendix/resolved/tombstones-swept-under-a-read.md)).
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -474,6 +478,170 @@ async fn assert_ordered_writes(client: &Client, when: &str) -> Result<(), TestEr
     );
     // one line gone and one made, so as many as were archived
     assert_eq!(count(client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES, "the document's lines {when}");
+    Ok(())
+}
+
+/// How long a start's merge of the log its stop left is waited for
+const MERGE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Wait until the single shard's table has no rotated intent log left, so the start's merge of the log its
+/// stop left has landed in the archive and removed it
+///
+/// # Arguments
+///
+/// * `dir` - The server's storage directory
+async fn wait_logs_merged(dir: &Path) -> Result<(), TestError> {
+    // where the table's intent logs are kept
+    let intents = dir.join("Line").join("intents");
+    let deadline = Instant::now() + MERGE_DEADLINE;
+    loop {
+        // the shard's rotated logs still waiting for their merge
+        let waiting = std::fs::read_dir(&intents)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("Shard-0-inactive-"))
+            .count();
+        if waiting == 0 {
+            return Ok(());
+        }
+        // a merge that never lands is a failure of its own, never a pass
+        assert!(Instant::now() < deadline, "the start's merge left {waiting} rotated logs after {MERGE_DEADLINE:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Judge the large document as one delete of an archived line leaves it
+///
+/// # Arguments
+///
+/// * `client` - The client to read through
+/// * `when` - When it is read, as the assertions name it
+async fn assert_deleted(client: &Client, when: &str) -> Result<(), TestError> {
+    // the deleted line is gone, and its neighbours are not
+    assert_eq!(body_of(client, "big", 10).await?, None, "the deleted line {when}");
+    assert_eq!(body_of(client, "big", 11).await?, Some(line("big", 11).body), "the line after the deleted one {when}");
+    // and the document counts one line fewer
+    assert_eq!(count(client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES - 1, "the document's lines {when}");
+    Ok(())
+}
+
+/// A delete of an archived line of a partition in pieces, with nothing read first, holds across a restart: the next
+/// start replays the delete's log and merges it into the partition's pieces, a get asked as soon as it has started
+/// reads the partition while that merge lands, and the line is gone for it, once the merge has landed, and at a third
+/// start, which reads the merged pieces with no log over them (item 506)
+///
+/// The get's read races the start's merge. Where the merge's syncs are quick, as on the Optane's XFS that the
+/// workspace run's directory is on, the merge lands while the read is in flight, and this row failed there unfixed;
+/// where they are slow, as on btrfs, it lands after the read, and the row passed unfixed.
+/// `a_read_looked_up_before_a_merge_lands_under_the_deletes_it_merged` holds that order on any filesystem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_merged_into_pieces_holds_across_a_restart() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    archived(&conf).await?;
+    // one delete of an archived line, nothing read before it
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    client.send_one(LineDelete::new("big".to_owned(), format!("{:06}", 10))).await?;
+    assert_deleted(&client, "after the delete").await?;
+    stop(pool).await?;
+    // the next start replays the delete's log and merges it into the pieces, as a get reads them
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    assert_deleted(&client, "right after a restart").await?;
+    // and once that merge has landed
+    wait_logs_merged(temp_dir.path()).await?;
+    assert_deleted(&client, "once a restart merged it").await?;
+    stop(pool).await?;
+    // and a third start reads the merged pieces alone
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    assert_deleted(&client, "at the start after its merge").await?;
+    stop(pool).await?;
+    Ok(())
+}
+
+/// Lets every hold a row armed go however the row ends, so the rows after it in the binary run unheld
+struct HoldsLetGo;
+
+impl Drop for HoldsLetGo {
+    /// Let the merges and the table's read landings go
+    fn drop(&mut self) {
+        faults::hold_merges(false);
+        faults::hold_read_landings(TableId::of("Line").0, false);
+    }
+}
+
+/// Wait until something a row arranged is so, with a deadline
+///
+/// # Arguments
+///
+/// * `what` - What is waited for, as the failure names it
+/// * `done` - Whether it is so yet
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + MERGE_DEADLINE;
+    // asked again every 20 ms until it is so
+    while !tokio::task::block_in_place(&done) {
+        assert!(Instant::now() < deadline, "{what} never happened in {MERGE_DEADLINE:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A read of a partition in pieces looked up before the merge of a delete over it lands with the archive as it was,
+/// the deleted line in it, and the delete's tombstone is still there to hide the line: the merge's marking passes
+/// over a partition a read is in flight for, neither sweeping its tombstones nor putting it on the eviction list,
+/// and the partition is listed once that read has landed; and a start after it reads the merged pieces alone
+/// (item 506)
+///
+/// The start's merge is held while a get's read is looked up, and the read is held once it has read the pieces
+/// while the merge lands and is marked, so the order the Optane's quick syncs gave by chance is kept on any
+/// filesystem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_looked_up_before_a_merge_lands_under_the_deletes_it_merged() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _let_go = HoldsLetGo;
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    archived(&conf).await?;
+    // one delete of an archived line, nothing read before it
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    client.send_one(LineDelete::new("big".to_owned(), format!("{:06}", 10))).await?;
+    stop(pool).await?;
+    // the next start's merge of that log held, so a get's read of the partition is looked up before it lands
+    faults::hold_merges(true);
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    // and the read held once it has read the pieces, the line in them
+    faults::hold_read_landings(TableId::of("Line").0, true);
+    let held = faults::read_landings_waiting();
+    let counted = tokio::spawn({
+        let client = client.clone();
+        async move { count(&client, LineGet::new(vec!["big".to_owned()])).await }
+    });
+    wait_until("the get's read held once read", || faults::read_landings_waiting() > held).await;
+    // the merge let go, its log merged and removed, and its marking handed to the shard while the read is held
+    let marked = faults::markings().3;
+    faults::hold_merges(false);
+    wait_logs_merged(temp_dir.path()).await?;
+    wait_until("the merge's marking", || faults::markings().3 > marked).await;
+    // the eviction lists as that marking left them, the read still held
+    assert!(!counted.is_finished(), "the get answered before its read was let go");
+    let listed = tokio::task::block_in_place(|| evictable_partitions(&pool));
+    // the read let go lands with the line, under the tombstone that hides it
+    faults::hold_read_landings(TableId::of("Line").0, false);
+    assert_eq!(
+        counted.await.expect("the get's task")?,
+        BIG_LINES - 1,
+        "the document's lines, read from before the merge"
+    );
+    assert_deleted(&client, "once a read from before the merge landed").await?;
+    // and the marking left the partition off the eviction list while the read was held, since evicted then the read
+    // would have been held as it came
+    assert_eq!(listed, 0, "partitions listed while a read from before their merge was in flight");
+    // and the partition is listed once that read has landed and its get replayed
+    wait_listed(&pool, 1).await;
+    stop(pool).await?;
+    // and a start after it reads the merged pieces alone
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    assert_deleted(&client, "at the start after its merge").await?;
+    stop(pool).await?;
     Ok(())
 }
 

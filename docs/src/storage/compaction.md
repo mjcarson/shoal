@@ -400,7 +400,9 @@ anything ([O21](../appendix/optimizations.md#o21-a-forced-rotation-of-an-empty-i
 `MarkEvictable { generation, table, partitions }` goes back to the shard
 (`.../fs/compactor.rs:306-320`), which routes it to the table's `mark_evictable`. Partitions
 whose generation is now covered are added to the shard LRU as eviction candidates, sorted
-partitions have their now-redundant tombstones swept, and the table advances its record of how
+partitions have their now-redundant tombstones swept, ~~and~~ a partition a read is in flight for is
+left as it is for that read's landing, since the read may hold the archive from before this merge
+([Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md)), and the table advances its record of how
 far its data has been compacted
 ([Memory and Eviction](../tables/memory-and-eviction.md#becoming-evictable)).
 

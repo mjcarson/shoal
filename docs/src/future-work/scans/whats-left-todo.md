@@ -1209,7 +1209,7 @@ production: every High and Medium defect of scans and levels, and the small fixe
 M27's delivery, which waits on the user's decisions on [its exit run again](m27-exit-again.md#before-m27-is-delivered),
 it is all the work left in this plan.
 
-- **Rows and types**: [item 506](../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs) (a delete of an archived row comes back after a restart on XFS) and [item 503](../../appendix/resolved/standalone-table-fingerprints.md) (a standalone node ~~never judges~~ judges the row types its archives were written as, fixed 2026-12-28).
+- **Rows and types**: [item 506](../../appendix/resolved/tombstones-swept-under-a-read.md) (a delete of an archived row ~~comes back after a restart on XFS~~ held under a read from before its merge, fixed 2026-12-28) and [item 503](../../appendix/resolved/standalone-table-fingerprints.md) (a standalone node ~~never judges~~ judges the row types its archives were written as, fixed 2026-12-28).
 - **A cluster**: [item 494](../../appendix/resolved/handback-waits-for-apply.md) (a restarted member ~~handed its leads while it still applies~~ handed its leads only once it has applied, fixed 2026-12-28), [item 502](../../appendix/resolved/map-kept-past-a-full-mailbox.md) (a full mailbox ~~drops a map install~~ loses no map install, fixed 2026-12-28),
   [item 548](../../appendix/resolved/empty-pool-scrub-served.md) (an empty pool's scrub ~~is never served~~ served at once, fixed 2026-12-28) and [item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times) (a rebuild halves the gets beside it), whose fix
   is tried first as a gate kept by the drive under a volume.
@@ -1501,7 +1501,7 @@ nothing stayed off its eviction list), and their runs found
 (a write that deserializes a held copy where it stands leaves it counted at its held bytes) and
 [O246](../../appendix/optimizations.md#o246-a-get-beside-an-evicted-trees-freeing-waits-out-several-of-its-pieces)
 (a get beside an evicted tree's freeing waits out several of its pieces), any time. Their workspace run found
-[item 506](../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs)
+[item 506](../../appendix/resolved/tombstones-swept-under-a-read.md)
 (a delete of an archived row of a partition in pieces comes back after a restart on XFS), from before them. O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
 file format 4, a cluster's once wire 24 is activated, and the install writes them as they came. O167 is applied
 (2026-11-29): a merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys,

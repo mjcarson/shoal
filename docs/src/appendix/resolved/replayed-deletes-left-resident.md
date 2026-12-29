@@ -83,7 +83,9 @@ marking.
   counter, off the eviction list in case an earlier marking put it there, freed through `free_evicted` (O229),
   and the index's buckets shrunk once most of a tablet's are empty. The marking's event counts them (`dropped`).
 - A read of its key after that finds its archive, which the marking says holds every write the copy held: it is a
-  cache miss, as after any eviction. A copy something waits on is listed as before, and its landing takes it.
+  cache miss, as after any eviction. ~~A copy something waits on is listed as before, and its landing takes it.~~
+  A copy something waits on is neither swept nor listed since [Resolved #506](tombstones-swept-under-a-read.md), since the read it waits
+  on may hold the archive from before the merge; the marking after that read lands takes it.
 
 O203's row restarts once again before its last wait, as it first meant to.
 
@@ -103,7 +105,8 @@ O203's row restarts once again before its last wait, as it first meant to.
 ## Invariants to uphold
 
 - **A partition a marking leaves with no row is dropped at that marking**, unless a read, a decode or a parked query
-  waits on it; such a copy holds nothing its archive lacks.
+  waits on it; such a copy holds nothing its archive lacks. Since [Resolved #506](tombstones-swept-under-a-read.md) a marking passes a copy
+  something waits on over whole, unswept and unlisted.
 - **What a marking drops leaves the shard's counter and the eviction list together**, as an eviction's victims do.
 - **A marking drops only partitions evictable at its generation**, whose archive holds every write they held.
 - **An encode step looks each planned partition up again** and takes one gone as gone ([`encode_batch`](code:shoal-core/src/server/tables/walk.rs::encode_batch)), so to a
@@ -111,8 +114,9 @@ O203's row restarts once again before its last wait, as it first meant to.
 
 ## Still open
 
-- [Item 506](../known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs),
-  a sorted delete lost across a restart on XFS, is about the same replay and merge, and this leaves it as it was.
+- ~~[Item 506](tombstones-swept-under-a-read.md), a sorted delete lost across a restart on XFS, is about the same replay and merge, and
+  this leaves it as it was.~~ Fixed as [Resolved #506](tombstones-swept-under-a-read.md): the same replay and merge, whose marking swept the
+  tombstones of a copy a read from before the merge was in flight for.
 - An unsorted partition's tombstone stays listed at 17 bytes after its merge until a pass takes it. It is charged,
   so a pass does take it, and nothing known is wrong with it.
 

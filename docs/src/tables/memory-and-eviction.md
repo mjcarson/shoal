@@ -122,7 +122,7 @@ evictable. Membership changes on three events:
 | Insert / update / delete | `lru.pop(...)` — no longer evictable, it has uncompacted changes |
 | Partition faulted in from disk | `lru.pop(...)` — protect it until blocked queries finish |
 | Get / exists hit | `lru.promote(...)` — mark recently used |
-| Compaction reports it durable | `lru.put(...)` — now a candidate; a sorted partition its sweep leaves with no row is dropped instead ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)) |
+| Compaction reports it durable | `lru.put(...)` — now a candidate; a sorted partition its sweep leaves with no row is dropped instead ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)), and one a read is in flight for is passed over until that read lands ([Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md)) |
 
 `.../persistent/sorted.rs:396`, `:262-264`, `.../persistent/unsorted.rs:423`, `:450-452`
 
@@ -143,12 +143,17 @@ pub fn mark_evictable(&mut self, generation: u64, partitions: Vec<u64>) {
     // track how far our data has been compacted
     self.flushed_generation = self.flushed_generation.max(generation);
     for partition in partitions {
+        // a read in flight may hold the archive from before this merge: left for its landing (item 506)
+        if self.read_in_flight(partition) {
+            passed += 1;
+            continue;
+        }
         if let Some(maybe_loaded) = self.partitions.get_mut(&partition) {
             if maybe_loaded.is_evictable(generation) {
                 if let MaybeLoaded::Loaded { partition: loaded, .. } = maybe_loaded {
                     swept += loaded.drop_tombstones();
-                    // no row left and nothing in flight on it: dropped below, not listed (item 492)
-                    if loaded.rows.is_empty() && !in_flight(partition) {
+                    // no row left: dropped below, not listed (item 492)
+                    if loaded.rows.is_empty() {
                         emptied.push(partition);
                         continue;
                     }
@@ -160,7 +165,7 @@ pub fn mark_evictable(&mut self, generation: u64, partitions: Vec<u64>) {
         }
     }
     let dropped = self.drop_emptied(emptied);
-    event!(Level::DEBUG, marked, swept, dropped, flushed_generation = self.flushed_generation);
+    event!(Level::DEBUG, marked, swept, dropped, passed, flushed_generation = self.flushed_generation);
 }
 ```
 
@@ -171,9 +176,11 @@ of partitions ([Compaction](../storage/compaction.md#6-mark-evictable)), and by 
 `load_partition` path once blocked queries have been queued.
 
 **A read that failed sends none.** `fail_partition` releases the same queries `load_partition`
-would have, but nothing was read: no partition entered `partitions` and none came out of the LRU
-that has to be put back, and a read that never happened has no generation to advance
-`flushed_generation` with ([Resolved #16, 51](../appendix/resolved/partition-load-failure.md)).
+would have, but nothing was read: no partition entered `partitions` ~~and none came out of the LRU
+that has to be put back~~, and a read that never happened has no generation to advance
+`flushed_generation` with ([Resolved #16, 51](../appendix/resolved/partition-load-failure.md)). It
+lists the partition if it is evictable at the flushed generation, since a marking that came while
+the read was in flight passed it over ([Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md)).
 
 **Which generation is passed matters more than it looks.** The compactor's message carries the
 generation of the log it has just sealed *and compacted*, so `gen <= flushed` genuinely means
@@ -197,7 +204,12 @@ deleted ([Resolved Issues #5](../appendix/resolved/resurrected-deletes.md)).
 **Marking is also when sorted tombstones die.** A tombstone shadows a row that may still be in
 an archive; once the partition's generation is compacted, the archive behind it no longer holds
 those rows and there is nothing left to shadow. `drop_tombstones` sweeps them at exactly that
-moment, which is the only point where dropping one is safe.
+moment, which is the only point where dropping one is safe~~.~~, **provided no read of the partition
+is in flight.** A read looked up before the merge landed brings the archive as it was, the deleted
+rows in it, and lands under the copy; swept, the copy hides nothing from it and the rows are back
+until the next start. So a marking passes a partition `read_in_flight` names over, neither swept
+nor listed, and the marking that follows its read's landing sweeps it
+([Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md)).
 
 **A partition the sweep leaves with no row leaves memory there.** A start replays a delete of a
 partition that isn't resident as new rows over its archive, holding the tombstone alone, and such a
@@ -205,7 +217,8 @@ copy is charged nothing once its tombstones are swept. Listed, it was never evic
 holding nothing else, since a pass runs only once the shard's rows pass its budget, and every read
 merged its archive under it. So `drop_emptied` drops it at the marking as an eviction would, its
 charge off the counter and its key off the list, unless a read, a decode or a parked query waits on
-it ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)).
+it ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)), which since
+[Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md) the marking leaves unswept.
 
 ```
    write ──▶ partition generation = current gen

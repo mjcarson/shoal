@@ -71,7 +71,7 @@ model. The eviction list is reported at 75.6 MiB where the profile held 86.
   tombstone for a key the tree never held charges the key and perhaps a node; `drop_tombstones`
   releases the keys it drops and the nodes the shorter tree no longer needs, and
   `mark_evictable`, which sweeps a partition's tombstones once
-  its deletes are archived, releases what the sweep took from the shard's counter too - the one
+  its deletes are archived (and, since [Resolved #506](tombstones-swept-under-a-read.md), no read from before is in flight), releases what the sweep took from the shard's counter too - the one
   place a partition's size moved without the counter, found by the reviewer of this change
   before it was committed: the seeded harness counted 304 bytes for partitions holding 237.
   `merge_from_disk` and `fold_fragment` recount by the same rule

@@ -966,6 +966,77 @@ pub fn partition_reads_waiting() -> u64 {
     PARTITION_READS_WAITING.load(Ordering::Acquire)
 }
 
+/// Whether any table's partition reads are held once read, so the check costs one load until a test holds one
+static READ_LANDINGS_HELD_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The tables whose partition reads a test holds once they have read their records, by identity
+static READ_LANDINGS_HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// How many partition reads are held once read right now
+static READ_LANDINGS_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Hold a table's partition reads once they have read their records, before they are checked and land, or let
+/// them go
+///
+/// A held read has looked its partition up in the map and read what it named, and lands with that once let go, so
+/// a test can have a merge land in the archive and its marking reach the shard between a read and its landing, as a
+/// device whose syncs are quick does by itself
+/// ([item 506](../../../docs/src/appendix/resolved/tombstones-swept-under-a-read.md)). Keyed by table, since every test of a binary
+/// shares these statics.
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+/// * `held` - Whether its reads are held once read
+pub fn hold_read_landings(table: u64, held: bool) {
+    let mut tables = READ_LANDINGS_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    // at most one entry a table, there while it is held
+    tables.retain(|entry| *entry != table);
+    if held {
+        tables.push(table);
+    }
+    READ_LANDINGS_HELD_ANY.store(!tables.is_empty(), Ordering::Release);
+}
+
+/// Whether a table's partition reads are held once read
+///
+/// # Arguments
+///
+/// * `table` - The table, by its identity
+fn read_landings_held(table: u64) -> bool {
+    READ_LANDINGS_HELD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&table)
+}
+
+/// Wait while a table's partition reads are held once read, counted as waiting the whole time
+///
+/// # Arguments
+///
+/// * `table` - The table, by name, its identity read only while something is held
+pub async fn wait_read_landings(table: &str) {
+    // nothing held: one load, and no identity hashed
+    if !READ_LANDINGS_HELD_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let table = crate::shared::identity::TableId::of(table).0;
+    if !read_landings_held(table) {
+        return;
+    }
+    READ_LANDINGS_WAITING.fetch_add(1, Ordering::AcqRel);
+    while read_landings_held(table) {
+        glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    READ_LANDINGS_WAITING.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// How many partition reads are held once read right now, which a test waits on rather than a time
+#[must_use]
+pub fn read_landings_waiting() -> u64 {
+    READ_LANDINGS_WAITING.load(Ordering::Acquire)
+}
+
 /// Whether any table's archive passes leave their unlinks undone, so a pass costs one load until a
 /// test leaves one
 static ARCHIVE_UNLINKS_LEFT_ANY: AtomicBool = AtomicBool::new(false);

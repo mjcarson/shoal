@@ -1833,7 +1833,12 @@ where
             self.mark_absent_from_disk(partition_id);
         }
         // take the queries that were parked on this partition
-        let mut blocked = self.blocked.take(&partition_id)?;
+        let blocked = self.blocked.take(&partition_id);
+        // a marking while the read was in flight passed the partition over for the read's landing, and a read
+        // that failed is followed by no marking, so it is listed here if nothing it holds is newer than its
+        // archive (item 506)
+        self.list_if_evictable(partition_id);
+        let mut blocked = blocked?;
         // log how many queries this release let go: a read that failed is a warning, and a
         // partition no archive holds is no failure at all, only what a paged map learns by
         // reading a page, as the loader logs it (item 318)
@@ -5363,6 +5368,13 @@ where
     /// merging it over its archive at every read
     /// ([item 492](../../../../../docs/src/appendix/resolved/replayed-deletes-left-resident.md)).
     ///
+    /// A partition a read, a decode or a parked query is in flight for is passed over, neither swept
+    /// nor listed: that read may have looked the partition up before this generation's merge landed,
+    /// and lands with the archive as it was, under whatever this leaves. Its tombstones are all that
+    /// hide the rows that read still holds, and listed it could be evicted first and the read held as
+    /// it came. The marking that follows its landing sweeps and lists it
+    /// ([item 506](../../../../../docs/src/appendix/resolved/tombstones-swept-under-a-read.md)).
+    ///
     /// # Arguments
     ///
     /// * `generation` - The newest generation that has been compacted
@@ -5372,12 +5384,20 @@ where
         let mut marked = 0;
         let mut swept = 0;
         let mut released = 0;
+        // the partitions passed over for a read in flight, whose landing marks them
+        let mut passed = 0;
         // the partitions their sweep left with no row, dropped once every one is marked
         let mut emptied = Vec::new();
         // track how far our data has been compacted
         self.flushed_generation = self.flushed_generation.max(generation);
         // check each partition that we find might be evictable now
         for partition in partitions {
+            // a read in flight for it may hold the archive from before this merge, and lands under what
+            // this would leave, so it is left as it is for its landing's marking (item 506)
+            if self.read_in_flight(partition) {
+                passed += 1;
+                continue;
+            }
             // try to get this partition
             if let Some(maybe_loaded) = self.partitions.get_mut(&partition) {
                 // check if this partition is now evictable
@@ -5390,15 +5410,10 @@ where
                         let before = loaded.size();
                         swept += loaded.drop_tombstones();
                         released += before.saturating_sub(loaded.size());
-                        // a copy of no row with nothing in flight on it holds nothing its archive lacks, so it is
-                        // dropped below where it would have been listed at a size that never passes a budget; one
-                        // a read, a decode or a parked query waits on is listed as before, for its landing to take
+                        // a copy of no row holds nothing its archive lacks, nothing being in flight on it, so it is
+                        // dropped below where it would have been listed at a size that never passes a budget
                         // (item 492)
-                        let in_flight = self.loading.contains(&partition)
-                            || self.decoding.contains(&partition)
-                            || self.stale.contains(&partition)
-                            || self.blocked.contains_key(&partition);
-                        if loaded.rows.is_empty() && !in_flight {
+                        if loaded.rows.is_empty() {
                             emptied.push(partition);
                             continue;
                         }
@@ -5427,8 +5442,26 @@ where
             swept,
             released,
             dropped,
+            passed,
             flushed_generation = self.flushed_generation
         );
+    }
+
+    /// Whether a read, a decode or a parked query is in flight for a partition, which lands with what
+    /// the archive held when it was looked up
+    ///
+    /// A read is looked up in the map before a merge may land in it, so whatever lands may be the
+    /// archive from before the merge (item 506).
+    ///
+    /// # Arguments
+    ///
+    /// * `partition` - The partition
+    fn read_in_flight(&self, partition: u64) -> bool {
+        // an apply's read, a held copy's decode, a read an install made stale, or a query's read
+        self.loading.contains(&partition)
+            || self.decoding.contains(&partition)
+            || self.stale.contains(&partition)
+            || self.blocked.contains_key(&partition)
     }
 
     /// Drop the partitions a marking's sweep left with no row, as an eviction drops its victims, and

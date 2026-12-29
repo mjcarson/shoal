@@ -166,7 +166,8 @@ not on the ones that answer "no such row".
 holding its `Delete` intent has been compacted; after that the archive behind it no longer
 contains the row. `SortedPartition` counts its tombstones
 (`.../tables/partitions.rs:279-286`) and `mark_evictable` sweeps them from any partition whose
-generation is covered (`.../persistent/sorted.rs:1059-1066`). Without this a hot partition that
+generation is covered (`.../persistent/sorted.rs:1059-1066`), and since
+[Resolved #506](tombstones-swept-under-a-read.md) no read is in flight for. Without this a hot partition that
 is never evicted accumulates tombstones forever, each one occupying a `BTreeMap` slot while
 contributing nothing to the partition's accounted size.
 

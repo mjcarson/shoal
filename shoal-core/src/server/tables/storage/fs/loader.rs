@@ -404,6 +404,9 @@ async fn read_partition<D: ShoalDatabase>(
     // the read is done before its pieces are checked or its outcome sent: neither a check nor a full
     // inbox is a read of the device
     drop(foreground);
+    // a test may hold the read once it has read its records, so a merge lands in the archive before the read does
+    // ([item 506](../../../../../../docs/src/appendix/resolved/tombstones-swept-under-a-read.md))
+    crate::server::faults::wait_read_landings(table_map.table_name()).await;
     // each piece checked a step at a time, and a merge's and a chain's decoded too, a chain's fragments folded
     // over its pieces after, and the message built that says how it went (O165, O201, O228)
     let read = match read {

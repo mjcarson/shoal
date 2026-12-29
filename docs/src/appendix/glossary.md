@@ -1011,7 +1011,9 @@ target a row still sitting in an unread archive, so the deletion must be recorde
 that survives a later merge. Both table types use it: a sorted partition tombstones one entry
 in its `BTreeMap`, an unsorted partition — which has only one row — becomes a tombstone whole.
 Removed for real at compaction, which also drops the partition's `ArchiveEntry` when nothing
-is left of it.
+is left of it. A sorted partition's tombstones leave memory at the marking of that compaction,
+unless a read of the partition is in flight, which may hold the archive from before it
+([Resolved #506](resolved/tombstones-swept-under-a-read.md)).
 
 **Unsorted table** — `PersistentUnsortedTable`. Exactly one row per partition, so a partition
 is either fully resident or not resident at all.

@@ -291,7 +291,9 @@ and eviction under-accounts it.
 **Until then, and no longer.** Once the log holding a delete has been compacted, the archive
 behind the partition no longer contains the row and the tombstone has nothing left to shadow.
 That moment is exactly when the compactor reports the partition evictable, so the sweep happens
-there:
+there, unless a read of the partition looked up before that report is still in flight: it lands with
+the archive as it was, the rows the tombstones hide in it, so the marking leaves such a partition for
+its read's landing ([Resolved #506](../appendix/resolved/tombstones-swept-under-a-read.md)):
 
 ```rust
 pub fn drop_tombstones(&mut self) -> usize {
