@@ -174,8 +174,11 @@ node that asks no authentication, is held to nothing.
   reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read
   and relayed in Critical's queue as well. As built ([F174](../../features/latency-levels-in-the-shard.md)), decided with the user, a client sets
   connections apart for its Critical bundles and flags them on the hello (`CRITICAL_CONNECTION`), and a node runs
-  such a connection's relays in Critical's queue for its whole life for a principal that may name Critical: a relay is
-  one task, which cannot move between queues frame by frame.
+  such a connection's relays in Critical's queue ~~for its whole life~~ for a principal that may name Critical: a relay is
+  one task, which cannot move between queues frame by frame. Since
+  [Resolved #538](../../appendix/resolved/critical-judged-by-table.md) such a connection carries Critical bundles alone,
+  any other frame ending it, and is closed at its next frame once its principal holds `critical` nowhere; and each
+  message naming Critical is ordered by what it names, judged where its shard drains it.
 - **A table's compaction and an order index's merges stay where they are.** Their debt is the writes': a compactor
   held behind a steady foreground holds a node past its memory
   ([item 216](../../appendix/known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget)),

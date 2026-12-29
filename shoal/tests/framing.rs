@@ -473,3 +473,101 @@ async fn a_bundle_that_does_not_validate_closes_one_connection_and_the_server_ke
     pool.exit()?;
     Ok(())
 }
+
+/// Open a raw connection for Critical bundles alone and complete the client half of the handshake by hand
+///
+/// The hello's header says the client reads latency levels and opens this connection for its Critical bundles, as
+/// the client's connections set apart for them do
+/// ([F174](../../docs/src/features/latency-levels-in-the-shard.md)).
+///
+/// # Arguments
+///
+/// * `addr` - The server to connect to
+async fn handshaken_for_critical(addr: &str) -> Result<TcpStream, TestError> {
+    // open a connection and say who we are, and what the connection is for
+    let mut sock = TcpStream::connect(addr).await?;
+    let hello = handshake::Hello {
+        schema_fingerprint: TestDbClient::SCHEMA_FINGERPRINT,
+        max_frame_bytes: protocol::DEFAULT_MAX_FRAME_BYTES,
+        mechanisms: AuthMechanisms::NONE,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    let flags = protocol::Flags::READS_LATENCY_LEVELS.union(protocol::Flags::CRITICAL_CONNECTION);
+    sock.write_all(
+        &hello
+            .frame_flagged(flags, protocol::DEFAULT_MAX_FRAME_BYTES)
+            .expect("failed to build a hello"),
+    )
+    .await?;
+    sock.flush().await?;
+    // read the whole ack back and check that we were let in, and that the server reads what it is for
+    let mut frame = [0u8; handshake::HANDSHAKE_FRAME_LEN];
+    sock.read_exact(&mut frame).await?;
+    let ack = read_ack(&frame);
+    assert!(ack.reason.is_accepted(), "the server refused a well formed handshake: {:?}", ack.reason);
+    let mut header_bytes = [0u8; protocol::HEADER_LEN];
+    header_bytes.copy_from_slice(&frame[..protocol::HEADER_LEN]);
+    let header = protocol::RawHeader::decode(&header_bytes);
+    assert!(
+        header.flags.contains(protocol::Flags::CRITICAL_CONNECTION),
+        "the server's ack did not say it reads a connection opened for Critical bundles"
+    );
+    Ok(sock)
+}
+
+/// A topology subscription's frame: its header and the query id that is all a subscription's body holds
+fn subscription() -> Vec<u8> {
+    // the header, claiming a body of one id
+    let mut frame = hostile_header(protocol::MessageType::Topology.as_byte(), protocol::QUERY_ID_LEN as u32).to_vec();
+    // and the id
+    frame.extend_from_slice(&[0u8; protocol::QUERY_ID_LEN]);
+    frame
+}
+
+/// A connection opened for Critical bundles carries Critical bundles alone: a subscription on it, or a bundle that
+/// names no level, ends it, while the same subscription on an ordinary connection is answered (item 538)
+///
+/// On a node that asks no authentication every connection that asks for Critical's queue is given it, so these are
+/// read in Critical's queue. Before item 538 such a connection's relays read and wrote whatever it sent there for its
+/// whole life: the subscription was answered and the bundle refused by name, on a connection that went on.
+#[tokio::test]
+async fn a_critical_connection_carries_critical_bundles_alone() -> Result<(), TestError> {
+    // start a server and a healthy client against it
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TestDb>(conf).await?;
+    let addr = pool.bound_addr().to_string();
+    round_trip(&client, "before").await?;
+    // an ordinary connection's subscription is answered with the topology
+    let mut plain = handshaken(&addr).await?;
+    plain.write_all(&subscription()).await?;
+    plain.flush().await?;
+    let Some((header, _)) = read_frame_or_end(&mut plain).await else {
+        panic!("an ordinary connection's subscription ended it");
+    };
+    assert_eq!(header.kind, protocol::MessageType::Topology.as_byte(), "the subscription was not answered with the topology");
+    // a connection opened for Critical bundles is ended by the same subscription, unanswered
+    let mut critical = handshaken_for_critical(&addr).await?;
+    critical.write_all(&subscription()).await?;
+    critical.flush().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(20), assert_closed(&mut critical))
+        .await
+        .expect("a subscription on a connection for Critical bundles left it open for 20 s");
+    // and by a bundle that names no level, before its body is read or refused
+    let mut unnamed = handshaken_for_critical(&addr).await?;
+    let garbage = [0xFFu8; 64];
+    let preamble = protocol::request_preamble(garbage.len(), protocol::DEFAULT_MAX_FRAME_BYTES)
+        .expect("failed to build a request preamble");
+    unnamed.write_all(&preamble).await?;
+    unnamed.write_all(&garbage).await?;
+    unnamed.flush().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(20), assert_closed(&mut unnamed))
+        .await
+        .expect("a bundle naming no level on a connection for Critical bundles left it open for 20 s");
+    // and the server is still serving every other client it had, every shard of it
+    assert_eq!(pool.failure(), None);
+    round_trip(&client, "after").await?;
+    pool.exit()?;
+    Ok(())
+}

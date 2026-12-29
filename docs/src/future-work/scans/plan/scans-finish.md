@@ -118,13 +118,17 @@ nodes:
       - integration: "A client naming Standard on a whole scan is served as Q67 decided, by a row beside a Bulk scan of another tenant"
   - id: "I538"
     title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
-    docs: ["../../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake"]
+    status: done
+    docs: ["../../../appendix/resolved/critical-judged-by-table.md"]
     description:
       why: "A principal granted `critical` on any table has its Critical-named messages ordered at Critical whatever table they name, its flagged connections' relays in Critical's queue, and a grant or revoke since the hello half seen."
-      what: "Critical is judged per message against its table's grant where the shard drains it, and a flagged connection's frames that name no Critical run at their own level."
-      details: "Filed 2026-12-27 by M40's review. A grant or revoke after the hello is seen by `authorize` and a routed query at once, and by the inbox and the relays only once the connection is recycled, 5 minutes idle and 30 at most. Its page is known-issues.md's item 538, in m40-review's commit."
+      what: "Each message naming Critical is judged where its shard drains it, against its own table's or bucket's grant now; a Critical connection carries Critical bundles alone, and is closed at its next frame after a revoke."
+      details: "Filed 2026-12-27 by M40's review. A grant or revoke after the hello is seen by `authorize` and a routed query at once, and by the inbox and the relays only once the connection is recycled, 5 minutes idle and 30 at most. Its page was known-issues.md's item 538, in m40-review's commit. Fixed 2026-12-29 (Resolved #538, docs/src/appendix/resolved/critical-judged-by-table.md), as decided with the user that day. A shard judges each message naming Critical as it drains it (`Shard::admits_critical`): a bundle by the tables it names, read only for a principal holding `critical` on some tables and not others and at most 4 KiB of it (`CRITICAL_JUDGED_BUNDLE_BYTES`), a scan's page by its table or a listing's bucket, an object operation by its bucket; the meter judges a bundle the same way. A Critical connection's relays are still judged at the hello, and its read relay ends it on any frame but a Critical bundle, its data or a cancel, and closes it before the frame's body once a recompile of the grants (`grants_compiled`) leaves its principal holding `critical` nowhere. Reproduced at 95659968: a Critical get of a table without the grant was taken first of 1,003, a grant after the hello left the next Critical get last of 1,001, a revoked Critical connection carried the next get on to `authorize`, and a subscription on a Critical connection was answered. No lab A/B, decided with the user: the new work is confined to Critical-named messages of authenticated principals. The criterion is split in its two halves, a test each. Found on the way: item 551, nothing caps the connections a principal holds or how fast it opens them. The workspace run (2026-12-29, its diff over 95659968, in /optane/shoal-target, every tmdb node held together for the tests alone, 01:53:29 to 02:42:18, no Expiry plan added) failed 1 of 4,096: item 501's a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired, which failed alone after once in three; its five new rows passed."
     acceptance:
-      - integration: "A Critical get of a table its principal holds no `critical` on waits as Standard, and a grant made after the hello is seen at the next message"
+      - integration: { text: "A Critical get of a table its principal holds no `critical` on waits as Standard", test: "shoal/tests/levels.rs::a_critical_get_of_a_table_without_its_grant_waits_as_standard" }
+        status: met
+      - integration: { text: "A grant made after the hello is seen at the next message", test: "shoal/tests/levels.rs::a_critical_grant_made_after_the_hello_is_seen_at_the_next_message" }
+        status: met
   - id: "I541"
     title: "Item 541: a root whose device the probe cannot read is gated as solid state, with no ceiling"
     docs: ["../../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling"]

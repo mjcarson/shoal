@@ -23,6 +23,14 @@
 //! what its connection sent before it, wherever that waits
 //! ([Resolved #511](../../../../docs/src/appendix/resolved/cancel-bounded-at-arrival.md)).
 //!
+//! **A connection's relay counts a message that names Critical as Standard.** Whether one may wait as Critical is the
+//! shard's to judge as it drains it, against the grants as they stand then, which may have changed since the relay
+//! sent it; so the lowest level a connection's fence waits behind never counts on a judgment the shard has not made
+//! yet. A fence at Standard waits for Critical as well, so a connection's end never passes a bundle it sent, admitted
+//! or not, and that bundle is never judged after its principal is forgotten, when no grant would hold it. A
+//! connection that sent only Critical messages has its end fenced at Standard, which costs that end a little time and
+//! nothing else ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+//!
 //! **A partition read's answer waits at the highest level waiting on it.** A request that parks on a read another
 //! asked for raises its answer to its own level, and a replicated apply raises it to System, whether the answer is
 //! still being read or already held here ([Resolved #513 and #514](../../../../docs/src/appendix/resolved/waits-raised-to-their-waiters.md)).
@@ -532,12 +540,12 @@ impl Lowest {
 ///
 /// Every message a connection's read relay sends goes through this, so the cancel it reads and the end it comes to are
 /// fenced behind every message it sent before them
-/// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)).
+/// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)). A message that names Critical is counted
+/// as Standard, since the shard judges whether it may wait as Critical only as it drains it
+/// ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
 pub(crate) struct RelayTx<S: ShoalDatabase> {
     /// The channel of the shard coordinating the connection
     tx: AsyncSender<ServerMsg<S>>,
-    /// Whether the connection's principal may name Critical, judged at its handshake as its shard judges it
-    critical: bool,
     /// The lowest level any message it sent waits at
     lowest: Cell<Lowest>,
 }
@@ -548,11 +556,9 @@ impl<S: ShoalDatabase> RelayTx<S> {
     /// # Arguments
     ///
     /// * `tx` - The channel of the shard coordinating the connection
-    /// * `critical` - Whether its principal may name Critical
-    pub(crate) fn new(tx: AsyncSender<ServerMsg<S>>, critical: bool) -> Self {
+    pub(crate) fn new(tx: AsyncSender<ServerMsg<S>>) -> Self {
         RelayTx {
             tx,
-            critical,
             lowest: Cell::new(Lowest::default()),
         }
     }
@@ -567,8 +573,9 @@ impl<S: ShoalDatabase> RelayTx<S> {
     ///
     /// The shard's channel is gone.
     pub(crate) async fn send(&self, msg: ServerMsg<S>) -> Result<(), kanal::SendError> {
-        // where it will wait, judged as its shard judges it, by the same judgment of its principal
-        let placement = msg.placement(|_| self.critical);
+        // where it will wait at the lowest, a message naming Critical counted as Standard, since whether it may wait as
+        // Critical is judged where the shard drains it, against the grants as they stand then (item 538)
+        let placement = msg.placement(|| false);
         let mut lowest = self.lowest.get();
         lowest.saw(placement);
         self.lowest.set(lowest);

@@ -189,6 +189,28 @@ fn listed_bucket<D: ShoalDatabase>(bucket: BucketId) -> Option<(&'static str, us
     Some((ops.name(), position, TableId::of(ops.object_table())))
 }
 
+/// Whether a page's principal holds `critical` on what the page reads: the table it names, or a listing's bucket, and
+/// nothing a page names that this schema does not have
+///
+/// What a scan's page naming Critical is judged by where its shard drains it, so one its principal may not name Critical
+/// on waits as Standard, to be refused by name when it is judged
+/// ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+///
+/// # Arguments
+///
+/// * `access` - What the page's principal holds now
+/// * `page` - The page
+pub(super) fn page_holds_critical<D: ShoalDatabase>(access: &crate::server::authorize::Access, page: &ScanPage) -> bool {
+    match page.kind {
+        // a listing names its bucket, never the table it reads
+        ScanTarget::Listing => {
+            listed_bucket::<D>(BucketId(page.target)).is_some_and(|(_, position, _)| access.critical_on_bucket(position))
+        }
+        // a table's page, ordered or not, names its table
+        _ => D::table_of_id(TableId(page.target)).is_some_and(|table| access.critical_on(table.position())),
+    }
+}
+
 /// Whether a table is a bucket's `ObjectMeta`, the one kind of table a listing reads (F158)
 ///
 /// # Arguments

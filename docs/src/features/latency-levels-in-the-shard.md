@@ -15,7 +15,9 @@ This is M40's second step (`m40-shard`, [W43's shard section](../future-work/sca
 Three choices were made with the user on 2026-12-25:
 
 - **A Critical connection is set apart by the client and flagged on its hello.** The node runs that connection's
-  reader and writer in Critical's queue, but only for a principal that may name Critical.
+  reader and writer in Critical's queue, but only for a principal that may name Critical, ~~judged once at the hello~~
+  and since [item 538](../appendix/resolved/critical-judged-by-table.md) only while it carries Critical bundles alone and its principal holds `critical`
+  somewhere.
 - **glommio's scheduling of a woken queue is left as it is, and measured first.** If the perf criterion is missed,
   the change to it is filed as O253 with the figures and brought to the user. It was missed, and
   [O253](../appendix/optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake) is filed.
@@ -40,9 +42,12 @@ Three choices were made with the user on 2026-12-25:
     `GroupStopped`, `HandedOff`, `ReplicationVerb`, `ReadVerb`, and a peer's `Cancel`, which names the attempts
     it covers.
   - **A client's request** waits at the level it named, or its kind's default (`LatencyLevel::or_default`). That is a
-    bundle (`Client`), a scan's page (`ScanFrame`) and an object's operation (`Object`). Critical counts only
-    from a connection whose principal may name Critical; any other Critical message waits as Standard, and is refused
-    by name where it is judged, as F173 refuses it.
+    bundle (`Client`), a scan's page (`ScanFrame`) and an object's operation (`Object`). ~~Critical counts only
+    from a connection whose principal may name Critical~~ Since [item 538](../appendix/resolved/critical-judged-by-table.md) Critical counts only where what the
+    message names holds `critical` for its connection's principal, judged as the shard drains it
+    (`Shard::admits_critical`): the tables a bundle names, the table a scan's page reads or a listing's bucket, an
+    object operation's bucket. A connection with no principal, or an admin's, is admitted. Any other Critical message
+    waits as Standard, and is refused by name where it is judged, as F173 refuses it.
   - **A peer's `Forward`** waits at its preamble's level, which its origin judged.
   - **Every step of a routed query after its coordinator** waits at the level the coordinator resolved and put on
     `QueryMetadata::latency`: `Query`, `Released`, `Gathered`, `Proposed` and `ReadReady`. So does a partition
@@ -92,9 +97,18 @@ Three choices were made with the user on 2026-12-25:
     `critical` on any table or bucket (`Access::names_critical`). The judgment uses the shard's compiled authorizer,
     shared with its acceptor through an `Rc<RefCell<..>>` that is borrowed only for the judgment.
   - **The relays:** a flagged connection whose principal may name Critical has its read relay and its write relay
-    spawned into `CriticalPriority` for its whole life. Every other connection's stay in the acceptor's queue.
-  - **Ordering:** whether a principal may name Critical rides `NewClient` to every shard. Its Critical messages wait
-    as Critical whichever connection of its client they came on. A Critical bundle from an F173 client, which opens no
+    spawned into `CriticalPriority` ~~for its whole life~~. Every other connection's stay in the acceptor's queue.
+    Since [item 538](../appendix/resolved/critical-judged-by-table.md) its read relay holds a `CriticalWatch` and judges each frame's header before its body:
+    - `Data`, `Cancel` and a `Queries` frame naming Critical, whole or a stream's opener, pass;
+    - any other frame ends the connection with an ERROR event, as a frame that cannot be right does: a bundle naming
+      another level or none, a scan's page, an object's operation, a subscription or an admin request;
+    - every compile of the shard's grants bumps a counter (`grants_compiled`) the watch compares, and once it has
+      moved the watch judges the principal again. One that holds `critical` nowhere now has its connection closed
+      before the frame's body is read, with an INFO event, and its client opens an ordinary one in its place.
+  - **Ordering:** ~~whether a principal may name Critical rides `NewClient` to every shard. Its Critical messages wait
+    as Critical whichever connection of its client they came on.~~ Since [item 538](../appendix/resolved/critical-judged-by-table.md) each message naming Critical
+    is judged by what it names where its shard drains it, whichever connection of its client it came on, so
+    `NewClient` carries only who the connection is. A Critical bundle from an F173 client, which opens no
     Critical connection, is ordered as Critical too, and its relays run in the acceptor's queue.
 - **The client** (`shoal-client`).
   - `StreamConfig::critical_connections` (default 2) sets how many connections to each node are set apart for
@@ -116,8 +130,9 @@ Three choices were made with the user on 2026-12-25:
   needs nothing new tuned. Bulk's clock runs under Standard and Critical both, so Bulk never starves under either.
 - **No client message is System.** `Subscribe` and `Admin` wait as Standard, so no client can put a message ahead
   of every request.
-- **Ordered by who may, not by which connection.** The connection decides only where the relays run, and the
-  principal decides the order. So an F173 client's Critical bundles are ordered as Critical, and a client with no
+- **Ordered by who may, not by which connection.** The connection decides only where the relays run, and ~~the
+  principal decides the order~~ what each message names, against its principal's grants as the shard drains it,
+  decides the order ([item 538](../appendix/resolved/critical-judged-by-table.md)). So an F173 client's Critical bundles are ordered as Critical, and a client with no
   connections set apart for Critical loses only the relays.
 - **Fences by the lowest level a connection used.** A cancel waits no longer than the connection's own messages
   require, and the inbox never searches its queues for a connection's messages.
@@ -145,6 +160,9 @@ Three choices were made with the user on 2026-12-25:
 - **Ordering by the connection alone**, Critical only from a flagged connection. An F173 client's Critical bundles,
   sent on shared connections, would have waited as Standard. And a principal granted `critical` would have lost its
   order whenever its client set nothing apart.
+- **Ordering by the principal alone, judged once at the hello**, as this page first built. A principal with `critical`
+  on one table had its Critical gets of every table taken ahead, and a grant or revoke since the hello was not seen
+  ([item 538](../appendix/resolved/critical-judged-by-table.md)).
 - **Reading each frame's level in a shared relay** and spawning its work by it. The relay's own read of the socket is
   what X43 found waiting, and it runs before any frame's level is known.
 
@@ -159,9 +177,14 @@ Three choices were made with the user on 2026-12-25:
   level parked on it, System for an apply; its read's I/O keeps the priority it was issued at.
 - **A group's replication and apply run where they did.** A Critical write's proposal waits at Critical, but its
   replication and apply are System and run in their groups' own tasks.
-- **A revoked `critical` grant does not move an open connection's relays,** judged once at the handshake, by
+- ~~**A revoked `critical` grant does not move an open connection's relays,** judged once at the handshake, by
   principal and not by table, and a grant made since is half seen until the connection is recycled
-  ([item 538](../appendix/known-issues.md)). Each bundle is still judged query by query.
+  (item 538). Each bundle is still judged query by query.~~ Since [Resolved #538](../appendix/resolved/critical-judged-by-table.md) every message naming Critical
+  is judged by what it names as its shard drains it, and a revoke of a principal's last `critical` closes its
+  Critical connections at their next frame. **A grant made since the hello reaches a flagged connection the hello
+  judged ordinary only at its next connection**: its bundles are ordered as Critical at once, its relays stay in the
+  acceptor's queue. **A mixed principal's Critical bundle past `CRITICAL_JUDGED_BUNDLE_BYTES` (4 KiB) waits as
+  Standard** unread.
 - **A forward's answers come back to its origin as peer frames, at System**, whatever level its client named
   ([item 545](../appendix/known-issues.md)).
 - **A Critical write on a standalone node is answered after its loop's queue** ([item 547](../appendix/known-issues.md)):
@@ -186,7 +209,16 @@ Three choices were made with the user on 2026-12-25:
 - **`level_queues::install` runs before any storage spawns a loader**: `Shard::new` installs it as it makes the
   queues.
 - **`CRITICAL_CONNECTION` means something on `Hello` and `HelloAck` alone**; on any other frame bit 10 is a level's.
-- **The authorizer's `RefCell` is never borrowed across an await**: `CriticalGate::admits` reads and lets go.
+- **The authorizer's `RefCell` is never borrowed across an await**: `CriticalGate::admits` reads and lets go, and so
+  do the drain's judgment and the meter's.
+- **A message naming Critical waits as Critical only where what it names holds `critical` for its principal as the
+  shard drains it** (`Shard::admits_critical`), and the drain reads at most `CRITICAL_JUDGED_BUNDLE_BYTES` of a
+  bundle, only for a principal holding `critical` on some tables and not others ([item 538](../appendix/resolved/critical-judged-by-table.md)).
+- **A connection's relay counts a message naming Critical as Standard in its `Lowest`,** since the shard may judge it
+  Standard, so its `ClientGone` never passes a message its connection sent.
+- **Every compile of the grants bumps `grants_compiled`,** or a revoke never reaches an open Critical connection.
+- **A Critical connection carries `Queries` frames naming Critical, their `Data` frames and `Cancel`s, and nothing
+  else**, and the client's Critical pool sends nothing else on it.
 
 ## Performance
 
@@ -244,6 +276,11 @@ Three choices were made with the user on 2026-12-25:
 | `a_critical_get_is_answered_ahead_of_a_saturated_shards_queue` | `shoal/tests/levels.rs` | A Critical get waits behind a held shard's queue of Standard gets (m40-shard's first criterion), or opens no connection of its own |
 | `a_bulk_message_is_handled_within_its_bound` | `shoal/tests/levels.rs` | A Bulk get starves under a steady Standard level, or is taken ahead of a Standard get sent after it (the second criterion) |
 | `a_critical_get_without_its_grant_waits_its_turn_and_is_refused` | `shoal/tests/levels.rs` | A principal who may not name Critical jumps the queue, or one who may does not |
+| `a_critical_get_of_a_table_without_its_grant_waits_as_standard` | `shoal/tests/levels.rs` | A Critical get of a table its principal holds no `critical` on jumps the queue, or one past 4 KiB of a mixed principal's does ([item 538](../appendix/resolved/critical-judged-by-table.md)) |
+| `a_critical_grant_made_after_the_hello_is_seen_at_the_next_message` | `shoal/tests/levels.rs` | A grant or revoke after the hello is not seen at the next Critical message (item 538) |
+| `a_revoke_ends_a_critical_connection_at_its_next_frame` | `shoal/tests/levels.rs` | A Critical connection carries a get after its principal's last `critical` is revoked, or its replacement is taken as Critical (item 538) |
+| `a_critical_connection_carries_critical_bundles_alone` | `shoal/tests/framing.rs` | A Critical connection carries a subscription or a bundle naming no level (item 538) |
+| `critical_reach_counts_the_declared_tables_alone` | `shoal-core/src/server/authorize.rs` | The drain misreads which tables a principal holds `critical` on (item 538) |
 | `a_node_before_levels_runs_a_named_one_at_its_default` | `shoal/tests/cluster_fixture.rs` | A node built before levels refuses a client's Critical connection (run with `SHOAL_PREVIOUS_TEST_BINARY`) |
 | `levels_timing` (ignored) | `shoal/tests/levels.rs` | The third criterion's timing, run by hand in release |
 

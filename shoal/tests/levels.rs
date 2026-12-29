@@ -6,7 +6,11 @@
 //! Critical get is answered ahead of a held shard's queue of Standard ones while the same get named at no level
 //! waits its turn, that a Bulk get under a steady higher level is answered within its bound and still behind a
 //! Standard get sent after it, and that a principal who may not name Critical is ordered as Standard and refused by
-//! name. Each holds one shard with the test hooks, so this is a binary of its own.
+//! name. Whether a message may name Critical is judged where the shard drains it, against its own table's grant as
+//! the grants stand then: a principal granted `critical` on one table is ordered as Standard on another, a grant or
+//! revoke made after a connection's hello is seen at its next message, and a revoke ends a connection opened for
+//! Critical bundles at its next frame (item 538). Each holds one shard with the test hooks, so this is a binary of
+//! its own.
 //!
 //! `levels_timing` is X43's leg 1 ported, a timing printed and judged by nobody, run on its own in release:
 //!
@@ -184,7 +188,15 @@ enum Sent {
     Refused,
     /// A write of a row at Critical
     Write,
+    /// A get of a cold partition at Critical, a table its principal holds every privilege on but `critical`
+    Cold,
+    /// A get of the rows at Critical naming so many keys that its bundle is past what the drain judges by table
+    Wide,
 }
+
+/// How many keys a wide get names: enough that its bundle is past the 4 KiB a Critical bundle of a principal holding
+/// `critical` on some tables and not others is read within at the drain (item 538)
+const WIDE_KEYS: u64 = 1_024;
 
 /// Send one get and take the rank its answer arrived at
 ///
@@ -234,6 +246,38 @@ async fn ranked_query(
     (answered.fetch_add(1, Ordering::Relaxed), outcome)
 }
 
+/// Which table a held queue's Standard gets read
+///
+/// A get its principal may read is answered by a share its coordinator routes back through the mesh, which waits
+/// behind every bundle drained before it, so its answer does not mark its bundle's turn. A get of a table its principal
+/// holds nothing on is refused where its bundle is judged, so its answer does: what a test ranking a refusal against
+/// the queue queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    /// The rows
+    Rows,
+    /// The cold partitions
+    Cold,
+    /// The documents' lines
+    Lines,
+}
+
+impl Queued {
+    /// The get of one key this queue holds
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key it reads
+    fn get(self, key: u64) -> LevelsDbQueryKinds {
+        // a get of the table this queue reads
+        match self {
+            Queued::Rows => WarmGet::new(vec![key]).into(),
+            Queued::Cold => ColdGet::new(vec![key]).into(),
+            Queued::Lines => LineGet::new(vec![format!("doc-{key}")]).into(),
+        }
+    }
+}
+
 /// Hold one shard, fill its queue with Standard gets, then send what a test asks ahead of it, and give back every
 /// answer's rank
 ///
@@ -242,13 +286,13 @@ async fn ranked_query(
 /// * `pool` - The node, of one shard
 /// * `queued` - The client the Standard gets go through
 /// * `queued_count` - How many Standard gets the held queue holds
-/// * `queued_cold` - Whether the Standard gets read the cold partitions in place of the rows
+/// * `queued_table` - Which table the Standard gets read
 /// * `then` - What is sent once the queue is full, each with what it is and its client and level
 async fn behind_a_held_queue(
     pool: &ShoalPool<LevelsDb>,
     queued: &Arc<Client>,
     queued_count: usize,
-    queued_cold: bool,
+    queued_table: Queued,
     then: Vec<(Sent, Arc<Client>, Option<LatencyLevel>)>,
 ) -> Result<Vec<(Sent, usize, Result<(), Errors>)>, TestError> {
     // the shard held where it stands, so its queue grows behind it
@@ -262,7 +306,7 @@ async fn behind_a_held_queue(
         let (client, answered) = (queued.clone(), answered.clone());
         let key = at as u64 % ROWS;
         tasks.spawn(async move {
-            let (rank, outcome) = ranked(client, None, key, queued_cold, answered).await;
+            let (rank, outcome) = ranked_query(client, None, queued_table.get(key), answered).await;
             (Sent::Queued, rank, outcome)
         });
     }
@@ -272,11 +316,21 @@ async fn behind_a_held_queue(
     for (sent, client, level) in then {
         let answered = answered.clone();
         tasks.spawn(async move {
-            let (rank, outcome) = if sent == Sent::Write {
-                let write = Warm { id: 7, body: body("written") }.into();
-                ranked_query(client, level, write, answered).await
-            } else {
-                ranked(client, level, 7, false, answered).await
+            let (rank, outcome) = match sent {
+                // a write of the row the queue reads
+                Sent::Write => {
+                    let write = Warm { id: 7, body: body("written") }.into();
+                    ranked_query(client, level, write, answered).await
+                }
+                // a get of a cold partition
+                Sent::Cold => ranked(client, level, 7, true, answered).await,
+                // a get of the rows naming more keys than the drain reads a bundle for
+                Sent::Wide => {
+                    let get = WarmGet::new((0..WIDE_KEYS).collect()).into();
+                    ranked_query(client, level, get, answered).await
+                }
+                // a get of a row
+                _ => ranked(client, level, 7, false, answered).await,
             };
             (sent, rank, outcome)
         });
@@ -332,7 +386,7 @@ async fn a_critical_get_is_answered_ahead_of_a_saturated_shards_queue() -> Resul
         (Sent::Critical, client.clone(), Some(LatencyLevel::Critical)),
         (Sent::Unnamed, client.clone(), None),
     ];
-    let ranks = behind_a_held_queue(&pool, &client, QUEUED, false, then).await?;
+    let ranks = behind_a_held_queue(&pool, &client, QUEUED, Queued::Rows, then).await?;
     // every get answered
     for (sent, rank, outcome) in &ranks {
         assert!(outcome.is_ok(), "the {sent:?} get ranked {rank} failed: {outcome:?}");
@@ -434,7 +488,7 @@ async fn a_critical_get_without_its_grant_waits_its_turn_and_is_refused() -> Res
         (Sent::Critical, pager.clone(), Some(LatencyLevel::Critical)),
     ];
     let queued = QUEUED / 2;
-    let ranks = behind_a_held_queue(&pool, &reader, queued, true, then).await?;
+    let ranks = behind_a_held_queue(&pool, &reader, queued, Queued::Cold, then).await?;
     // every queued get refused, since the reader holds nothing on the cold partitions
     for (sent, rank, outcome) in ranks.iter().filter(|(sent, _, _)| *sent == Sent::Queued) {
         assert!(
@@ -461,6 +515,70 @@ async fn a_critical_get_without_its_grant_waits_its_turn_and_is_refused() -> Res
     Ok(())
 }
 
+/// A Critical get of a table its principal holds no `critical` on waits as Standard, whatever it holds on another, and
+/// a Critical bundle past the bound the drain reads one within waits as Standard unread (item 538)
+///
+/// `pager` holds every privilege and `critical` on the rows, every privilege but `critical` on the cold partitions,
+/// and nothing on the lines. One shard held while a thousand of the pager's gets of the lines queue, each refused where
+/// its bundle is judged so its answer marks the bundle's turn, then, on the same one connection so nothing but the
+/// node orders their answers, a Critical get of a cold partition, a Critical get of a row, and a
+/// Critical get of the rows naming 1,024 keys, past the 4 KiB a Critical bundle of a principal holding `critical` on
+/// some tables and not others is read within at the drain. The row's get is answered ahead of nearly the whole queue.
+/// The cold partition's waits behind nearly all of it, as Standard, and is refused `Unauthorized` naming `critical`.
+/// The wide get is answered, and behind nearly all of the queue, since it waited as Standard unread. Before item 538
+/// a principal granted `critical` on any table had every Critical message of its connections taken at Critical, and
+/// both came in near the front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_critical_get_of_a_table_without_its_grant_waits_as_standard() -> Result<(), TestError> {
+    // one shard that asks every client to prove itself, and holds each to its grants
+    let temp_dir = utils::test_dir();
+    let auth = Auth::default()
+        .required(true)
+        .user("pager", PASSWORD)
+        .grant("pager", "Warm", Privileges::ALL.union(Privileges::CRITICAL))
+        .grant("pager", "Cold", Privileges::ALL);
+    let conf = utils::build_single_shard_config(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<LevelsDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    // every get on the pager's one connection, so each answer's rank is the node's order
+    let pager = one_connection(&addr, Some(Credentials::scram("pager", PASSWORD)), false).await?;
+    warm_rows(&pager).await?;
+    // the pager's gets of the lines queued, then its Critical get of a cold partition, of a row, and of many rows
+    let then = vec![
+        (Sent::Cold, pager.clone(), Some(LatencyLevel::Critical)),
+        (Sent::Critical, pager.clone(), Some(LatencyLevel::Critical)),
+        (Sent::Wide, pager.clone(), Some(LatencyLevel::Critical)),
+    ];
+    let queued = QUEUED / 2;
+    let ranks = behind_a_held_queue(&pool, &pager, queued, Queued::Lines, then).await?;
+    // every queued get refused, since the pager holds nothing on the lines
+    queued_refused(&ranks, "the held queue");
+    let (paged, paged_outcome) = rank_of(&ranks, Sent::Critical);
+    let (cold, cold_outcome) = rank_of(&ranks, Sent::Cold);
+    let (wide, wide_outcome) = rank_of(&ranks, Sent::Wide);
+    eprintln!(
+        "the row's Critical get was answered {paged} of {}, the cold partition's {cold}, the wide one {wide}",
+        ranks.len()
+    );
+    // the row's answered, ahead of nearly the whole queue
+    assert!(paged_outcome.is_ok(), "the row's Critical get failed: {paged_outcome:?}");
+    assert!(paged < queued / 20, "the row's Critical get was answered {paged} of {}", ranks.len());
+    // the cold partition's refused by name, behind nearly all of it
+    match cold_outcome {
+        Err(Errors::Server { code, msg, .. }) => {
+            assert_eq!(*code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("pager") && msg.contains("critical"), "{msg}");
+        }
+        other => panic!("the cold partition's Critical get was not refused: {other:?}"),
+    }
+    assert!(cold >= queued * 9 / 10, "the cold partition's Critical get was answered {cold} of {}", ranks.len());
+    // and the wide get answered, behind nearly all of it, since it waited as Standard unread
+    assert!(wide_outcome.is_ok(), "the wide Critical get failed: {wide_outcome:?}");
+    assert!(wide >= queued * 9 / 10, "the wide Critical get was answered {wide} of {}", ranks.len());
+    pool.exit()?;
+    Ok(())
+}
+
 /// The log's completions wait at System in a shard's inbox, never behind the requests whose answers wait on them
 /// (item 515)
 ///
@@ -471,7 +589,7 @@ async fn a_critical_get_without_its_grant_waits_its_turn_and_is_refused() -> Res
 fn the_logs_completions_wait_at_system() {
     use shoal::server::messages::ServerMsg;
     // where each is placed, as its Debug form, whatever its principal may name
-    let placed = |msg: ServerMsg<LevelsDb>| format!("{:?}", msg.placement(|_| false));
+    let placed = |msg: ServerMsg<LevelsDb>| format!("{:?}", msg.placement(|| false));
     assert_eq!(placed(ServerMsg::DataFlushed), "At(System)");
     assert_eq!(placed(ServerMsg::WalSealed { generation: 1 }), "At(System)");
     assert_eq!(
@@ -500,7 +618,7 @@ async fn a_critical_writes_answer_is_not_held_behind_the_standard_queue() -> Res
     warm_rows(&client).await?;
     // the queue filled, then a write at Critical
     let then = vec![(Sent::Write, client.clone(), Some(LatencyLevel::Critical))];
-    let ranks = behind_a_held_queue(&pool, &client, QUEUED, false, then).await?;
+    let ranks = behind_a_held_queue(&pool, &client, QUEUED, Queued::Rows, then).await?;
     for (sent, rank, outcome) in &ranks {
         assert!(outcome.is_ok(), "the {sent:?} query ranked {rank} failed: {outcome:?}");
     }
@@ -672,7 +790,8 @@ async fn a_bulk_get_of_a_cold_partition_is_answered_over_the_memory_budget() -> 
 /// # Arguments
 ///
 /// * `temp_dir` - The node's storage
-fn cluster_conf(temp_dir: &tempfile::TempDir) -> Conf {
+/// * `ports` - Its replication and control ports, a test's own, since this binary's tests run at once
+fn cluster_conf(temp_dir: &tempfile::TempDir, ports: (u16, u16)) -> Conf {
     use shoal::server::conf::Cluster as ClusterConf;
     // a cluster of one on its own ports
     let cluster = ClusterConf::default()
@@ -680,8 +799,8 @@ fn cluster_conf(temp_dir: &tempfile::TempDir) -> Conf {
         .control_core(0)
         .control_core_shared(true)
         .replication_factor(1)
-        .port(APPLY_PORTS.0)
-        .control_port(APPLY_PORTS.1);
+        .port(ports.0)
+        .control_port(ports.1);
     utils::build_single_shard_config(temp_dir).cluster(cluster)
 }
 
@@ -745,7 +864,7 @@ async fn an_apply_parked_on_a_bulk_read_is_answered_at_system() -> Result<(), Te
     let _held = READS_HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use shoal::server::replication::ReplicationVerb;
     let temp_dir = utils::test_dir();
-    let conf = cluster_conf(&temp_dir);
+    let conf = cluster_conf(&temp_dir, APPLY_PORTS);
     // a cold partition written once the cluster admits writes
     let (client, pool) = utils::start_with_conf::<LevelsDb>(conf.clone()).await?;
     admin(&pool, shoal::server::AdminKind::Initialize { nodes: vec![pool.identity().node] });
@@ -797,6 +916,226 @@ async fn an_apply_parked_on_a_bulk_read_is_answered_at_system() -> Result<(), Te
     while let Some(done) = backlog.join_next().await {
         done.expect("a Bulk get's task")?;
     }
+    pool.exit()?;
+    Ok(())
+}
+
+/// The ports the test of a grant after a connection's hello runs its cluster of one on
+const GRANT_PORTS: (u16, u16) = (24_833, 24_834);
+
+/// The ports the test of a revoke ending a connection opened for Critical runs its cluster of one on
+const REVOKE_PORTS: (u16, u16) = (24_835, 24_836);
+
+/// Start a cluster of one that asks every client to prove itself, placed over itself with every wire the build speaks
+/// activated, so a grant may name `critical`, and give back the address its clients connect to
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+/// * `ports` - Its replication and control ports
+/// * `auth` - Its users, and the grants its bootstrap seeds
+async fn authenticated_cluster(
+    temp_dir: &tempfile::TempDir,
+    ports: (u16, u16),
+    auth: Auth,
+) -> Result<(ShoalPool<LevelsDb>, String), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    // a cluster of one holding every client to its grants
+    let mut pool = ShoalPool::<LevelsDb>::start(cluster_conf(temp_dir, ports).auth(auth))?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    // placed over itself, every wire the build speaks taken up, as a bootstrap does
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: PROTOCOL_VERSION });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pool.map()?.activated_wire < PROTOCOL_VERSION {
+        assert!(Instant::now() < deadline, "the wire was never activated");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok((pool, addr))
+}
+
+/// Grant or revoke `critical` on the rows to the pager, until the control plane has applied it
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `grant` - Whether to grant it, or revoke it
+fn pager_critical(pool: &ShoalPool<LevelsDb>, grant: bool) {
+    use shoal::server::AdminKind;
+    use shoal::shared::grants::GrantOn;
+    // `critical` on the rows alone, granted or taken back
+    let (principal, name) = ("pager".to_string(), "Warm".to_string());
+    let kind = if grant {
+        AdminKind::Grant { principal, on: GrantOn::Table, name, privileges: Privileges::CRITICAL }
+    } else {
+        AdminKind::Revoke { principal, on: GrantOn::Table, name, privileges: Privileges::CRITICAL }
+    };
+    admin(pool, kind);
+}
+
+/// Send a Critical get of a row until it is answered, or until it is refused, as the node's shard takes up the grants
+/// a map carries a moment after the control plane applies them
+///
+/// `authorize` judges a bundle by the grants its shard holds, so an answer here says the shard holds the new ones.
+///
+/// # Arguments
+///
+/// * `client` - The client to send through, on a connection not opened for Critical bundles
+/// * `granted` - Whether to wait for the get to be answered, or to be refused
+async fn until_critical_is(client: &Client, granted: bool) -> Result<(), TestError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // a Critical get of a row, answered or refused by name
+        let outcome = client.at(LatencyLevel::Critical).send_one(WarmGet::new(vec![7])).await.map(|_| ());
+        let seen = match &outcome {
+            Ok(()) => granted,
+            Err(Errors::Server { code: ErrorCode::Unauthorized, .. }) => !granted,
+            Err(_) => false,
+        };
+        if seen {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "the shard never took up the grant (granted: {granted}): {outcome:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Hold a held queue's gets to having each been refused where its bundle was judged, so each answer marks its turn
+///
+/// # Arguments
+///
+/// * `ranks` - Every get's rank
+/// * `when` - Which of the test's rounds this is, for its messages
+fn queued_refused(ranks: &[(Sent, usize, Result<(), Errors>)], when: &str) {
+    // every queued get refused by name
+    for (sent, rank, outcome) in ranks.iter().filter(|(sent, _, _)| *sent == Sent::Queued) {
+        assert!(
+            matches!(outcome, Err(Errors::Server { code: ErrorCode::Unauthorized, .. })),
+            "{when}: the {sent:?} get ranked {rank} was not refused: {outcome:?}"
+        );
+    }
+}
+
+/// Hold a test to the one get it sent at Critical without the grant having waited as Standard and been refused by name
+///
+/// # Arguments
+///
+/// * `ranks` - Every get's rank
+/// * `behind` - The least rank its refusal may come in at: nine tenths of the queue for a get on the queue's own
+///   connection, whose answers come back in the node's order, and half of it for one on a connection of its own, whose
+///   answer the client reads apart from the queue's and may take ahead of many of them; one taken as Critical comes in
+///   within the first twentieth either way
+/// * `when` - Which of the test's rounds this is, for its messages
+fn refused_as_standard(ranks: &[(Sent, usize, Result<(), Errors>)], behind: usize, when: &str) {
+    // every queued get refused, each marking its bundle's turn
+    queued_refused(ranks, when);
+    // the Critical get refused by name, behind nearly the whole queue
+    let (refused, outcome) = rank_of(ranks, Sent::Refused);
+    eprintln!("{when}: the Critical get was refused {refused} of {}", ranks.len());
+    match outcome {
+        Err(Errors::Server { code, msg, .. }) => {
+            assert_eq!(*code, ErrorCode::Unauthorized, "{when}: {msg}");
+            assert!(msg.contains("pager") && msg.contains("critical"), "{when}: {msg}");
+        }
+        other => panic!("{when}: the Critical get was not refused: {other:?}"),
+    }
+    assert!(refused >= behind, "{when}: the Critical get was answered {refused} of {}", ranks.len());
+}
+
+/// A grant of `critical` made after a connection's hello is seen at the connection's next message, and a revoke too
+/// (item 538)
+///
+/// A cluster of one holding its clients to its grants, `pager` holding every privilege on the rows and `critical` on
+/// nothing. Three rounds on one connection, each one shard held while a thousand of the pager's gets of the cold
+/// partitions queue, each refused where its bundle is judged so its answer marks the bundle's turn, then its Critical
+/// get of a row. Before any grant of `critical` the get waits behind nearly the whole queue,
+/// as Standard, and is refused. Once `critical` on the rows is granted and the shard holds it, the same connection's
+/// get is answered ahead of nearly the whole queue. Once it is revoked, the get waits as Standard again and is
+/// refused. Before item 538 whether a connection's messages may wait as Critical was judged once at its hello, so
+/// the second round's get waited behind the queue too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_critical_grant_made_after_the_hello_is_seen_at_the_next_message() -> Result<(), TestError> {
+    // a cluster of one, the pager holding every privilege on the rows and `critical` nowhere
+    let temp_dir = utils::test_dir();
+    let auth = Auth::default().required(true).user("pager", PASSWORD).grant("pager", "Warm", Privileges::ALL);
+    let (pool, addr) = authenticated_cluster(&temp_dir, GRANT_PORTS, auth).await?;
+    // every get on the pager's one connection, opened before any grant of `critical`
+    let pager = one_connection(&addr, Some(Credentials::scram("pager", PASSWORD)), false).await?;
+    write_once_admitted(&pager, Warm { id: 0, body: body("warm") }).await?;
+    warm_rows(&pager).await?;
+    let queued = QUEUED / 2;
+    let critical_get = || vec![(Sent::Refused, pager.clone(), Some(LatencyLevel::Critical))];
+    // before the grant: waited as Standard and refused
+    let ranks = behind_a_held_queue(&pool, &pager, queued, Queued::Cold, critical_get()).await?;
+    refused_as_standard(&ranks, queued * 9 / 10, "before the grant");
+    // granted, and held by the shard
+    pager_critical(&pool, true);
+    until_critical_is(&pager, true).await?;
+    // the same connection's Critical get answered ahead of the queue
+    let then = vec![(Sent::Critical, pager.clone(), Some(LatencyLevel::Critical))];
+    let ranks = behind_a_held_queue(&pool, &pager, queued, Queued::Cold, then).await?;
+    queued_refused(&ranks, "after the grant");
+    let (paged, paged_outcome) = rank_of(&ranks, Sent::Critical);
+    assert!(paged_outcome.is_ok(), "after the grant: the Critical get failed: {paged_outcome:?}");
+    eprintln!("after the grant: the Critical get was answered {paged} of {}", ranks.len());
+    assert!(paged < queued / 20, "after the grant: the Critical get was answered {paged} of {}", ranks.len());
+    // revoked, and dropped by the shard
+    pager_critical(&pool, false);
+    until_critical_is(&pager, false).await?;
+    // waited as Standard and refused again
+    let ranks = behind_a_held_queue(&pool, &pager, queued, Queued::Cold, critical_get()).await?;
+    refused_as_standard(&ranks, queued * 9 / 10, "after the revoke");
+    pool.exit()?;
+    Ok(())
+}
+
+/// A revoke of the last `critical` its principal held ends a connection opened for Critical bundles at its next frame,
+/// and its client's next connection is an ordinary one (item 538)
+///
+/// A cluster of one, `pager` holding every privilege on the rows and `critical` on them too. A client of the pager's
+/// that sets its Critical bundles apart opens its connection for them with a Critical get, answered. Then `critical`
+/// is revoked, and once the shard holds the revoke, the client's next Critical get goes on that connection, whose
+/// relay sees the grants changed and the principal holding `critical` nowhere, and ends the connection before
+/// reading the frame's body: the client is told `ConnectionLost`, the socket reset since its body was never read.
+/// Its Critical get after that opens a connection afresh, which is not taken as Critical: behind a held queue it waits
+/// as Standard and is refused, behind at least half of the queue, since its answer comes back on a connection the
+/// client reads apart from the queue's. Before item 538 a Critical connection's relays kept Critical's queue for its
+/// life, and the get was answered `Unauthorized` on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_ends_a_critical_connection_at_its_next_frame() -> Result<(), TestError> {
+    // a cluster of one, the pager holding every privilege on the rows and then `critical` on them
+    let temp_dir = utils::test_dir();
+    let auth = Auth::default().required(true).user("pager", PASSWORD).grant("pager", "Warm", Privileges::ALL);
+    let (pool, addr) = authenticated_cluster(&temp_dir, REVOKE_PORTS, auth).await?;
+    // a client of the pager's with no connection for Critical bundles, which waits on the grants and queues gets of the
+    // cold partitions, refused where each is judged
+    let probe = one_connection(&addr, Some(Credentials::scram("pager", PASSWORD)), false).await?;
+    write_once_admitted(&probe, Warm { id: 0, body: body("warm") }).await?;
+    warm_rows(&probe).await?;
+    pager_critical(&pool, true);
+    until_critical_is(&probe, true).await?;
+    // and one that sets them apart, whose Critical get opens its connection for them while it holds the grant
+    let paged = one_connection(&addr, Some(Credentials::scram("pager", PASSWORD)), true).await?;
+    paged.at(LatencyLevel::Critical).send_one(WarmGet::new(vec![7])).await?;
+    assert_eq!(paged.critical_connections(), 1, "the Critical get did not open a connection of its own");
+    // the grant revoked, and dropped by the shard
+    pager_critical(&pool, false);
+    until_critical_is(&probe, false).await?;
+    // its next Critical get ends the connection it went on, unread
+    let ended = paged.at(LatencyLevel::Critical).send_one(WarmGet::new(vec![7])).await.map(|_| ());
+    eprintln!("the Critical get after the revoke: {ended:?}");
+    match &ended {
+        Err(Errors::Server { code: ErrorCode::ConnectionLost, .. }) => {}
+        other => panic!("the Critical get after the revoke did not end its connection: {other:?}"),
+    }
+    // and the one after it, on a connection opened afresh, waits as Standard and is refused; its answer comes back on
+    // a connection apart from the queue's, so it is held to half the queue rather than nine tenths
+    let queued = QUEUED / 2;
+    let then = vec![(Sent::Refused, paged.clone(), Some(LatencyLevel::Critical))];
+    let ranks = behind_a_held_queue(&pool, &probe, queued, Queued::Cold, then).await?;
+    refused_as_standard(&ranks, queued / 2, "after the revoke");
+    assert_eq!(paged.critical_connections(), 1, "the ended connection was not replaced by one");
     pool.exit()?;
     Ok(())
 }

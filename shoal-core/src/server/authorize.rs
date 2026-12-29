@@ -65,6 +65,21 @@ pub(crate) fn not_an_admin(principal: Option<&str>, action: &str) -> AdminError 
     )
 }
 
+/// Which of a schema's declared tables a principal holds `critical` on
+///
+/// Compiled with its grants, so a Critical bundle is judged at its shard's drain without being read when its principal
+/// holds `critical` on every declared table or on none, and read only when it holds it on some
+/// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Every table the schema declares, an admin's always
+    Every,
+    /// Some of them and not others
+    Some,
+    /// None of them
+    None,
+}
+
 /// What one principal may do to this node's tables and buckets, as a shard compiled it
 #[derive(Debug, Clone)]
 pub enum Access {
@@ -76,6 +91,8 @@ pub enum Access {
         tables: Rc<[Privileges]>,
         /// What it holds on each bucket, by the bucket's position among the schema's buckets
         buckets: Rc<[Privileges]>,
+        /// Which of the schema's declared tables it holds `critical` on, its buckets' generated tables left out
+        critical: Reach,
     },
 }
 
@@ -129,18 +146,82 @@ impl Access {
     }
 
     /// Whether this access holds `critical` on any table or bucket, an admin's always: what lets a connection opened
-    /// for Critical bundles be read and written in Critical's queue
-    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    /// for Critical bundles be read and written in Critical's queue, and keeps it open
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md),
+    /// [item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
     #[must_use]
     pub fn names_critical(&self) -> bool {
         match self {
             Access::Everything => true,
-            // a grant of it anywhere: each request is still judged on its own table or bucket
-            Access::Granted { tables, buckets } => tables
+            // a grant of it anywhere: each message is still judged on its own table or bucket where its shard drains it
+            Access::Granted { tables, buckets, .. } => tables
                 .iter()
                 .chain(buckets.iter())
                 .any(|held| held.contains(Privileges::CRITICAL)),
         }
+    }
+
+    /// Which of the schema's declared tables this access holds `critical` on, an admin's every one
+    ///
+    /// What a Critical bundle is judged by at its shard's drain before anything of it is read: on every table it is
+    /// admitted unread, on none it waits as Standard unread, and only on some is it read to find the tables it names
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+    #[must_use]
+    pub const fn critical_on_tables(&self) -> Reach {
+        match self {
+            Access::Everything => Reach::Every,
+            Access::Granted { critical, .. } => *critical,
+        }
+    }
+
+    /// Whether this access holds `critical` on a table, an admin's on every one
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The table's position among the schema's tables
+    #[must_use]
+    pub fn critical_on(&self, position: usize) -> bool {
+        // an admin's holds everything, `critical` with it, though `all` never names it
+        self.is_everything() || self.on(position).contains(Privileges::CRITICAL)
+    }
+
+    /// Whether this access holds `critical` on a bucket, an admin's on every one
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The bucket's position among the schema's buckets
+    #[must_use]
+    pub fn critical_on_bucket(&self, position: usize) -> bool {
+        // an admin's holds everything, `critical` with it
+        self.is_everything() || self.on_bucket(position).contains(Privileges::CRITICAL)
+    }
+}
+
+/// Which of a principal's tables hold `critical`, its buckets' generated tables left out, since a client's query of
+/// one is refused at the front door whoever asks
+///
+/// # Arguments
+///
+/// * `tables` - What the principal holds on each table, by position
+/// * `positions` - The schema's tables and buckets
+fn critical_reach(tables: &[Privileges], positions: &Positions<'_>) -> Reach {
+    // whether each declared table holds it, counted
+    let (mut held, mut declared) = (0usize, 0usize);
+    for (privileges, table) in tables.iter().zip(positions.tables) {
+        // a bucket's generated table is never named by a client's query that is served
+        if positions.generated.iter().any(|(name, _)| name == table) {
+            continue;
+        }
+        declared += 1;
+        if privileges.contains(Privileges::CRITICAL) {
+            held += 1;
+        }
+    }
+    // every declared table, none, or some
+    match held {
+        0 => Reach::None,
+        held if held == declared => Reach::Every,
+        _ => Reach::Some,
     }
 }
 
@@ -223,7 +304,9 @@ impl Authorizer {
                 .iter()
                 .map(|bucket| held.on_bucket(bucket))
                 .collect();
-            principals.insert(principal.clone(), Access::Granted { tables, buckets });
+            // and which of its declared tables hold `critical`, for a Critical bundle judged at a shard's drain
+            let critical = critical_reach(&tables, &positions);
+            principals.insert(principal.clone(), Access::Granted { tables, buckets, critical });
         }
         // an admin can grant itself anything, so it holds everything whatever it was granted
         for admin in admins {
@@ -234,6 +317,7 @@ impl Authorizer {
             nothing: Access::Granted {
                 tables: vec![Privileges::NONE; positions.tables.len()].into(),
                 buckets: vec![Privileges::NONE; positions.buckets.len()].into(),
+                critical: Reach::None,
             },
         }
     }
@@ -245,10 +329,22 @@ impl Authorizer {
     /// * `principal` - The name the connection authenticated as
     #[must_use]
     pub fn access(&self, principal: &str) -> Access {
-        self.principals
-            .get(principal)
-            .unwrap_or(&self.nothing)
-            .clone()
+        self.held_by(principal).clone()
+    }
+
+    /// What a principal may do to each table and bucket, borrowed where [`Authorizer::access`] clones
+    ///
+    /// For a judgment made under a borrow of the shard's compiled grants that is let go of before anything awaits, as
+    /// a Critical message's at its shard's drain is
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `principal` - The name the connection authenticated as
+    #[must_use]
+    pub fn held_by(&self, principal: &str) -> &Access {
+        // a principal named nowhere holds nothing
+        self.principals.get(principal).unwrap_or(&self.nothing)
     }
 }
 
@@ -353,6 +449,53 @@ mod tests {
         assert!(authorizer.access("viewer").names_critical());
         assert!(authorizer.access("admin").names_critical());
         assert!(!authorizer.access("stranger").names_critical());
+    }
+
+    /// Which declared tables a principal holds `critical` on is compiled with its grants, a bucket's generated tables left
+    /// out, and borrowed as it is cloned (item 538)
+    #[test]
+    fn critical_reach_counts_the_declared_tables_alone() {
+        use crate::shared::grants::{GrantOn, EVERY_TABLE};
+        // a schema of two tables and one bucket, its two tables in the bucket's place
+        let tables = ["Movie", "Review", "PostersObjectMeta", "PostersStripeMeta"];
+        let generated = [
+            ("PostersObjectMeta", "Posters"),
+            ("PostersStripeMeta", "Posters"),
+        ];
+        let buckets = ["Posters"];
+        let positions = Positions {
+            tables: &tables,
+            generated: &generated,
+            buckets: &buckets,
+        };
+        let mut grants = Grants::default();
+        let critical = Privileges::ALL.union(Privileges::CRITICAL);
+        grants.grant("everywhere", EVERY_TABLE, critical);
+        grants.grant("pager", "Review", critical);
+        grants.grant("pager", "Movie", Privileges::ALL);
+        grants.grant("reader", EVERY_TABLE, Privileges::ALL);
+        grants.grant_on("viewer", GrantOn::Bucket, "Posters", critical);
+        let authorizer = Authorizer::compile(&grants, &["admin".to_string()], positions);
+        // `*` reaches every declared table, though never a generated one
+        assert_eq!(authorizer.held_by("everywhere").critical_on_tables(), Reach::Every);
+        // one table of two
+        let pager = authorizer.held_by("pager");
+        assert_eq!(pager.critical_on_tables(), Reach::Some);
+        assert!(pager.critical_on(1));
+        assert!(!pager.critical_on(0));
+        // `all` never holds it, nor does a bucket's grant on a table, nor a principal named nowhere
+        assert_eq!(authorizer.held_by("reader").critical_on_tables(), Reach::None);
+        let viewer = authorizer.held_by("viewer");
+        assert_eq!(viewer.critical_on_tables(), Reach::None);
+        assert!(viewer.critical_on_bucket(0));
+        assert_eq!(authorizer.held_by("stranger").critical_on_tables(), Reach::None);
+        assert!(!authorizer.held_by("stranger").critical_on_bucket(0));
+        // an admin holds it on every table and bucket, though `all` never names it
+        let admin = authorizer.held_by("admin");
+        assert_eq!(admin.critical_on_tables(), Reach::Every);
+        assert!(admin.critical_on(3) && admin.critical_on_bucket(0));
+        // and what is borrowed is what is cloned
+        assert_eq!(authorizer.access("pager").critical_on_tables(), Reach::Some);
     }
 
     /// An admin refusal is `Unauthorized` and names who asked and what it may not do, an

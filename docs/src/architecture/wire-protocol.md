@@ -242,6 +242,13 @@ proof, so the echo means only that the node reads it; after the proof the node r
 shard's Critical queue if the principal may name Critical at all (no principal, an admin, or `critical` on any table
 or bucket). A refusal never echoes it, and a build before it keeps the flag and never judges it.
 
+Since [item 538](../appendix/resolved/critical-judged-by-table.md) a connection taken as Critical carries `Queries` frames that name Critical, whole or as a
+stream's opener, their `Data` frames and `Cancel`s, and nothing else. Any other frame ends it, as a frame that cannot
+be right does: a `Queries` frame naming another level or none, a `ScanPage`, an `ObjectOp`, a `Topology`
+subscription or an `Admin` request. Its next frame ends it too once a recompile of the grants leaves its principal
+holding `critical` nowhere, before the frame's body is read. Whether each bundle waits as Critical is judged where its
+shard drains it, against the tables it names, on any connection.
+
 The `mechanisms` and `mechanism` fields were cut out of the reserved tails by
 [F12](../features/authentication.md), not appended to the bodies — both are still 16 bytes and the
 version byte did not move. That is what those bytes were reserved for. Zero means "none" in both,

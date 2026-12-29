@@ -642,8 +642,9 @@ pub(crate) struct ShoalConnectionManager {
     /// ([F74](../../../docs/src/features/client-routing.md)).
     subscribe: bool,
     /// Whether each connection is opened for Critical bundles alone, said on its hello, which a node reads and
-    /// writes in its shard's Critical task queue for a principal that may name Critical
-    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    /// writes in its shard's Critical task queue for a principal holding `critical` somewhere, and ends on any other
+    /// frame ([F174](../../../docs/src/features/latency-levels-in-the-shard.md),
+    /// [item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
     critical: bool,
     /// The node this manager opens connections to, if it opens them to one node
     node: Option<NodeId>,
@@ -857,9 +858,12 @@ impl ShoalConnectionManager {
 
     /// A manager for connections opened for Critical bundles alone, sharing everything but what their hello says
     ///
-    /// They do not subscribe to the topology, which the shared pools' connections already hear, and a node runs
-    /// each in its shard's Critical task queue for a principal that may name Critical
-    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
+    /// They do not subscribe to the topology, which the shared pools' connections already hear, nor carry an admin
+    /// request, since a node ends such a connection on any frame but a Critical bundle, its data and its cancels; it
+    /// runs each in its shard's Critical task queue for a principal holding `critical` somewhere, and ends one at its
+    /// next frame once that principal holds it nowhere, which this pool replaces with an ordinary connection
+    /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md),
+    /// [item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
     pub(crate) fn critical(&self) -> Self {
         ShoalConnectionManager {
             subscribe: false,
@@ -898,7 +902,7 @@ impl ShoalConnectionManager {
         // object's operation, whose heads a build before levels refuses a flag on
         // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
         // and a connection set apart for Critical bundles says so beside it, which a node runs in its shard's Critical
-        // queue for a principal that may name Critical (F174)
+        // queue for a principal holding `critical` somewhere (F174, item 538)
         let flags = if self.critical {
             Flags::READS_LATENCY_LEVELS.union(Flags::CRITICAL_CONNECTION)
         } else {

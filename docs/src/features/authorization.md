@@ -88,10 +88,13 @@ auth:
   before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
   the activation. Since [F174](latency-levels-in-the-shard.md) it also decides a connection's place at its shard: a
   principal holding `critical` on any table or bucket, an admin, or anyone on a node that asks no authentication *may
-  name Critical*, and only such a principal's Critical bundles wait as Critical in a shard's inbox or have a Critical
-  connection's relays in Critical's queue (`Access::names_critical`). It is judged once, when the connection is
-  accepted, by its principal and not by the table a message names, so a grant or revoke since is half seen until the
-  connection is recycled ([item 538](../appendix/known-issues.md)).
+  name Critical*, and only such a principal's ~~Critical bundles wait as Critical in a shard's inbox or~~ connections
+  have a Critical connection's relays in Critical's queue (`Access::names_critical`). ~~It is judged once, when the
+  connection is accepted, by its principal and not by the table a message names, so a grant or revoke since is half
+  seen until the connection is recycled (item 538).~~ Since [Resolved #538](../appendix/resolved/critical-judged-by-table.md) a message naming Critical waits as
+  Critical only where what it names holds `critical` for its principal, judged as its shard drains it
+  (`Access::critical_on_tables`, `critical_on` and `critical_on_bucket`), and a Critical connection is closed at its
+  next frame once a recompile leaves its principal holding `critical` nowhere.
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
   principal holds on a table is its grant on that name and its grant on `*` together. Since

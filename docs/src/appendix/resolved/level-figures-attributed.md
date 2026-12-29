@@ -41,7 +41,7 @@ The inbox row was first written with `Placement::At` for the internal message, a
   `Beside(Standard)`. A held message carries whether a request's level placed it, and `pop` counts only those. A fence
   is counted at none too.
 - **529.** A bundle naming Critical from a connection whose principal may not name it is metered at Standard, the level
-  the inbox placed it at.
+  the inbox placed it at. Since [Resolved #538](critical-judged-by-table.md) both judge it by the tables it names.
 
 ## Alternatives rejected
 
@@ -52,7 +52,9 @@ The inbox row was first written with `Placement::At` for the internal message, a
 ## Invariants to uphold
 
 - **Only a message a request's level placed is counted at that level.**
-- **A bundle is metered at the level its connection may name.**
+- **A bundle is metered at the level ~~its connection may name~~ the inbox judges it at**: since
+  [Resolved #538](critical-judged-by-table.md), Critical only where every table it names holds `critical` for its
+  principal.
 
 ## Still open
 

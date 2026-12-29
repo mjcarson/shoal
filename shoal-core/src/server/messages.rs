@@ -490,11 +490,10 @@ where
         /// The channel to send responses for this client on
         client_tx: AsyncSender<Reply>,
         /// Who the connection authenticated as, if it did, which the shard coordinating it holds
-        /// to the grants in force ([F77](../../../docs/src/features/authorization.md))
+        /// to the grants in force ([F77](../../../docs/src/features/authorization.md)), and judges each message it
+        /// names Critical by where it drains it
+        /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
         principal: Option<String>,
-        /// Whether its principal may name Critical at all, judged at its handshake: only then is a message it names
-        /// Critical waited in its inbox as Critical ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
-        critical: bool,
     },
     /// A client cancelled a bundle it sent on this connection
     ///
@@ -1327,16 +1326,17 @@ impl<D: ShoalDatabase> ServerMsg<D> {
     ///
     /// # Arguments
     ///
-    /// * `may_critical` - Whether a connection's principal may name Critical, asked only of a client's message that
-    ///   names it: one that may not is waited as Standard, and refused by name where it is judged
+    /// * `admits_critical` - Whether this message may wait as Critical, asked only of a client's bundle, scan page or
+    ///   object operation that names Critical, and only once: the shard judges it against the grant of the table or
+    ///   bucket it names, as the grants stand as it drains it, and one it does not admit is waited as Standard and
+    ///   refused by name where it is handled; a connection's relay never admits one, so its fences wait behind it
+    ///   ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
     #[must_use]
-    pub fn placement(&self, may_critical: impl Fn(&Uuid) -> bool) -> Placement {
-        // a client's message at the level it named or its kind's default, Critical only where its principal may
-        let named = |client: &Uuid, level: Option<LatencyLevel>, kind: RequestKind| {
-            match LatencyLevel::or_default(level, kind) {
-                LatencyLevel::Critical if !may_critical(client) => Placement::At(QueueLevel::Standard),
-                level => Placement::At(QueueLevel::of(level)),
-            }
+    pub fn placement(&self, admits_critical: impl FnOnce() -> bool) -> Placement {
+        // a client's message at the level it named or its kind's default, Critical only where it is admitted
+        let named = |level: Option<LatencyLevel>, kind: RequestKind| match LatencyLevel::or_default(level, kind) {
+            LatencyLevel::Critical if !admits_critical() => Placement::At(QueueLevel::Standard),
+            level => Placement::At(QueueLevel::of(level)),
         };
         match self {
             // what must never wait behind a request, in the order it came
@@ -1368,9 +1368,9 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             // (Resolved #546)
             ServerMsg::MarkEvictable { behind, .. } => Placement::Fence(QueueLevel::of(*behind)),
             // a client's request at its level
-            ServerMsg::Client { peer, latency, .. } => named(peer, *latency, RequestKind::Queries),
-            ServerMsg::ScanFrame { client, page, .. } => named(client, page.latency, page.request_kind()),
-            ServerMsg::Object { client, op, .. } => named(client, op.latency, RequestKind::Object),
+            ServerMsg::Client { latency, .. } => named(*latency, RequestKind::Queries),
+            ServerMsg::ScanFrame { page, .. } => named(page.latency, page.request_kind()),
+            ServerMsg::Object { op, .. } => named(op.latency, RequestKind::Object),
             // an object operation's internal bundle at the level its operation was judged at (F179)
             ServerMsg::Internal { latency, .. } => Placement::At(QueueLevel::of(*latency)),
             // a peer's forward at the level its client named, which a member is trusted to have judged
@@ -1493,12 +1493,10 @@ impl<D: ShoalDatabase> ServerMsg<D> {
                 client,
                 client_tx,
                 principal,
-                critical,
             } => ServerMsg::NewClient {
                 client: client.clone(),
                 client_tx: client_tx.clone(),
                 principal: principal.clone(),
-                critical: *critical,
             },
             ServerMsg::ClientGone { client, behind } => ServerMsg::ClientGone {
                 client: *client,

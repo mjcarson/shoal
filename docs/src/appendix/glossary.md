@@ -394,7 +394,9 @@ coordinator cpu".
 
 **Critical connection** — A connection a client sets apart for its Critical bundles and flags on its hello
 (`CRITICAL_CONNECTION`), whose relays a node runs in its shard's Critical task queue for a principal that may name
-Critical ([F174](../features/latency-levels-in-the-shard.md)).
+Critical ([F174](../features/latency-levels-in-the-shard.md)). It carries Critical bundles, their data and cancels
+alone, and is closed at its next frame once its principal holds `critical` nowhere
+([Resolved #538](resolved/critical-judged-by-table.md)).
 
 **Ephemeral table** — A table that keeps everything in memory and writes nothing to disk.
 `EphemeralSortedTable` and `EphemeralUnsortedTable` are aliases for the persistent tables with a

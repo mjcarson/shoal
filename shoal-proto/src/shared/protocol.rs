@@ -795,7 +795,7 @@ impl Flags {
 
     /// On a `Hello`, the client opens this connection for its Critical bundles alone; on a `HelloAck`, the node
     /// reads that, and reads and writes the connection in its shard's Critical task queue once its principal is
-    /// judged one that may name Critical ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+    /// judged one that holds `critical` somewhere ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
     ///
     /// Meaningful on a hello and its ack alone, as [`Flags::READS_LATENCY_LEVELS`] is, so it shares bit 10 with
     /// [`Flags::LATENCY_LEVEL`]. The ack goes before the client proves who it is, so it says only that the node
@@ -803,6 +803,12 @@ impl Flags {
     /// principal holds `critical` on any table or bucket, or is an admin, or the node asks no authentication. A
     /// build before it reads a hello's header without judging its flags and sets none back, so it answers such a
     /// connection as any other.
+    ///
+    /// A connection taken as Critical carries `Queries` frames that name Critical, whole or as a stream's opener,
+    /// their `Data` frames and `Cancel`s, and nothing else: any other frame ends it, as a frame that cannot be right
+    /// does, and so does its next frame once its principal holds `critical` nowhere. Whether each bundle waits as
+    /// Critical is judged where its shard drains it, against its own tables' grants
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
     pub const CRITICAL_CONNECTION: Flags = Flags(1 << 10);
 
     /// Build a flag set from its raw bits

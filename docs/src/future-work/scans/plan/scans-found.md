@@ -3473,6 +3473,15 @@ nodes:
     acceptance:
       - unit: { text: "The kanal guard passes over the workspace, and item 502's test still holds its executor until it lets it go", test: "shoal-channel/tests/no_raced_receives.rs::no_bare_kanal_receive_is_raced" }
         status: met
+  - id: "I551"
+    title: "Item 551: nothing caps the connections a principal holds, nor how fast it opens them"
+    docs: ["../../../appendix/known-issues.md#551-nothing-caps-the-connections-a-principal-holds-nor-how-fast-it-opens-them"]
+    description:
+      why: "Every connection costs its node an accept, a TLS handshake, a SCRAM exchange and two broadcasts to every shard, and nothing bounds how many a principal holds on a node or opens a second."
+      what: "A node bounds the connections a principal holds and those it opens a second, refusing past either by name, beside item 63's bound before the proof."
+      details: "Found 2026-12-29 while fixing item 538, by reading the source. Item 538's close on a revoke adds one reconnection for each Critical connection and no more, since the connection that replaces it is judged at its hello and carries no watch. Item 63 is the unauthenticated half: a peer that fails its proof is not limited either. Its page is known-issues.md's item 551."
+    acceptance:
+      - integration: "A principal past its bound on a node's connections, or on those it opens a second, is refused by name, and the node serves its other clients on"
 ---
 # Found on the way, any time
 

@@ -497,10 +497,9 @@ async fn serve_data<S: ShoalDatabase>(
             client_tx,
             // a peer is not held to the grants: the coordinator that forwarded to it already
             // held its client to them ([F77](../../../../docs/src/features/authorization.md))
-            principal: None,
             // and a forward is ordered by the level its client named, which its coordinator judged, never by its
-            // lane's principal ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
-            critical: false,
+            // lane ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
+            principal: None,
         })
         .await
     {

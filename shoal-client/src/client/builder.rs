@@ -208,9 +208,11 @@ pub struct StreamConfig {
     /// The most connections to each node a Critical bundle goes on, apart from every other connection
     ///
     /// Each opens saying it is for Critical bundles alone, and a node reads and writes it in its shard's Critical
-    /// task queue for a principal that may name Critical, so a Critical bundle's way in waits behind no other
+    /// task queue for a principal holding `critical` somewhere, so a Critical bundle's way in waits behind no other
     /// connection's frames, nor its answer's way out
-    /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)). These are opened when first
+    /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)). A node ends one at its next frame once
+    /// that principal holds `critical` nowhere, and the pool opens an ordinary one in its place
+    /// ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)). These are opened when first
     /// needed; zero sends a Critical bundle on the shared pool, read in the queue every other connection is.
     pub critical_connections: u32,
 }

@@ -123,7 +123,7 @@ let medium_priority = executor.create_task_queue(
 | medium | 500 | 100 ms | ~~Compactor (`fs.rs:130`),~~ loader (`fs.rs:482`), shutdown watcher (`shard.rs:403`), a driver's walk page's reads (F129) |
 | merge (O192) | 500 | 500 µs (`steps::MERGE_GOAL`) | Every table's compactor (`FileSystem::spawn_intent_compactor`), and the order index's merges it spawns |
 | scan (F117) | 100 | 100 µs | A scan's page's reads, in steps of 64 KiB; since F174 a Bulk request's partition reads and read barriers |
-| critical (F174) | 2000 | 50 µs | A Critical request's partition reads and read barriers, the loader, and a Critical connection's read and write relays for its whole life |
+| critical (F174) | 2000 | 50 µs | A Critical request's partition reads and read barriers, the loader, and a Critical connection's read and write relays ~~for its whole life~~ while it carries Critical bundles alone and its principal holds `critical` ([Resolved #538](../appendix/resolved/critical-judged-by-table.md)) |
 
 Glommio uses the shares ratio for proportional CPU time and the latency target to decide how
 often to preempt. The intent is clear: accepting connections and serving queries must not be

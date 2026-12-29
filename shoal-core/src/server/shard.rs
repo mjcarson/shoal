@@ -58,7 +58,7 @@ use std::{collections::HashMap, collections::HashSet, io::IoSlice};
 use tracing::{event, info_span, instrument, Instrument, Level, Span};
 use uuid::Uuid;
 
-use super::authorize::{not_an_admin, Access, Authorizer, Positions};
+use super::authorize::{not_an_admin, Access, Authorizer, Positions, Reach};
 use super::cancel::CancelBoard;
 use super::control::{offer, AdminCall, ControlRequest, NotTaken};
 use super::database::ShoalDatabase;
@@ -616,20 +616,104 @@ struct StreamSettings {
     critical: CriticalGate,
 }
 
+/// The most bytes of a Critical bundle a shard reads at its drain to find the tables it names, when its principal holds
+/// `critical` on some of the schema's tables and not others
+///
+/// A Critical bundle is a few gets, well within it. One past it waits as Standard unread, so no client can have the
+/// drain validate large bundles ahead of every level; it is still served at Critical once its turn comes, if every
+/// table it names holds `critical` for its principal then
+/// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+pub(crate) const CRITICAL_JUDGED_BUNDLE_BYTES: usize = 4 * 1024;
+
+/// Whether a Critical bundle may wait as Critical, judged at its shard's drain by what its principal holds
+///
+/// Unread when the principal holds `critical` on every table the schema declares or on none; read to find each query's
+/// table when it holds it on some, up to [`CRITICAL_JUDGED_BUNDLE_BYTES`], and a bundle past it or unreadable waits as
+/// Standard, an unreadable one to be refused when it is handled
+/// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+///
+/// # Arguments
+///
+/// * `access` - What the bundle's principal holds now
+/// * `body` - The bundle's bytes, as its relay read them
+fn critical_bundle<D: ShoalDatabase>(access: &Access, body: &[u8]) -> bool
+where
+    for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
+        CheckBytes<Strategy<Validator<ArchiveValidator<'b>, SharedValidator>, rkyv::rancor::Error>>,
+{
+    match access.critical_on_tables() {
+        // every declared table, or none: nothing of the bundle needs reading
+        Reach::Every => true,
+        Reach::None => false,
+        // some: a bundle within the bound is read to find each query's table
+        Reach::Some => {
+            if body.len() > CRITICAL_JUDGED_BUNDLE_BYTES {
+                return false;
+            }
+            Queries::<D::ClientType>::access(body).is_ok_and(|archived| bundle_holds_critical::<D>(access, archived))
+        }
+    }
+}
+
+/// Whether every table a bundle names holds `critical` for its principal
+///
+/// # Arguments
+///
+/// * `access` - What the bundle's principal holds now
+/// * `archived` - The bundle, validated
+fn bundle_holds_critical<D: ShoalDatabase>(access: &Access, archived: &ArchivedQueries<D::ClientType>) -> bool {
+    match access.critical_on_tables() {
+        // every declared table, or none, whatever the bundle names
+        Reach::Every => true,
+        Reach::None => false,
+        // some: each query's table, by its position
+        Reach::Some => archived
+            .queries
+            .iter()
+            .all(|kind| access.critical_on(<D::ClientType as QuerySupport>::archived_query_table(kind).position())),
+    }
+}
+
+/// Whether an object operation's bucket holds `critical` for its principal, none for a bucket the schema does not
+/// declare (item 538)
+///
+/// # Arguments
+///
+/// * `access` - What the operation's principal holds now
+/// * `op` - The operation
+fn object_holds_critical<D: ShoalDatabase>(access: &Access, op: &ObjectOp) -> bool {
+    // the bucket the operation names, by its place among the schema's buckets
+    let Some(ops) = <D::ClientType as QuerySupport>::object_queries(op.bucket) else {
+        return false;
+    };
+    <D::ClientType as QuerySupport>::bucket_names()
+        .iter()
+        .position(|name| *name == ops.name())
+        .is_some_and(|position| access.critical_on_bucket(position))
+}
+
 /// What a shard's client listener judges a connection opened for Critical bundles by, and runs one in
 /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+///
+/// It judges only which queue the connection's relays run in, at its hello, and whether it stays open; whether each
+/// message it sends waits as Critical is judged where the shard drains it, against that message's own table or bucket
+/// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
 #[derive(Clone)]
 struct CriticalGate {
     /// The shard's compiled grants, which its loop recompiles with every map and this only reads, never across an
     /// await
     authorizer: Rc<RefCell<Authorizer>>,
-    /// Critical's task queue, which a Critical connection's relays run in for its whole life
+    /// How many times the shard's loop has compiled its grants, bumped at each, which a Critical connection's relay
+    /// compares before each frame to know when to judge its principal again
+    compiled: Rc<Cell<u64>>,
+    /// Critical's task queue, which a Critical connection's relays run in for as long as it stays open
     queue: TaskQueueHandle,
 }
 
 impl CriticalGate {
-    /// Whether a connection's principal may name Critical at all: no principal, on a node that asks no
-    /// authentication and holds nobody to its grants; an admin; or one granted `critical` on any table or bucket
+    /// Whether a connection's principal may have its connection read and written in Critical's queue: no principal,
+    /// on a node that asks no authentication and holds nobody to its grants; an admin; or one granted `critical` on
+    /// any table or bucket
     ///
     /// # Arguments
     ///
@@ -640,7 +724,76 @@ impl CriticalGate {
             return true;
         };
         // what its grants hold, read and let go of at once
-        self.authorizer.borrow().access(principal).names_critical()
+        self.authorizer.borrow().held_by(principal).names_critical()
+    }
+}
+
+/// What a connection read and written in Critical's queue is held to, frame by frame
+/// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
+///
+/// It carries Critical bundles alone, their data frames and cancels, and only while its principal still holds
+/// `critical` somewhere: a grant revoked since its hello ends it at its next frame, before the frame's body is read,
+/// and its client opens an ordinary connection in its place. The server closes no connection on a timer, so a revoke
+/// left to the client's recycling would leave a client that never recycles in Critical's queue for good.
+struct CriticalWatch {
+    /// The gate its principal was admitted by, whose counter of compiled grants says when to judge it again
+    gate: CriticalGate,
+    /// Who the connection authenticated as, if it did
+    principal: Option<String>,
+    /// The gate's counter as the principal was last judged
+    seen: u64,
+}
+
+/// Why a connection read and written in Critical's queue was ended
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriticalEnd {
+    /// Its principal holds `critical` nowhere now, a grant revoked since it was judged
+    Revoked,
+    /// It sent a frame other than a Critical bundle, a bundle's data or a cancel
+    NotCritical(MessageType),
+}
+
+impl CriticalWatch {
+    /// A watch on a connection whose principal was just admitted to Critical's queue
+    ///
+    /// # Arguments
+    ///
+    /// * `gate` - The gate it was admitted by
+    /// * `principal` - Who the connection authenticated as, if it did
+    /// * `seen` - The gate's counter as it was admitted
+    fn new(gate: CriticalGate, principal: Option<String>, seen: u64) -> Self {
+        CriticalWatch { gate, principal, seen }
+    }
+
+    /// Whether the connection may carry the frame whose header was just read, before anything of its body is
+    ///
+    /// The counter is one load a frame; only when it has moved is the principal judged again, under a borrow of the
+    /// shard's grants let go of at once, never held across an await.
+    ///
+    /// # Arguments
+    ///
+    /// * `header` - The frame's header
+    ///
+    /// # Errors
+    ///
+    /// Why the connection ends: its principal holds `critical` nowhere now, or the frame is none it carries.
+    fn judge(&mut self, header: &Header) -> Result<(), CriticalEnd> {
+        // the grants compiled again since the principal was last judged: judge it against them
+        let compiled = self.gate.compiled.get();
+        if compiled != self.seen {
+            self.seen = compiled;
+            if !self.gate.admits(self.principal.as_deref()) {
+                return Err(CriticalEnd::Revoked);
+            }
+        }
+        match header.kind {
+            // a Critical bundle's data and a cancel of one
+            MessageType::Data | MessageType::Cancel => Ok(()),
+            // a bundle, whole or an opener, that names Critical in its header
+            MessageType::Queries if LatencyLevel::of_flags(header.flags) == Some(LatencyLevel::Critical) => Ok(()),
+            // anything else: a bundle at another level, a scan's page, an object operation, a control frame
+            other => Err(CriticalEnd::NotCritical(other)),
+        }
     }
 }
 
@@ -711,6 +864,9 @@ impl Future for ReplyRoom<'_> {
 ///   (F156) and ordered pages (F166)
 /// * `rto` - The floor this connection holds until it carries an object operation, if it holds one
 /// * `congestion` - The congestion control it takes once it carries one, if one is named (F112)
+/// * `watch` - What a connection read and written in Critical's queue is held to, frame by frame: Critical bundles
+///   alone, and only while its principal holds `critical` somewhere
+///   ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
 #[allow(clippy::too_many_arguments)]
 async fn client_rx_relay<S: ShoalDatabase>(
     peer: Uuid,
@@ -729,6 +885,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
     scan_caps: u8,
     mut rto: Option<ClientRto>,
     mut congestion: Option<ObjectCongestion>,
+    mut watch: Option<CriticalWatch>,
 ) {
     // the bundles this connection is streaming, by their ids
     let mut inbound: Inbound<Assembling> = Inbound::new(lane.as_ref().map_or(0, |lane| lane.bound));
@@ -757,6 +914,34 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 break;
             }
         };
+        // a connection read in Critical's queue carries Critical bundles alone, and only while its principal holds
+        // `critical` somewhere: anything else ends it here, before a byte of the frame's body is read (item 538)
+        if let Some(watch) = &mut watch {
+            match watch.judge(&header) {
+                Ok(()) => {}
+                // a revoke since its principal was judged: its client opens an ordinary connection in its place
+                Err(CriticalEnd::Revoked) => {
+                    event!(
+                        Level::INFO,
+                        msg = "ended a connection opened for Critical bundles: its principal holds critical nowhere now",
+                        %peer,
+                        principal = watch.principal.as_deref().unwrap_or_default(),
+                    );
+                    break;
+                }
+                // a frame it never carries, as a frame that cannot be right ends any connection
+                Err(CriticalEnd::NotCritical(kind)) => {
+                    event!(
+                        Level::ERROR,
+                        msg = "a frame other than a Critical bundle on a connection opened for Critical bundles",
+                        %peer,
+                        ?kind,
+                        level = ?LatencyLevel::of_flags(header.flags),
+                    );
+                    break;
+                }
+            }
+        }
         // a cancel is read whatever this connection owes, since what it owes is what a cancel
         // can take back; only a connection granted cancels may send one, and anything else ends
         // the connection as a cancel always did
@@ -2998,7 +3183,8 @@ async fn server_handshake<S: ShoalDatabase>(
         Flags::NONE
     };
     // and a client that opened this connection for its Critical bundles is told this build reads that, its relays
-    // run in Critical's queue once its principal is judged one that may name Critical, after its proof (F174)
+    // run in Critical's queue once its principal is judged one that holds `critical` somewhere, after its proof (F174),
+    // for as long as it sends Critical bundles alone and its principal holds it (item 538)
     let wants_critical = raw.flags.contains(Flags::CRITICAL_CONNECTION);
     let levels = if wants_critical {
         levels.union(Flags::CRITICAL_CONNECTION)
@@ -3374,15 +3560,25 @@ async fn client_acceptor<S: ShoalDatabase>(
                 fd,
                 watched: granted_caps(hello.caps, scans) & crate::shared::protocol::scan::CLIENT_CAP_SCANS != 0,
             };
-            // whether its principal may name Critical at all, judged once here: only then does a message it names
-            // Critical wait in a shard's inbox as Critical, whichever connection of its client it came on
-            // ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
+            // whether its principal may have a connection read and written in Critical's queue, judged here with the
+            // count of the grants it was judged against, which its relay compares before each frame; whether each
+            // message it sends waits as Critical is judged where the shard drains it, against that message's own
+            // table or bucket ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
+            let seen = streams.critical.compiled.get();
             let may_critical = streams
                 .critical
                 .admits(principal.as_ref().map(|principal| principal.name.as_str()));
             // and a connection its client opened for Critical bundles, by such a principal, is read and written in
-            // Critical's queue for its whole life; any other in the acceptor's queue
+            // Critical's queue for as long as it carries Critical bundles alone and its principal holds `critical`
+            // somewhere; any other in the acceptor's queue
             let critical = wants_critical && may_critical;
+            let watch = critical.then(|| {
+                CriticalWatch::new(
+                    streams.critical.clone(),
+                    principal.as_ref().map(|principal| principal.name.clone()),
+                    seen,
+                )
+            });
             // break this stream up into a writer and a reader
             let (tcp_rx, tcp_tx) = stream.split();
             // create a channel for all of our shards to give data to send back to clients
@@ -3409,22 +3605,21 @@ async fn client_acceptor<S: ShoalDatabase>(
             // incidental
             //
             // its principal rides along, so the shard coordinating it holds every bundle it sends
-            // to the grants in force from the first one on
-            //
-            // and whether it may name Critical, which every shard orders the Critical messages it sends by (F174)
+            // to the grants in force from the first one on, and judges each message it names Critical by them as it
+            // drains it (item 538)
             let msg = ServerMsg::NewClient {
                 client,
                 client_tx,
                 principal: principal.as_ref().map(|principal| principal.name.clone()),
-                critical: may_critical,
             };
             if let Err(error) = comms.broadcast(&msg).await {
                 event!(Level::ERROR, msg = "failed to announce a client", %client, ?error);
                 return;
             }
             // the read relay's way into this shard, which keeps the lowest level what it sends waits at, for the
-            // connection's cancels and its end to wait behind (F174)
-            let relay_tx = inbox::RelayTx::new(node_local_tx, may_critical);
+            // connection's cancels and its end to wait behind (F174), a message naming Critical counted as Standard
+            // since the shard judges it only as it drains it (item 538)
+            let relay_tx = inbox::RelayTx::new(node_local_tx);
             // what the two relays need of this shard, the rest moved into their life whole
             let life_meter = meter.clone();
             let cancels = comms.cancels().clone();
@@ -3475,6 +3670,7 @@ async fn client_acceptor<S: ShoalDatabase>(
                         | crate::shared::protocol::scan::CLIENT_CAP_ORDERED_SCANS),
                     rto,
                     congestion,
+                    watch,
                 )
                 .await;
                 // stop writing to a client that is not reading, which drops the last half of the
@@ -3484,7 +3680,8 @@ async fn client_acceptor<S: ShoalDatabase>(
                 relay_tx.behind()
             };
             // a Critical connection's life runs in Critical's queue, so its bundles' way in waits behind no other
-            // connection's; any other runs on in the acceptor's
+            // connection's, until it sends anything else or its principal loses `critical` everywhere (item 538); any
+            // other runs on in the acceptor's
             let behind = if critical {
                 match glommio::spawn_local_into(life, streams.critical.queue) {
                     Ok(task) => task.await,
@@ -3693,6 +3890,10 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// A standalone node's from its `auth.grants`; a cluster node's from the map, rebuilt with
     /// every map it installs.
     authorizer: Rc<RefCell<Authorizer>>,
+    /// How many times this shard has compiled its grants since it started, bumped at each, which a connection read in
+    /// Critical's queue compares before each frame to judge its principal again when it moved
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
+    grants_compiled: Rc<Cell<u64>>,
     /// Which of this build's tables, by position, the cluster has not committed to its schema
     ///
     /// Empty on a standalone node and on a cluster whose committed schema is this build's whole:
@@ -3735,9 +3936,6 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// client's bundle, page or object operation was minted as it was drained, or the bound a client's cancel took
     /// then (Resolved #511)
     inbox: inbox::LeveledInbox<(u64, ServerMsg<D>)>,
-    /// The connections whose principal may name Critical, judged at each one's handshake: only a message one of these
-    /// names Critical waits in the inbox as Critical (F174)
-    critical_clients: HashSet<Uuid>,
     /// A map of storage systems and their loader channel
     loader_channels: HashMap<
         Loaders,
@@ -4141,6 +4339,7 @@ where
             #[cfg(feature = "loop-profile")]
             loop_profile: crate::server::loop_profile::LoopProfile::default(),
             authorizer: Rc::new(RefCell::new(authorizer)),
+            grants_compiled: Rc::new(Cell::new(0)),
             uncommitted,
             gathering: gather::Gathers::default(),
             next_attempt: 1,
@@ -4151,7 +4350,6 @@ where
             shard_local_tx,
             shard_local_rx,
             inbox: inbox::LeveledInbox::new(held),
-            critical_clients: HashSet::new(),
             loader_channels,
             flushed: Vec::with_capacity(1000),
             data_flushed: false,
@@ -4283,6 +4481,10 @@ where
             &map.admins,
             Positions::of::<D::ClientType>(),
         );
+        // and every connection read in Critical's queue judges its principal against them at its next frame, so one
+        // whose principal holds `critical` nowhere now is ended there
+        // ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
+        self.grants_compiled.set(self.grants_compiled.get().wrapping_add(1));
         // and refused a query of a table this build appends that the cluster has not committed,
         // which no group serves (F93); nothing is uncommitted before a placement records tables
         self.uncommitted = map.uncommitted(<D::ClientType as QuerySupport>::table_names());
@@ -4758,9 +4960,10 @@ where
                     stall_after: self.conf.scans.stall_after.duration(),
                     stalls: self.scan_stalls.clone(),
                     // and a connection opened for Critical bundles judged by this shard's grants, and run in
-                    // Critical's queue (F174)
+                    // Critical's queue while they hold it there (F174, item 538)
                     critical: CriticalGate {
                         authorizer: self.authorizer.clone(),
+                        compiled: self.grants_compiled.clone(),
                         queue: self.critical_priority,
                     },
                 },
@@ -4866,6 +5069,71 @@ where
         let principal = self.principals.get(&client)?;
         let access = self.authorizer.borrow().access(principal);
         (!access.is_everything()).then_some(access)
+    }
+
+    /// Whether a client's message that names Critical may wait as Critical in this shard's inbox
+    ///
+    /// Judged as the message is drained, against the grants as they stand then, by the table or bucket it names
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)):
+    ///
+    /// - a connection with no principal is held to nothing, on a node that asks no authentication or a connection that
+    ///   did not authenticate, and an admin holds everything;
+    /// - a bundle is admitted unread when its principal holds `critical` on every table the schema declares, and waits
+    ///   as Standard unread when it holds it on none; on some, the bundle is read to find each query's table, up to
+    ///   [`CRITICAL_JUDGED_BUNDLE_BYTES`], and one past it or unreadable waits as Standard;
+    /// - a scan's page by the table it reads, or a listing's bucket;
+    /// - an object operation by its bucket.
+    ///
+    /// One not admitted waits as Standard, and is refused by name when it is handled if what it names does not hold
+    /// `critical` then.
+    ///
+    /// # Arguments
+    ///
+    /// * `msg` - The message, one that names Critical
+    fn admits_critical(&self, msg: &ServerMsg<D>) -> bool
+    where
+        for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
+            CheckBytes<Strategy<Validator<ArchiveValidator<'b>, SharedValidator>, rkyv::rancor::Error>>,
+    {
+        // the connection it came on: only a client's bundle, page or object operation names Critical
+        let client = match msg {
+            ServerMsg::Client { peer, .. } => peer,
+            ServerMsg::ScanFrame { client, .. } | ServerMsg::Object { client, .. } => client,
+            _ => return false,
+        };
+        // judged by what its principal holds on what it names
+        self.critical_access(client, |access| match msg {
+            // a bundle, by every table it names
+            ServerMsg::Client { data, .. } => critical_bundle::<D>(access, data),
+            // a scan's page, by the table it reads or the bucket it lists
+            ServerMsg::ScanFrame { page, .. } => scan::page_holds_critical::<D>(access, page),
+            // an object operation, by its bucket
+            ServerMsg::Object { op, .. } => object_holds_critical::<D>(access, op),
+            _ => false,
+        })
+    }
+
+    /// Judge what a connection's principal holds now by a test of it, or admit a connection held to nothing
+    ///
+    /// The shard's compiled grants are borrowed for the test alone and let go of before anything awaits.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `judge` - What its principal's grants must pass, asked of neither a connection with no principal nor an admin
+    fn critical_access(&self, client: &Uuid, judge: impl FnOnce(&Access) -> bool) -> bool {
+        // nobody on this shard authenticated, which is every server requiring nothing
+        if self.principals.is_empty() {
+            return true;
+        }
+        // a connection that did not authenticate is held to nothing
+        let Some(principal) = self.principals.get(client) else {
+            return true;
+        };
+        // what its grants hold now, an admin's everything
+        let authorizer = self.authorizer.borrow();
+        let access = authorizer.held_by(principal);
+        access.is_everything() || judge(access)
     }
 
     /// Refuse every query of a bundle that names a table a bucket generated
@@ -5962,10 +6230,15 @@ where
             archived.queries.len(),
             base,
             // the level its answers are counted and timed at: the one it named, or a bundle's default (F180), Critical
-            // only where its principal may name it, as its placement judged it
-            // ([Resolved #529](../../../docs/src/appendix/resolved/level-figures-attributed.md))
+            // only where every table it names holds `critical` for its principal, judged on the archive just read
+            // ([Resolved #529](../../../docs/src/appendix/resolved/level-figures-attributed.md),
+            // [item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
             match LatencyLevel::or_default(latency, RequestKind::Queries) {
-                LatencyLevel::Critical if !self.critical_clients.contains(&peer) => LatencyLevel::Standard,
+                LatencyLevel::Critical
+                    if !self.critical_access(&peer, |access| bundle_holds_critical::<D>(access, archived)) =>
+                {
+                    LatencyLevel::Standard
+                }
                 level => level,
             },
         );
@@ -8228,24 +8501,21 @@ where
             .map_err(|error| ServerError::GlommioGeneric(format!("a level's task queue is gone: {error}")))
     }
 
-    /// Add a new client to this shard's client map, with who it is and whether it may name Critical
+    /// Add a new client to this shard's client map, with who it is
     ///
     /// # Arguments
     ///
     /// * `client` - The connection
     /// * `client_tx` - The channel its answers go to
-    /// * `principal` - Who it authenticated as, if it did
-    /// * `critical` - Whether its principal may name Critical, judged at its handshake (F174)
-    fn new_client(&mut self, client: Uuid, client_tx: AsyncSender<Reply>, principal: Option<String>, critical: bool) {
+    /// * `principal` - Who it authenticated as, if it did, which every message it names Critical is judged by as
+    ///   this shard drains it (item 538)
+    fn new_client(&mut self, client: Uuid, client_tx: AsyncSender<Reply>, principal: Option<String>) {
         match self.client_map.entry(client) {
-            // add this client to our client map, and who it is if it said, and whether it may name Critical
+            // add this client to our client map, and who it is if it said
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 vacant.insert(client_tx);
                 if let Some(principal) = principal {
                     self.principals.insert(client, principal);
-                }
-                if critical {
-                    self.critical_clients.insert(client);
                 }
             }
             // a v4 id minted twice names two connections, and a reply routed by it
@@ -8255,7 +8525,6 @@ where
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 occupied.remove();
                 self.principals.remove(&client);
-                self.critical_clients.remove(&client);
                 event!(
                     Level::ERROR,
                     msg = "a client id named two connections, and neither is answered",
@@ -8272,24 +8541,31 @@ where
     /// comes after its opening on the mesh, so nothing it sends is drained before it
     /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
     ///
+    /// A client's message that names Critical waits as Critical only where [`Shard::admits_critical`] admits it, against
+    /// its own table's or bucket's grant as the grants stand now
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+    ///
     /// # Arguments
     ///
     /// * `msg` - The message
-    fn hold(&mut self, msg: ServerMsg<D>) {
+    fn hold(&mut self, msg: ServerMsg<D>)
+    where
+        for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
+            CheckBytes<Strategy<Validator<ArchiveValidator<'b>, SharedValidator>, rkyv::rancor::Error>>,
+    {
         // a connection's opening is handled as it is drained, ahead of anything its connection sends
         if let ServerMsg::NewClient {
             client,
             client_tx,
             principal,
-            critical,
         } = msg
         {
-            self.new_client(client, client_tx, principal, critical);
+            self.new_client(client, client_tx, principal);
             return;
         }
-        // anything else waits at its level, Critical only from a connection whose principal may name it, beside the
-        // arrival it was stamped with as it was drained
-        let placement = msg.placement(|client| self.critical_clients.contains(client));
+        // anything else waits at its level, Critical only where its own table or bucket holds `critical` for its
+        // principal, beside the arrival it was stamped with as it was drained
+        let placement = msg.placement(|| self.admits_critical(&msg));
         let arrived = self.arrival(&msg);
         self.inbox.push((arrived, msg), placement);
     }
@@ -8336,7 +8612,11 @@ where
     /// # Errors
     ///
     /// This shard's mesh closed.
-    async fn next_message(&mut self) -> Result<(ServerMsg<D>, Option<inbox::Taken>, u64), ServerError> {
+    async fn next_message(&mut self) -> Result<(ServerMsg<D>, Option<inbox::Taken>, u64), ServerError>
+    where
+        for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
+            CheckBytes<Strategy<Validator<ArchiveValidator<'b>, SharedValidator>, rkyv::rancor::Error>>,
+    {
         loop {
             // with nothing held, wait for a message, and take one that came alone as it came, stamped as it is
             if self.inbox.is_empty() {
@@ -8397,9 +8677,8 @@ where
         let lane = ServerMsg::NewClient {
             client: self.meta_client.id,
             client_tx: self.meta_client.tx.clone(),
+            // the node's own lane holds nobody to the grants, and names no level
             principal: None,
-            // the node's own lane names no level
-            critical: false,
         };
         self.comms.broadcast(&lane).await?;
         if let Some(rx) = self.meta_client_rx.take() {
@@ -8602,8 +8881,7 @@ where
                     client,
                     client_tx,
                     principal,
-                    critical,
-                } => self.new_client(client, client_tx, principal, critical),
+                } => self.new_client(client, client_tx, principal),
                 // a client has gone away, so drop the channel every shard was holding for it
                 //
                 // without this every shard kept every connection's channel until the process
@@ -8611,7 +8889,6 @@ where
                 ServerMsg::ClientGone { client, .. } => {
                     self.client_map.remove(&client);
                     self.principals.remove(&client);
-                    self.critical_clients.remove(&client);
                     self.refused_clients.remove(&client);
                     self.subscribed.remove(&client);
                     // and the gathers it was waiting on, which nobody will read now
