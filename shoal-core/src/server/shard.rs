@@ -3965,6 +3965,11 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// Read once from `storage.flush_interval` so the loop compares two durations and parses
     /// nothing ([Resolved #36](../../../docs/src/appendix/resolved/staged-tail-deadline.md)).
     flush_interval: Duration,
+    /// How long this shard handles messages past its executor's last poll of its rings before it yields
+    ///
+    /// Read once from `storage.loop_poll_budget`; none yields at its queue's preempt timer alone
+    /// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md)).
+    loop_poll_budget: Option<Duration>,
     /// When this shard last wrote out every table's staged writes
     last_flush: std::time::Instant,
     /// Critical's task queue, above every other: a Critical connection's relays, and a Critical request's partition
@@ -4354,6 +4359,7 @@ where
             flushed: Vec::with_capacity(1000),
             data_flushed: false,
             flush_interval: conf.storage.flush_interval.duration(),
+            loop_poll_budget: conf.storage.loop_poll_budget_duration(),
             last_flush: std::time::Instant::now(),
             critical_priority,
             high_priority,
@@ -8788,8 +8794,14 @@ where
             // the executor's other tasks run once this loop's slice is spent, between two
             // messages: a burst of thousands of queued messages otherwise held every lane, group
             // and timer of this executor for the whole burst, and its peers judged it silent
-            // (item 284)
-            glommio::yield_if_needed().await;
+            // (item 284); and once its poll budget has passed since the executor last polled its rings,
+            // so a burst never holds its intent logs' writes and syncs, its relays or its timers past
+            // it: its queue's preempt timer is 100 ms, which in a burst each step of a write's log
+            // waited out ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+            match self.loop_poll_budget {
+                Some(budget) => glommio::yield_if_past(budget).await,
+                None => glommio::yield_if_needed().await,
+            }
             #[cfg(feature = "loop-profile")]
             self.loop_profile.mark("loop:yield", &mut profiled);
             // the second inbox's steps, while no message waits, or one ahead of a waiting message
@@ -8841,6 +8853,11 @@ where
             // the next message by level: what our mesh holds is drained into the inbox and the highest level's head
             // taken, or a lower level's once its bound is due; one that came alone is taken as it came (F174)
             let (msg, taken, arrived) = self.next_message().await?;
+            // a message taken at Critical has its staged writes written out after it, never batched behind
+            // the flush interval ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+            let critical = taken
+                .as_ref()
+                .is_some_and(|taken| matches!(taken.level, inbox::QueueLevel::Critical));
             // a message taken ahead of a higher level is timed, which spaces its level's next one
             let forced_at = taken
                 .filter(|taken| taken.forced)
@@ -9465,8 +9482,11 @@ where
             // writes that arrived together, or when a queue that never drains has kept them
             // waiting past their bound; the clock is only read while the queue is busy
             // ([Resolved #36](../../../docs/src/appendix/resolved/staged-tail-deadline.md))
-            // the queue is the mesh and what the loop drained from it alike (F174)
-            if (self.shard_local_rx.is_empty() && self.inbox.is_empty())
+            // the queue is the mesh and what the loop drained from it alike (F174); and after a message taken at
+            // Critical, whose write is never batched behind the interval
+            // ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+            if critical
+                || (self.shard_local_rx.is_empty() && self.inbox.is_empty())
                 || self.last_flush.elapsed() >= self.flush_interval
             {
                 self.tables.flush().await?;

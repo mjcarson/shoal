@@ -139,7 +139,11 @@ ring, which only an io poll reaps
 also ends its poll once its shard's last io poll is `scans.poll_budget` past. A disk
 completion lands on another ring (a Critical queue's read apart, since F181), so a task that yields in the medium queue, whose target is
 100 ms, lets nothing waiting on a sync run before that timer, and `yield_task_queue_now` runs the
-next active queue without polling the reactor at all. A merge in medium never yielded and held
+next active queue without polling the reactor at all. The shard's loop runs in the executor's default queue, at
+no target, so in a burst it gave way only at that queue's 100 ms timer, and every task it spawned waited for it, until
+[Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md): its turn now also ends its poll once
+`storage.loop_poll_budget` (100 µs) has passed since the last io poll, as a scan's step does, so a burst no longer
+holds its logs' writes and syncs, its relays or its timers for the timer's 100 ms. A merge in medium never yielded and held
 every write behind it for milliseconds a poll. Since O192 it runs in the merge queue, where its
 steps end each poll within its 500 µs target and an item
 ([Compaction](../storage/compaction.md#a-merge-gives-its-shard-up-between-items)). The merge queue

@@ -598,17 +598,17 @@ fn the_logs_completions_wait_at_system() {
     );
 }
 
-/// A Critical write's answer comes ahead of a held shard's queue of Standard gets on a standalone node (item 547,
-/// open; run by hand with `--ignored`)
+/// A Critical write's answer comes ahead of a held shard's queue of Standard gets on a standalone node
+/// ([Resolved #547](../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
 ///
 /// One shard held while two thousand Standard gets queue behind it, then a write at Critical. The write is handled at
-/// Critical, at about the eightieth message of four thousand, and committed; its answer waits for its log's write and
-/// sync, whose completion the loop takes at System since item 515. It is still answered last: the log's write is a
-/// task of the loop's own task queue, which runs only once the loop suspends, and the loop never suspends while a
-/// message waits, so the write is not even issued until the queue is empty. The same held with twenty thousand gets,
-/// its completion the 40,080th message of 40,080.
+/// Critical, written out after its message, and its answer waits for its log's write and sync, tasks of the shard's
+/// executor whose completion the loop takes at System since item 515. The loop lets them run once its poll budget has
+/// passed since the executor last polled its rings, so the write is answered ahead of nearly every get. Before item
+/// 547 the loop let them run only at its queue's preempt timer, 100 ms, which never fired before the queue was empty:
+/// the write was answered last, 2,000th of 2,001, and with twenty thousand gets its completion was the 40,080th
+/// message of 40,080.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "item 547: a write's log I/O waits until its shard's loop goes idle"]
 async fn a_critical_writes_answer_is_not_held_behind_the_standard_queue() -> Result<(), TestError> {
     // one shard, so every get waits in its one queue
     let temp_dir = utils::test_dir();
@@ -626,6 +626,70 @@ async fn a_critical_writes_answer_is_not_held_behind_the_standard_queue() -> Res
     eprintln!("the Critical write was answered {written} of {}", ranks.len());
     // ahead of nearly the whole queue
     assert!(written < QUEUED / 20, "the Critical write was answered {written} of {}", ranks.len());
+    pool.exit()?;
+    Ok(())
+}
+
+/// A write handled ahead of a held shard's burst is answered ahead of most of it, whatever its level (item 547)
+///
+/// One shard held, a write naming no level sent first and two thousand Standard gets behind it, all on one connection,
+/// so its answers come back in the order the loop gave them. The write's share is the first of the burst's shares the
+/// loop takes, and its log's write and sync are tasks of the shard's executor, which the loop lets run once its poll
+/// budget has passed since the executor last polled its rings: the write is answered while most of the gets still wait.
+/// Before item 547 the loop let them run only at its queue's preempt timer, 100 ms, and the write was answered last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writes_answer_is_not_held_behind_the_burst_it_came_before() -> Result<(), TestError> {
+    // one shard, so the write and every get wait in its one queue
+    let temp_dir = utils::test_dir();
+    let mut pool = ShoalPool::<LevelsDb>::start(utils::build_single_shard_config(&temp_dir))?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = one_connection(&addr, None, true).await?;
+    warm_rows(&client).await?;
+    // the shard held where it stands, so its queue grows behind it
+    pool.hold_shard(0, HOLD_MS)?;
+    let held = Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // the write first, ranked as its answer comes in
+    let answered = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+    {
+        let (client, answered) = (client.clone(), answered.clone());
+        tasks.spawn(async move {
+            let write = Warm { id: 7, body: body("written") }.into();
+            let (rank, outcome) = ranked_query(client, None, write, answered).await;
+            (Sent::Write, rank, outcome)
+        });
+    }
+    // relayed to the shard before any get
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // then every Standard get, each ranked as its answer comes in
+    for at in 0..QUEUED {
+        let (client, answered) = (client.clone(), answered.clone());
+        let key = at as u64 % ROWS;
+        tasks.spawn(async move {
+            let (rank, outcome) = ranked_query(client, None, Queued::Rows.get(key), answered).await;
+            (Sent::Queued, rank, outcome)
+        });
+    }
+    // every one of them relayed to the shard long before the hold ends
+    tokio::time::sleep_until((held + Duration::from_millis(HOLD_MS / 2)).into()).await;
+    assert!(
+        held.elapsed() < Duration::from_millis(HOLD_MS - 500),
+        "the queries were sent {:?} into a hold of {HOLD_MS} ms",
+        held.elapsed()
+    );
+    // every answer, with its rank
+    let mut ranks = Vec::with_capacity(QUEUED + 1);
+    while let Some(done) = tasks.join_next().await {
+        ranks.push(done.expect("a query's task panicked"));
+    }
+    for (sent, rank, outcome) in &ranks {
+        assert!(outcome.is_ok(), "the {sent:?} query ranked {rank} failed: {outcome:?}");
+    }
+    let (written, _) = rank_of(&ranks, Sent::Write);
+    eprintln!("the write sent ahead of the burst was answered {written} of {}", ranks.len());
+    // ahead of most of the burst
+    assert!(written < QUEUED / 2, "the write sent ahead of the burst was answered {written} of {}", ranks.len());
     pool.exit()?;
     Ok(())
 }

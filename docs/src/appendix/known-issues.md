@@ -977,27 +977,6 @@ what the rebuild did at the defaults. What is left beside a slowed rebuild, the 
 their p99 1.5 times, is still past W7's budget, and the failed device's own gets and the slowed rebuild are not told
 apart in it.
 
-### 547. A Critical write on a standalone node is answered after every message its loop had queued
-
-`shoal-core/src/server/tables/storage/fs.rs` (a commit's log write and sync, spawned with `glommio::spawn_local` in the
-shard loop's own task queue); `shoal-core/src/server/shard.rs` (`next_message`, which takes the next held message
-without suspending)
-
-**Medium, established by a test, and older than M40's levels.** Found by M40's review (2026-12-27) while fixing
-[item 515](resolved/waits-raised-to-their-waiters.md). One shard held while two thousand Standard gets queue, then a
-write at Critical: the write is handled at Critical, at about the eightieth message of four thousand, and committed,
-and its `DataFlushed` waits at System since item 515. It is still answered last, 2,000th of 2,001; with twenty thousand
-gets its completion was the 40,080th message of 40,080.
-
-**Cause, by tracing it.** The log's write and sync are a task spawned in the loop's own task queue, which glommio runs
-only when the loop's task suspends. The loop never suspends while a message is held: it takes the next one as soon as
-it has handled the last. So the write is not even issued until the queue is empty, whatever level the write or its
-completion waits at.
-
-**Fix direction:** run the log's write in a task queue of its own above the loop's, or have the loop yield after a
-message whose handling spawned log I/O. Either moves the loop's share and wants a lab A/B. The row
-`levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue` is its reproduction, ignored until then.
-
 ### 545. A forwarded bundle's answer waits at System on its origin shard, whatever level its client named
 
 `ServerMsg::placement` (`shoal-core/src/server/messages.rs`), which places every `ServerMsg::Peer` at System

@@ -356,8 +356,11 @@ At the bottom of every iteration of the shard loop:
 
 ```rust
 // write out every table's staged writes when our queue drains, or when a queue that never
-// drains has kept them waiting past their bound
-if self.shard_local_rx.is_empty() || self.last_flush.elapsed() >= self.flush_interval {
+// drains has kept them waiting past their bound, or after a message taken at Critical
+if critical
+    || (self.shard_local_rx.is_empty() && self.inbox.is_empty())
+    || self.last_flush.elapsed() >= self.flush_interval
+{
     self.tables.flush().await?;
     self.last_flush = std::time::Instant::now();
 }
@@ -388,6 +391,13 @@ empty~~ Under a load that never lets the queue empty, the partial buffer used to
 or a rotation, so the loop also flushes once `storage.flush_interval` (1 ms) has passed since it
 last did. That is still no timer, only one clock read per message on a busy queue
 ([Resolved #36](../appendix/resolved/staged-tail-deadline.md)).
+
+**A flush only spawns the write.** The write, its fdatasync and their `DataFlushed` are tasks of the shard's
+executor, which run once the loop yields. ~~In a burst that was its queue's preempt timer, 100 ms, so a write
+handled at the head of a held queue was answered after all of it.~~ Since
+[Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md) the loop's turn yields once
+`storage.loop_poll_budget` (100 µs) has passed since its executor last polled its rings, and a message the inbox took
+at Critical (`critical` above) has its staged writes written out after it.
 
 The completion path is asynchronous. `StreamWriter::write` spawns a detached task
 (`.../fs/stream.rs:189-194`) which, on completion, posts `ServerMsg::DataFlushed` back to the

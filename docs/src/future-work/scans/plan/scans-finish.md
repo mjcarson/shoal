@@ -142,11 +142,11 @@ nodes:
         status: met
   - id: "I547"
     title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
-    docs: ["../../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued"]
+    docs: ["../../../appendix/resolved/log-io-held-by-a-burst.md"]
     description:
       why: "A write's log I/O is a task in the shard loop's own queue, which glommio runs only when the loop suspends, and the loop never suspends while a message is held, so a Critical write is answered last."
-      what: "A write's log I/O is issued as soon as it is spawned, and a Critical write beside a Standard backlog is answered ahead of it."
-      details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page is known-issues.md's item 547, in m40-review's commit."
+      what: "The shard loop polls its rings once `storage.loop_poll_budget` (100 µs) has passed since its last poll, so a write's log I/O runs within the budget, and a message taken at Critical is written out after it: a Critical write beside a Standard backlog is answered ahead of it."
+      details: "Filed 2026-12-27 by M40's review. Older than M40, reproduced by the ignored row `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`: the write was handled at about the eightieth message of four thousand and answered last. Either fix moves the loop's share and wants a lab A/B. Its page was known-issues.md's item 547, in m40-review's commit. Fixed 2026-12-29 (Resolved #547, docs/src/appendix/resolved/log-io-held-by-a-burst.md), as decided with the user that day: the loop's turn yields through glommio's `yield_if_past` at a budget, a conf key with null for the timer alone, and the lab A/B taken now with one build and two confs. The loop runs in the executor's default queue (NotImportant, a 100 ms preempt timer), so every step of a write's chain (its write task, submission, completion, fdatasync, DataFlushed, relay) waited a timer. Reproduced at e569b967: the Critical write and a write sent ahead of the burst were each answered 2,000th of 2,001. Europa's sweep (8 rounds, three arms) found 100, 250 and 500 µs each within noise of null, and 100 µs is the default."
     acceptance:
       - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
   - id: "I540"

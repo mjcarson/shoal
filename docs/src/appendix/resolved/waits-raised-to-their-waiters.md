@@ -84,9 +84,11 @@ the Bulk get was never answered over the memory budget
 
 - A Critical get parked on a Bulk read still waits for the read's own I/O at Bulk's priority
   ([F176](../../features/latency-levels-io-priority.md)).
-- A Critical write's answer on a standalone node still comes last behind a held queue of Standard gets: its log's
-  write is a task the loop runs only once it suspends, filed as [item 547](../known-issues.md). Its row,
-  `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`, is ignored until then.
+- ~~A Critical write's answer on a standalone node still comes last behind a held queue of Standard gets: its log's
+  write is a task the loop runs only once it suspends, filed as item 547. Its row,
+  `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue`, is ignored until then.~~ Fixed by
+  [Resolved #547](log-io-held-by-a-burst.md): the loop polls its rings within `storage.loop_poll_budget`, and the
+  row runs.
 
 ## Tests
 

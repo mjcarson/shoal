@@ -278,6 +278,10 @@ where
                 }
             }
         }
+        // a loop poll budget of nothing refused by name before anything starts (Resolved #547)
+        conf.storage
+            .check()
+            .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
         // a scan's settings a node can serve by, a pace key that moved under levels.bulk among them,
         // refused by name before anything starts (F116, F175)
         conf.scans

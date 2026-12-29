@@ -187,8 +187,11 @@ Three choices were made with the user on 2026-12-25:
   Standard** unread.
 - **A forward's answers come back to its origin as peer frames, at System**, whatever level its client named
   ([item 545](../appendix/known-issues.md)).
-- **A Critical write on a standalone node is answered after its loop's queue** ([item 547](../appendix/known-issues.md)):
-  its log's write is a task the loop runs only once it suspends, which it never does while a message is held.
+- ~~**A Critical write on a standalone node is answered after its loop's queue** (item 547):
+  its log's write is a task the loop runs only once it suspends, which it never does while a message is held.~~ Since
+  [Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md) the loop's turn polls its rings once
+  `storage.loop_poll_budget` (100 µs) has passed since the last poll, and a message taken at Critical is written
+  out after it: a Critical write is answered ahead of a held burst.
 - ~~**`Internal` waits as Standard,** and an object operation's tasks are m40-objects'.~~ Since [F179](latency-levels-in-the-object-store.md) an
   `Internal` bundle carries its object operation's level and waits at it, and the operation's task is spawned into its
   level's queue. A background driver's bundles still go at Standard.

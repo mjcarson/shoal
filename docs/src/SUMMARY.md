@@ -852,6 +852,7 @@
   - [538. Critical judged by what a message names](appendix/resolved/critical-judged-by-table.md)
   - [540. A grant naming a privilege its wire holds out refused](appendix/resolved/grants-refused-below-their-wire.md)
   - [541. A root's media read through its mount, or warned of](appendix/resolved/root-media-unread.md)
+  - [547. A write's log I/O polled within the loop's budget](appendix/resolved/log-io-held-by-a-burst.md)
   - [548. A scrub of a pool with nothing placed served at once](appendix/resolved/empty-pool-scrub-served.md)
   - [549. A device's gate kept by its drive](appendix/resolved/device-gate-by-drive.md)
   - [550. A std receive the kanal guard read as kept](appendix/resolved/discarded-std-receive-read-as-kept.md)

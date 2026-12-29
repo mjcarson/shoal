@@ -1429,6 +1429,15 @@ fn default_flush_interval() -> DurationSpec {
     DurationSpec::from(std::time::Duration::from_millis(1))
 }
 
+/// How long a shard whose queue never drains handles messages before it polls its rings, unless set
+/// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+pub const DEFAULT_LOOP_POLL_BUDGET: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Help serde default how long a shard whose queue never drains handles messages before it polls its rings
+fn default_loop_poll_budget() -> Option<DurationSpec> {
+    Some(DurationSpec::from(DEFAULT_LOOP_POLL_BUDGET))
+}
+
 /// The storage settings for Shoal
 ///
 /// Unknown keys are refused, as a resource setting's are: a misspelled `devices` would otherwise
@@ -1452,6 +1461,18 @@ pub struct Storage {
     /// writes them out after every message, which gives the batching up.
     #[serde(default = "default_flush_interval")]
     pub flush_interval: DurationSpec,
+    /// How long a shard whose queue never drains handles messages before it polls its rings
+    ///
+    /// A shard's loop takes its next message without suspending while one is held, and the tasks it
+    /// hands work to run only once it yields: its intent logs' writes and syncs, which a standalone
+    /// write's answer waits on, its connections' relays and its timers. Its own queue's preempt timer is
+    /// 100 ms, so in a burst each step of a write's log waited that long, and a Critical write was
+    /// answered after every message the loop held. Once this long has passed since the executor last
+    /// polled its rings the loop yields between two messages, and the rings are polled before any queue
+    /// runs again; [`DEFAULT_LOOP_POLL_BUDGET`] unless set, `null` for the preempt timer alone
+    /// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md)).
+    #[serde(default = "default_loop_poll_budget")]
+    pub loop_poll_budget: Option<DurationSpec>,
     /// The storage pools this deployment defines, by name
     ///
     /// Cluster policy: read from the bootstrapping node's file and committed by the control group,
@@ -1678,6 +1699,7 @@ impl Default for Storage {
             default: DefaultStorageSettings::default(),
             tables: HashMap::default(),
             flush_interval: default_flush_interval(),
+            loop_poll_budget: default_loop_poll_budget(),
             pools: BTreeMap::new(),
             buckets: BTreeMap::new(),
             devices: Vec::new(),
@@ -1695,6 +1717,44 @@ impl Storage {
     pub fn flush_interval(mut self, interval: std::time::Duration) -> Self {
         self.flush_interval = DurationSpec::from(interval);
         self
+    }
+
+    /// Set how long a shard whose queue never drains handles messages before it polls its rings, or none
+    /// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget, or `None` for the loop's queue's preempt timer alone
+    #[must_use]
+    pub fn loop_poll_budget(mut self, budget: Option<std::time::Duration>) -> Self {
+        self.loop_poll_budget = budget.map(DurationSpec::from);
+        self
+    }
+
+    /// How long a shard whose queue never drains handles messages before it polls its rings, if it
+    /// keeps a clock of its own ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+    #[must_use]
+    pub fn loop_poll_budget_duration(&self) -> Option<std::time::Duration> {
+        // the written form unwrapped
+        self.loop_poll_budget.map(|budget| budget.0)
+    }
+
+    /// Refuse a storage setting no node can serve by
+    ///
+    /// # Errors
+    ///
+    /// When the loop's poll budget is nothing, which would poll a shard's rings between every two messages.
+    pub fn check(&self) -> Result<(), String> {
+        // a budget of nothing polls the rings after every message; null is how to say the loop yields at its
+        // queue's timer alone (Resolved #547)
+        if self.loop_poll_budget.is_some_and(|budget| budget.0.is_zero()) {
+            return Err(
+                "storage.loop_poll_budget is 0us, which would poll a shard's rings between every two messages; set \
+                 it above nothing, 100us unless set, or null for a shard's loop yielding at its queue's timer alone"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Set the default storage settings
@@ -3576,6 +3636,36 @@ mod tests {
             .hold(std::time::Duration::from_secs(1))
             .check()
             .expect("a hold of a second");
+    }
+
+    /// A shard's loop polls its rings 100 µs past its last poll unless named, a budget reads as a duration and
+    /// `null` as none, and a budget of nothing is refused by name
+    /// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+    #[test]
+    fn a_loop_poll_budget_is_read_and_zero_refused() {
+        // unnamed: 100 µs, served by
+        let defaults = super::Storage::default();
+        assert_eq!(defaults.loop_poll_budget_duration(), Some(super::DEFAULT_LOOP_POLL_BUDGET));
+        assert_eq!(super::DEFAULT_LOOP_POLL_BUDGET, std::time::Duration::from_micros(100));
+        defaults.check().expect("the defaults are served by");
+        // absent from a file, the default
+        let absent: super::Storage = serde_yaml::from_str("flush_interval: 1ms\n").expect("a storage block parses");
+        assert_eq!(absent.loop_poll_budget_duration(), Some(super::DEFAULT_LOOP_POLL_BUDGET));
+        // named, in microseconds, and written back as it was read
+        let parsed: super::Storage = serde_yaml::from_str("loop_poll_budget: 250us\n").expect("a budget parses");
+        assert_eq!(parsed.loop_poll_budget_duration(), Some(std::time::Duration::from_micros(250)));
+        let written = serde_yaml::to_string(&parsed).expect("a budget is written");
+        assert!(written.contains("loop_poll_budget: 250us"), "{written}");
+        // null for the timer alone, served by
+        let none: super::Storage = serde_yaml::from_str("loop_poll_budget: null\n").expect("none parses");
+        assert_eq!(none.loop_poll_budget_duration(), None);
+        none.check().expect("no budget is served by");
+        // a budget of nothing refused by check, by name
+        let refused = super::Storage::default()
+            .loop_poll_budget(Some(std::time::Duration::ZERO))
+            .check()
+            .expect_err("a budget of nothing was taken");
+        assert!(refused.contains("storage.loop_poll_budget") && !refused.contains("  "), "{refused}");
     }
 
     /// A scan's poll ends 40 µs past its shard's last io poll unless named, a budget reads as a

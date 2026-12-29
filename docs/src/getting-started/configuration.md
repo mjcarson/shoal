@@ -125,6 +125,7 @@ storage:
         filter_bits: 10              # bits a key of each run's filter; 0 keeps none
         merge_ratio: 4               # how much larger a run is than the one above before they merge
   flush_interval: 1ms                # longest a busy shard leaves a staged write unwritten
+  loop_poll_budget: 100us            # longest a busy shard's loop runs past its last poll of its rings; null for its timer
   tables:                            # per-table overrides, keyed by table name
     movies:
       FS:
@@ -600,6 +601,15 @@ waits at most about this long before it is submitted. It defaults to `1ms` and t
 gives up the batching. Before it existed, that wait was unbounded
 ([Resolved #36](../appendix/resolved/staged-tail-deadline.md)). It applies to a standalone
 node's intent logs; a cluster node's WAL has a writer of its own.
+
+`loop_poll_budget` sits beside it, and is the shard's too. A shard's loop takes its next message without
+suspending while one is held, and what it hands work to runs only once it yields: its intent logs' writes and
+syncs, its connections' relays and its timers. Once this long has passed since its executor last polled its rings,
+the loop yields between two messages and the rings are polled before any queue runs again. It defaults to
+`100us`, and `null` leaves the loop to its queue's preempt timer, 100 ms, which in a burst held a write's answer
+until the queue was empty. `0us` is refused by name. A message taken at Critical also has its staged writes written
+out after it, whatever `flush_interval` says
+([Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md)).
 
 `buffer_size` is a *floor*, and `max_buffer_size` is the ceiling above it. At startup the floor is
 rounded up to at least one block of the backing device's direct IO alignment, because every write to

@@ -599,7 +599,11 @@ go through `shoal`.**
   leader's cores, links and answers until its lease lapsed. A member's unanswered requests are its
   silence only while it sends nothing (`member_quiet_for`, by member). **A shard's loop never awaits a
   core**: its groups' cores are probed at most once a second on a task of its own, which posts the dead
-  back (`ServerMsg::CoresProbed`, Resolved #352)
+  back (`ServerMsg::CoresProbed`, Resolved #352). **The loop's turn polls its rings once `storage.loop_poll_budget`
+  (100 µs) has passed since its executor's last poll** (`glommio::yield_if_past`, Resolved #547): its queue is the
+  default, at no goal, so `yield_if_needed` alone gives way at a 100 ms timer, and in a burst every task it spawned
+  (a write's DMA write and fdatasync, a relay, a timer) waited that long a step. Never leave a busy loop's yield to the
+  timer alone, and never take a budget of nothing
 - Since [O192](docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
   **every table's compactor runs in its shard's merge queue** (`MergePriority:{shard}`, medium's 500 shares,
   `steps::MERGE_GOAL` of 500 µs, the write queue's own, which cost a saturated shard none of its inserts where 100 µs

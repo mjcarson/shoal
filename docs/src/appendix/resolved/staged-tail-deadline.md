@@ -111,7 +111,10 @@ would show, if there is one, and the capture is owed on the benchmark host. Addi
 
 ## Still open
 
-Nothing of this item.
+~~Nothing of this item.~~ A staged write written out within the bound was still only spawned: its DMA write and
+fdatasync ran once the loop yielded, which in a burst was its queue's 100 ms preempt timer. Since
+[Resolved #547](log-io-held-by-a-burst.md) the loop polls its rings once `storage.loop_poll_budget` has passed, and a
+message taken at Critical is written out after it.
 
 ## Tests
 
