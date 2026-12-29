@@ -55,11 +55,13 @@ Three things W43 had not seen changed its wire design, each decided with the use
   `all` and `critical` together are written `[all, critical]`. `Privileges::admits(level)` says whether a set holds
   what a level needs.
 - **Wire 30** (`LEVELS_WIRE_VERSION`). No grant naming `critical` commits below it:
-  - the proposer takes `critical` out of a grant that names something else, and refuses a grant of nothing else
-    `WireVersion` by name;
+  - ~~the proposer takes `critical` out of a grant that names something else, and refuses a grant of nothing else
+    `WireVersion` by name;~~ the proposer refuses a grant or a revoke naming `critical` `WireVersion` by name,
+    whatever stands beside it, and commits nothing (`Privileges::committed_at`, since
+    [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md));
   - every replica refuses one at apply, from committed state alone;
-  - a bootstrap's seeded grants are held to what a grant is below every wire version
-    (`Privileges::held_below(0)`, `scan` and `critical` out).
+  - a bootstrap's seeded grants are held to ~~what a grant is~~ below every wire version
+    (`Privileges::held_below(0)`, `scan` and `critical` out), each grant changed warned of by name.
 
   `shoaladm`'s bootstrap and `upgrade --activate` grant the inventory's grants again once their versions are
   activated, as far as the activated wire allows (`grant_seeded_scans`). A standalone node grants `critical` from its
@@ -91,7 +93,9 @@ Three things W43 had not seen changed its wire design, each decided with the use
   resolved default, so a serving node resolves by the request's kind, and a change of a default moves no wire.
 - **Refused, never lowered.** A client misconfigured to ask for Critical finds out at once (Q63).
 - **`critical` held out at a bootstrap with `scan`**, through one table of what each wire version allows
-  (`held_below`), so a third privilege gated later is one line.
+  (`held_below`, since [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) read from
+  `Privileges::GATED`), so a third privilege gated later is one line. A grant or a revoke naming it below wire 30 is
+  refused whole since Resolved #540, as a request is.
 - **`.latency(..)`**, decided with the user: a scan builder's `.level(..)` was its read level, and a second meaning
   of the word on the same builder would be read wrong.
 
@@ -125,8 +129,10 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
 - **Standard on a whole scan, a listing or an aggregate takes no grant**, though each one's default is Bulk and Standard
   escapes every Bulk limit ([item 537](../appendix/known-issues.md), its question Q67).
-- **Below wire 30 a grant naming `critical` beside another privilege commits the rest** and answers `Applied`, saying
-  nothing of what it held out ([item 540](../appendix/known-issues.md)).
+- ~~**Below wire 30 a grant naming `critical` beside another privilege commits the rest** and answers `Applied`, saying
+  nothing of what it held out ([item 540](../appendix/known-issues.md)).~~ Since
+  [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) it is refused `WireVersion` whole, naming
+  the version `critical` waits on, and commits nothing.
 - ~~**A listing through a handle at a level lists at its default.**~~ An object handle's level reaches its listing since
   [Resolved #532](../appendix/resolved/m40-review-edges.md), and SHQL's completion offers `AT` once (#533).
 
@@ -137,7 +143,9 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - **Their decoders refuse every header flag but the level's** (and `STREAMED` on an operation), so a new flag there needs
   the hello's gate too.
 - **`READS_LATENCY_LEVELS` means something on `Hello` and `HelloAck` alone**; on any other frame bit 9 is a level's.
-- **No grant naming `critical` commits below wire 30**, at the proposer, at every replica and at a bootstrap.
+- **No grant naming `critical` commits below wire 30**, at the proposer, at every replica and at a bootstrap. The
+  proposer refuses a grant or a revoke naming it there whole, never lowered to the rest, and so passes nothing the
+  apply refuses ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)).
 - **`all` never includes `critical`**, and a level never widens a grant: a Critical request is judged beside its work's
   grant, never in place of it.
 - **The level is no part of a scan's identity nor its token.**
@@ -163,6 +171,7 @@ lab A/B. M40's later steps, which honour the level, take theirs.
 | `a_levels_bits_read_back_and_leave_every_other_flag`, `each_kind_takes_its_default_and_a_named_level_wins`, `a_level_parses_from_its_name_and_nothing_else_does` | `shoal-proto/src/shared/levels.rs` | The codec, the defaults or the names move |
 | `all_never_includes_critical` | `shoal-proto/src/shared/grants.rs` | `all` holds `critical`, or `critical` is not written, parsed or round tripped |
 | `each_privilege_is_held_out_until_its_wire_version` | `shoal-proto/src/shared/grants.rs` | A bootstrap commits `scan` or `critical` before its wire version |
+| `a_grant_naming_a_privilege_its_wire_holds_out_is_refused_whole` | `shoal-proto/src/shared/grants.rs` | A grant naming `critical` below wire 30 is lowered to the rest rather than refused, or the refusal does not name it and its version ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)) |
 | `a_statement_names_its_latency_level_with_at` | `shoal-proto/src/shared/queries/parser/tests.rs` | SHQL's `AT` does not parse, parses a field named `at`, refuses at the wrong word, or a refusal after it points into the statement alone |
 | `an_at_expects_a_level_and_then_the_query` | `shoal-proto/src/shared/queries/parser/complete/tests.rs` | Completion offers no level after `AT`, or loses the query after it |
 | `a_critical_grant_is_refused_at_apply_below_its_wire_version` | `shoal-core/src/server/control/types.rs` | A replica applies a grant naming `critical` below wire 30, or `all` is refused there |
@@ -170,7 +179,7 @@ lab A/B. M40's later steps, which honour the level, take theirs.
 | `a_critical_request_without_its_grant_is_refused` | `shoal/tests/authorization.rs` | A get or a write at Critical without `critical` is answered, or one with it is refused, or Standard and Bulk need a grant |
 | `a_critical_scan_needs_its_grant` | `shoal/tests/scans.rs` | A scan's page at Critical is answered without `critical`, or the level never reaches the node |
 | `a_critical_object_or_listing_needs_its_grant` | `shoal/tests/listings.rs` | An object's operation or a listing at Critical is answered without `critical` on the bucket, or the hello flag never lets a level through |
-| `critical_is_grantable_only_after_activation` | `shoal/tests/cluster_fixture.rs` | A cluster commits `critical` before wire 30, or not as asked after |
+| `critical_is_grantable_only_after_activation` | `shoal/tests/cluster_fixture.rs` | A cluster commits `critical` before wire 30, a grant or a revoke naming it beside another privilege there commits the rest ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)), or it is not committed as asked after |
 | `a_node_before_levels_runs_a_named_one_at_its_default` | `shoal/tests/cluster_fixture.rs` (with `SHOAL_PREVIOUS_TEST_BINARY`) | A cluster built before levels refuses a bundle at Critical, or ends the connection of a page or an operation this build named a level on |
 
 `a_node_before_levels_runs_a_named_one_at_its_default` was run against a `cluster_fixture` built at `22eb36f6`, the

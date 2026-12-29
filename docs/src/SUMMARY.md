@@ -850,6 +850,7 @@
   - [530. Seeded grants made where they are owed](appendix/resolved/seeded-grants-on-crossing.md)
   - [531. A bundle's connections in node order](appendix/resolved/critical-checkout-in-order.md)
   - [538. Critical judged by what a message names](appendix/resolved/critical-judged-by-table.md)
+  - [540. A grant naming a privilege its wire holds out refused](appendix/resolved/grants-refused-below-their-wire.md)
   - [548. A scrub of a pool with nothing placed served at once](appendix/resolved/empty-pool-scrub-served.md)
   - [549. A device's gate kept by its drive](appendix/resolved/device-gate-by-drive.md)
   - [550. A std receive the kanal guard read as kept](appendix/resolved/discarded-std-receive-read-as-kept.md)

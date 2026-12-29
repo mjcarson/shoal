@@ -27,9 +27,12 @@ committed with the cluster's first state as written, never through the grant pat
 - **A page on a cluster below the version is refused `WireVersion` by name** (`judge_scan`), naming the version and
   what the cluster has activated. Past it a page is still refused in this step: the copies, floors and barriers a
   cluster's page is held to are the next step's ([F152](../future-work/scans/whats-left-todo.md#finishing-m25)).
-- **`scan` is grantable once the version is activated**, and only then. The control leader holds `scan` out of a
+- **`scan` is grantable once the version is activated**, and only then. ~~The control leader holds `scan` out of a
   grant or a revoke below it, committing `all` as reading and writing, and refuses a grant of `scan` alone
-  `WireVersion` by name; from it every privilege is committed as asked, `all` as itself. Every replica judges a
+  `WireVersion` by name;~~ Since [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) the control
+  leader refuses a grant or a revoke naming `scan` below it `WireVersion` by name, whatever stands beside it, and
+  commits nothing; `all` is still committed as reading and writing, since its `scan` is not named. From it every
+  privilege is committed as asked, `all` as itself. Every replica judges a
   committed grant again the same way at apply (`change_grants`), from the activated version alone, so a grant naming
   `scan` is refused there below it whoever proposed it.
 - **A bootstrap's seeded grants are held to the same rule** (`seeded_grants`, `server/control/plane.rs`): `scan` is
@@ -52,9 +55,14 @@ stall watch and its read relay each read them; judging the version three times c
 answers across an activation. The activated version is read from the shard's map, which every query already judges
 a wire by.
 
-**Held out, not refused, below the version.** A grant of `[read, scan]` before the activation commits its read,
+~~**Held out, not refused, below the version.** A grant of `[read, scan]` before the activation commits its read,
 as F140 had it, and only a grant that would commit nothing is refused. An operator who grants a table before
-activating loses nothing the cluster could hold, and is told what it held out.
+activating loses nothing the cluster could hold, and is told what it held out.~~ The operator was never told: the
+answer was `Applied`, and nothing logged it ([item 540](../appendix/resolved/grants-refused-below-their-wire.md)).
+
+**Refused, never lowered, below the version** (since Resolved #540, decided with the user on 2026-12-29). A grant naming
+`scan` below 18 is refused whole, naming the version it waits on, as Q63 refuses a request. `all` is the exception,
+committed as reading and writing as it always was, since its `scan` comes from `all` and is not named.
 
 **The seed held out at the proposer, the grant judged again at apply.** The bootstrap's policy is proposed by the
 one node that bootstraps, before any member could be of another build; a grant is proposed by whichever node leads,
@@ -99,7 +107,7 @@ compare one byte. A cluster node reads its links' speeds once at its start, as a
 
 | Test | What breaks if the feature is reverted |
 | --- | --- |
-| `scan_is_grantable_only_after_activation` (`cluster_fixture.rs`) | A cluster commits `scan` below its wire version, or never after it; `all` is committed as reading and writing past it |
+| `scan_is_grantable_only_after_activation` (`cluster_fixture.rs`) | A cluster commits `scan` below its wire version, or a grant naming it beside `read` there commits the rest ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)); `all` is not committed as reading and writing below it, nor as itself past it, or `scan` is never committed after it |
 | `a_scan_grant_is_refused_at_apply_below_its_wire_version` (`shoal-core`'s `control::types`) | A replica applies a grant naming `scan` below the version |
 | `a_bootstraps_seeded_grants_hold_no_scan_before_activation` (`cluster_fixture.rs`) | A bootstrap commits a seeded `scan` below the version ([Resolved #404](../appendix/resolved/seeded-scan-grants.md)) |
 | `scan_held_out_of_a_catalog_names_every_grant_it_changed` (`shoal-proto`'s `shared::grants`) | The seed loses a privilege other than `scan`, or the deploy tool is not told what to grant again |

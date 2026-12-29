@@ -149,13 +149,15 @@ nodes:
       - integration: { text: "A Critical write's answer is not held behind the Standard queue, by the levels row un-ignored", test: "shoal/tests/levels.rs::a_critical_writes_answer_is_not_held_behind_the_standard_queue" }
   - id: "I540"
     title: "Item 540: below wire 30 a grant naming `critical` beside another privilege drops it in silence"
-    docs: ["../../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence"]
+    status: done
+    docs: ["../../../appendix/resolved/grants-refused-below-their-wire.md"]
     description:
       why: "Below wire 30 a grant of `read` and `critical` commits `read` and answers `Applied`, never saying `critical` was held out, and no later activation grants it."
-      what: "A grant naming a privilege its wire does not take yet is refused, or its reply names what was held out."
-      details: "Filed 2026-12-27 by M40's review. As F151's `scan` was; F173 documents the holding out but not that the operator is never told. Its page is known-issues.md's item 540, in m40-review's commit."
+      what: "A grant or revoke naming `critical` below wire 30, or `scan` below 18, beside anything else is refused `WireVersion` by name and commits nothing; `all` below 18 is still committed as reading and writing."
+      details: "Filed 2026-12-27 by M40's review. As F151's `scan` was; F173 documents the holding out but not that the operator is never told. Its page was known-issues.md's item 540, in m40-review's commit. Fixed 2026-12-29 (Resolved #540, docs/src/appendix/resolved/grants-refused-below-their-wire.md), as decided with the user that day: refuse both. The proposer judges a grant's or revoke's privileges by `Privileges::committed_at`: one naming `critical` below wire 30 or `scan` below 18 is refused `WireVersion` whole, naming each privilege held out and the version it waits on, and commits nothing, while `all` below 18 still commits reading and writing. `Privileges::GATED` is the one table `held_below` and the refusal's text read; the apply's checks are unchanged. Reproduced at 36721c6b with the two fixture rows rewritten: each row's first grant naming the held privilege was answered Applied. A bootstrap's seeds keep their warned hold-out, out of scope. The workspace run (2026-12-29, its diff over 36721c6b, in /optane/shoal-target, every tmdb node held together for the tests alone, 04:33:36 to 05:22:10, no Expiry plan added) failed 1 of 4,098: item 501's a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired, which failed alone after three times in three; its new and rewritten rows passed."
     acceptance:
-      - unit: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out"
+      - unit: { text: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out", test: "shoal-proto/src/shared/grants.rs::tests::a_grant_naming_a_privilege_its_wire_holds_out_is_refused_whole" }
+        status: met
   - id: "I509"
     title: "Item 509: LatencyLevel::from_byte reads a byte past the three levels as a level, where its doc says none"
     status: done

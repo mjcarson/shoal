@@ -5877,12 +5877,14 @@ async fn ask_once(
 }
 
 /// A cluster commits no `scan` before its scans' wire version is activated, and every privilege as
-/// asked once it is ([F151](../../docs/src/features/scan-wire-version.md))
+/// asked once it is ([F151](../../docs/src/features/scan-wire-version.md),
+/// [Resolved #540](../../docs/src/appendix/resolved/grants-refused-below-their-wire.md))
 ///
-/// One node requiring authentication. Below the version alice's grant of read and scan is committed
-/// as read, her grant of every privilege as reading and writing, and a grant of scan alone refused
-/// `WireVersion` by name, so a member built before scans never reads the name. Once the version is
-/// activated a grant of scan is committed as it was asked, and a grant of `all` as itself.
+/// One node requiring authentication. Below the version a grant naming scan, beside read or alone, is
+/// refused `WireVersion` by name and commits nothing, so a member built before scans never reads the
+/// name and the operator is told; a grant of every privilege is committed as reading and writing, since
+/// its scan comes from `all` and is not named. Once the version is activated a grant of scan is
+/// committed as it was asked, and a grant of `all` as itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_is_grantable_only_after_activation() -> Result<(), FixtureError> {
     use shoal::server::AdminKind;
@@ -5906,21 +5908,26 @@ async fn scan_is_grantable_only_after_activation() -> Result<(), FixtureError> {
         name: name.to_string(),
         privileges,
     };
-    // below the scans' wire version scan is held out of every grant that names something else
-    ask_applied(&alice, &mut cluster, grant("Note", Privileges::READ.union(Privileges::SCAN))).await?;
+    // below the scans' wire version a grant naming scan is refused by name, whatever stands beside it
+    for (name, privileges) in [
+        ("Note", Privileges::READ.union(Privileges::SCAN)),
+        ("Entry", Privileges::SCAN),
+    ] {
+        let refused = ask_once(&alice, &mut cluster, grant(name, privileges)).await?;
+        let error = refused.outcome.as_ref().expect_err("scan was granted below its wire version");
+        assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+        assert!(error.msg.contains("scan"), "{}", error.msg);
+    }
+    // while a grant of every privilege is committed as reading and writing, its scan never named
     ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL)).await?;
     let below = read_grants(&alice).await;
-    assert_eq!(below["bob"]["tables"]["Note"], serde_json::json!(["read"]), "{below}");
     assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["read", "write"]), "{below}");
-    // and a grant of scan alone is refused by name, committing nothing
-    let refused = ask_once(&alice, &mut cluster, grant("Entry", Privileges::SCAN)).await?;
-    let error = refused.outcome.as_ref().expect_err("scan alone was granted below its wire version");
-    assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
-    assert!(error.msg.contains("scan"), "{}", error.msg);
-    assert!(read_grants(&alice).await["bob"]["tables"].get("Entry").is_none());
+    // and neither refused grant committed anything
+    assert!(below["bob"]["tables"].get("Note").is_none(), "{below}");
+    assert!(below["bob"]["tables"].get("Entry").is_none(), "{below}");
     // once it is activated, every privilege is committed as asked
     activate_newest(&mut cluster)?;
-    ask_applied(&alice, &mut cluster, grant("Note", Privileges::SCAN)).await?;
+    ask_applied(&alice, &mut cluster, grant("Note", Privileges::READ.union(Privileges::SCAN))).await?;
     ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL)).await?;
     ask_applied(&alice, &mut cluster, grant("Entry", Privileges::SCAN)).await?;
     let past = read_grants(&alice).await;
@@ -5931,11 +5938,13 @@ async fn scan_is_grantable_only_after_activation() -> Result<(), FixtureError> {
 }
 
 /// A cluster commits no `critical` before the levels' wire version is activated, even past the scans', and grants
-/// it as asked once it is ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+/// it as asked once it is ([F173](../../docs/src/features/latency-levels-on-the-wire.md),
+/// [Resolved #540](../../docs/src/appendix/resolved/grants-refused-below-their-wire.md))
 ///
-/// One node requiring authentication, every wire version short of levels' activated. Bob's grant of every privilege
-/// and `critical` is committed as `all`, and a grant of `critical` alone refused `WireVersion` by name, so a member
-/// built before levels never reads the name. Once the version is activated both are committed as asked.
+/// One node requiring authentication, every wire version short of levels' activated. A grant naming `critical`,
+/// beside every privilege, beside read or alone, is refused `WireVersion` by name and commits nothing, and so is a
+/// revoke naming it, which leaves what it would have revoked held: a member built before levels never reads the
+/// name, and the operator is told. Once the version is activated each grant is committed as asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn critical_is_grantable_only_after_activation() -> Result<(), FixtureError> {
     use shoal::server::AdminKind;
@@ -5961,23 +5970,43 @@ async fn critical_is_grantable_only_after_activation() -> Result<(), FixtureErro
         name: name.to_string(),
         privileges,
     };
-    // below the levels' wire version critical is held out of a grant that names something else
-    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::CRITICAL))).await?;
+    let revoke = |name: &str, privileges| AdminKind::Revoke {
+        principal: "bob".to_string(),
+        on: GrantOn::Table,
+        name: name.to_string(),
+        privileges,
+    };
+    // below the levels' wire version a grant naming critical is refused by name, whatever stands beside it
+    for (name, privileges) in [
+        ("Row", Privileges::ALL.union(Privileges::CRITICAL)),
+        ("Entry", Privileges::READ.union(Privileges::CRITICAL)),
+        ("Note", Privileges::CRITICAL),
+    ] {
+        let refused = ask_once(&alice, &mut cluster, grant(name, privileges)).await?;
+        let error = refused.outcome.as_ref().expect_err("critical was granted below its wire version");
+        assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+        assert!(error.msg.contains("critical"), "{}", error.msg);
+    }
+    // and none of them committed anything
     let below = read_grants(&alice).await;
-    assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["all"]), "{below}");
-    // and a grant of critical alone is refused by name, committing nothing
-    let refused = ask_once(&alice, &mut cluster, grant("Note", Privileges::CRITICAL)).await?;
-    let error = refused.outcome.as_ref().expect_err("critical alone was granted below its wire version");
+    assert!(below.get("bob").is_none(), "a grant naming critical committed something: {below}");
+    // a revoke naming critical is refused the same way, leaving what it would have revoked held
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL)).await?;
+    let refused = ask_once(&alice, &mut cluster, revoke("Row", Privileges::READ.union(Privileges::CRITICAL))).await?;
+    let error = refused.outcome.as_ref().expect_err("a revoke naming critical was committed below its wire version");
     assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
     assert!(error.msg.contains("critical"), "{}", error.msg);
-    assert!(read_grants(&alice).await["bob"]["tables"].get("Note").is_none());
-    // once it is activated, both are committed as asked
+    let below = read_grants(&alice).await;
+    assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["all"]), "{below}");
+    // once it is activated, each grant is committed as asked
     activate_newest(&mut cluster)?;
     ask_applied(&alice, &mut cluster, grant("Note", Privileges::CRITICAL)).await?;
     ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::CRITICAL))).await?;
+    ask_applied(&alice, &mut cluster, grant("Entry", Privileges::READ.union(Privileges::CRITICAL))).await?;
     let past = read_grants(&alice).await;
     assert_eq!(past["bob"]["tables"]["Note"], serde_json::json!(["critical"]), "{past}");
     assert_eq!(past["bob"]["tables"]["Row"], serde_json::json!(["all", "critical"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Entry"], serde_json::json!(["read", "critical"]), "{past}");
     Ok(())
 }
 

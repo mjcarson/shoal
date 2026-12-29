@@ -3595,31 +3595,22 @@ impl Core {
             } => {
                 // a cluster commits no `scan` before its scans' wire version is activated, nor
                 // `critical` before its levels': a member built before either cannot read the name.
-                // Below scans' `all` is committed as reading and writing, as it always was; what is
-                // held out is taken out of the grant, and a grant of nothing else is refused by name;
-                // from each version its privilege is committed as asked (F151, F173)
-                let activated = state.activated_wire();
-                let held = crate::shared::grants::Privileges::held_below(activated);
-                let asked = *privileges;
-                let privileges = &asked.without(held);
-                if privileges.is_empty() {
-                    // name the privilege that waits on the earlier version
-                    let why = if asked.intersects(crate::shared::grants::Privileges::SCAN) && held.intersects(crate::shared::grants::Privileges::SCAN) {
-                        format!(
-                            "scan is not granted on this cluster yet: it answers no scan until its \
-                             scans' wire version, {}, is activated, and has activated {activated}",
-                            crate::shared::protocol::SCAN_WIRE_VERSION,
-                        )
-                    } else {
-                        format!(
-                            "critical is not granted on this cluster yet: it answers nothing at critical \
-                             until its levels' wire version, {}, is activated, and has activated {activated}",
-                            crate::shared::protocol::LEVELS_WIRE_VERSION,
-                        )
-                    };
-                    let _ = call.reply.send(answer(Err(AdminError::new(ErrorCode::WireVersion, why))));
-                    return;
-                }
+                // A grant or a revoke naming either below its version is refused `WireVersion` by
+                // name and commits nothing, never lowered to the rest, so the operator is told; `all`
+                // below scans' is committed as reading and writing, as it always was, since its scan
+                // comes from `all` and is not named. Every replica's apply refuses the same grants,
+                // so this passes nothing it would refuse (F151, F173, Resolved #540)
+                let privileges = &match privileges.committed_at(state.activated_wire()) {
+                    Ok(privileges) => privileges,
+                    Err(error) => {
+                        // name each privilege held out and the version it waits on
+                        let _ = call.reply.send(answer(Err(AdminError::new(
+                            ErrorCode::WireVersion,
+                            error.to_string(),
+                        ))));
+                        return;
+                    }
+                };
                 let (tables, buckets) = self.served_schema();
                 let served = served_of(&tables, &buckets);
                 if let Err(error) = check_grant(grantee, *on, name, &served) {

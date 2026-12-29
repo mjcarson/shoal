@@ -120,7 +120,7 @@ impl<'a> Served<'a> {
 /// Critical latency level stays rare, which is what keeps it ahead of the rest
 /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md), Q63). A cluster commits it only once
 /// [`LEVELS_WIRE_VERSION`](super::protocol::LEVELS_WIRE_VERSION) is activated, since a build before levels cannot
-/// read the name.
+/// read the name, and refuses a grant naming it before ([`Privileges::committed_at`], Resolved #540).
 ///
 /// **`read` never implies `scan`**: a scan reads a table whole, and an operator may want an
 /// application to get rows by key and never read everything. **`all` includes `scan`**, decided
@@ -150,6 +150,19 @@ impl Privileges {
     /// Everything `all` names: reading, writing and scanning, never `critical` (Q63)
     pub const ALL: Privileges =
         Privileges(Privileges::READ.0 | Privileges::WRITE.0 | Privileges::SCAN.0);
+    /// Each privilege a cluster commits only once a wire version is activated, beside that version
+    ///
+    /// A member built before a privilege existed refuses to read a committed grant naming it, so each waits on the
+    /// version that brought it: `scan` on [`SCAN_WIRE_VERSION`] (F151), and `critical` on [`LEVELS_WIRE_VERSION`]
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)). This is the one table both
+    /// [`Privileges::held_below`] and a refusal's text read, so a third gated privilege is one more row here.
+    ///
+    /// [`SCAN_WIRE_VERSION`]: super::protocol::SCAN_WIRE_VERSION
+    /// [`LEVELS_WIRE_VERSION`]: super::protocol::LEVELS_WIRE_VERSION
+    pub const GATED: [(Privileges, u8); 2] = [
+        (Privileges::SCAN, super::protocol::SCAN_WIRE_VERSION),
+        (Privileges::CRITICAL, super::protocol::LEVELS_WIRE_VERSION),
+    ];
 
     /// The privilege a query needs, by whether it changes its table
     ///
@@ -234,8 +247,9 @@ impl Privileges {
     /// The privileges a cluster that has activated a wire version may not commit yet
     ///
     /// A member built before a privilege existed refuses to read a committed grant naming it, so each is held out
-    /// until its wire version is activated: `scan` below [`SCAN_WIRE_VERSION`] (F151), and `critical` below
-    /// [`LEVELS_WIRE_VERSION`] ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    /// until its wire version is activated, as [`Privileges::GATED`] lists them: `scan` below
+    /// [`SCAN_WIRE_VERSION`] (F151), and `critical` below [`LEVELS_WIRE_VERSION`]
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
     ///
     /// # Arguments
     ///
@@ -255,15 +269,64 @@ impl Privileges {
     /// [`LEVELS_WIRE_VERSION`]: super::protocol::LEVELS_WIRE_VERSION
     #[must_use]
     pub const fn held_below(activated: u8) -> Privileges {
-        // each privilege whose wire version the cluster has not activated yet
+        // each gated privilege whose wire version the cluster has not activated yet
         let mut held = Privileges::NONE;
-        if activated < super::protocol::SCAN_WIRE_VERSION {
-            held = held.union(Privileges::SCAN);
-        }
-        if activated < super::protocol::LEVELS_WIRE_VERSION {
-            held = held.union(Privileges::CRITICAL);
+        let mut row = 0;
+        while row < Privileges::GATED.len() {
+            // hold this row's privilege out while its version is ahead of the cluster's
+            let (privilege, version) = Privileges::GATED[row];
+            if activated < version {
+                held = held.union(privilege);
+            }
+            row += 1;
         }
         held
+    }
+
+    /// What a grant or a revoke of these privileges commits on a cluster that has activated a wire version
+    ///
+    /// A privilege named below its wire version is refused, never lowered to the rest, so the operator is told it
+    /// was not granted and nothing is committed, as Q63 refuses a request ([Resolved
+    /// #540](../../../docs/src/appendix/resolved/grants-refused-below-their-wire.md)). `all` below the scans' wire
+    /// version still commits reading and writing, as it always has: its `scan` comes from `all` and is not named.
+    ///
+    /// # Arguments
+    ///
+    /// * `activated` - The wire version the cluster has activated
+    ///
+    /// # Errors
+    ///
+    /// When these privileges name one the cluster's wire version holds out, naming each such privilege and the
+    /// version it waits on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::grants::Privileges;
+    /// use shoal_proto::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+    ///
+    /// let read_critical = Privileges::READ.union(Privileges::CRITICAL);
+    /// assert!(read_critical.committed_at(LEVELS_WIRE_VERSION - 1).is_err());
+    /// assert_eq!(read_critical.committed_at(LEVELS_WIRE_VERSION), Ok(read_critical));
+    /// assert_eq!(Privileges::ALL.committed_at(SCAN_WIRE_VERSION - 1), Ok(Privileges::READ_WRITE));
+    /// ```
+    pub fn committed_at(self, activated: u8) -> Result<Privileges, GrantError> {
+        // what the cluster cannot commit yet
+        let held = Privileges::held_below(activated);
+        // `all` means reading and writing before scans, so its scan is dropped rather than refused
+        let mut asked = self;
+        if asked.contains(Privileges::ALL) && held.contains(Privileges::SCAN) {
+            asked = asked.without(Privileges::SCAN);
+        }
+        // whatever held out is still named was named by the operator, so the whole grant is refused
+        let named = asked.without(asked.without(held));
+        if !named.is_empty() {
+            return Err(GrantError::NotYetGrantable {
+                held: named,
+                activated,
+            });
+        }
+        Ok(asked)
     }
 
     /// Whether a principal holding these privileges may ask at the latency level a request names
@@ -485,6 +548,13 @@ pub enum GrantError {
         /// The buckets the schema declares
         served: Vec<String>,
     },
+    /// A grant or a revoke named a privilege its cluster's wire version holds out, and committed nothing
+    NotYetGrantable {
+        /// The privileges it named that the cluster cannot commit yet
+        held: Privileges,
+        /// The wire version the cluster has activated
+        activated: u8,
+    },
 }
 
 impl fmt::Display for GrantError {
@@ -527,6 +597,21 @@ impl fmt::Display for GrantError {
                 "the grant to {principal} names bucket {bucket}, which the schema does not \
                  declare; it declares {served:?}, or {EVERY_BUCKET} for every bucket"
             ),
+            GrantError::NotYetGrantable { held, activated } => {
+                // each privilege held out by name, beside the version it waits on
+                let waits = Privileges::GATED
+                    .iter()
+                    .filter(|(privilege, _)| held.contains(*privilege))
+                    .map(|(privilege, version)| {
+                        format!("{privilege} is granted only once wire version {version} is activated")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "nothing was committed: {waits}, and this cluster has activated {activated}"
+                )
+            }
         }
     }
 }
@@ -1104,6 +1189,56 @@ mod tests {
                 Privileges::READ.union(Privileges::CRITICAL)
             )]
         );
+    }
+
+    /// A grant naming a privilege its wire version holds out is refused whole, never lowered to the rest, and `all`
+    /// below scans is reading and writing as it always was (Resolved #540)
+    #[test]
+    fn a_grant_naming_a_privilege_its_wire_holds_out_is_refused_whole() {
+        use crate::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+        // the versions just short of each privilege's, and the sets asked for
+        let below_levels = LEVELS_WIRE_VERSION - 1;
+        let below_scans = SCAN_WIRE_VERSION - 1;
+        let read_critical = Privileges::READ.union(Privileges::CRITICAL);
+        let all_critical = Privileges::ALL.union(Privileges::CRITICAL);
+        let read_scan = Privileges::READ.union(Privileges::SCAN);
+        let read_scan_critical = read_scan.union(Privileges::CRITICAL);
+        // the text of a refusal, failing the test if anything was committed instead
+        let refusal = |asked: Privileges, activated: u8| match asked.committed_at(activated) {
+            Err(error @ GrantError::NotYetGrantable { .. }) => error.to_string(),
+            other => panic!("[{asked}] at wire {activated} gave {other:?}"),
+        };
+        // below levels critical is refused whatever stands beside it, naming the version it waits on
+        for asked in [read_critical, Privileges::CRITICAL, all_critical] {
+            let text = refusal(asked, below_levels);
+            assert!(text.contains("critical"), "{text}");
+            assert!(text.contains(&LEVELS_WIRE_VERSION.to_string()), "{text}");
+            assert!(text.contains("nothing was committed"), "{text}");
+        }
+        // while `all` there names nothing held out, and is committed as itself
+        assert_eq!(Privileges::ALL.committed_at(below_levels), Ok(Privileges::ALL));
+        // below scans a scan named is refused, and `all` commits reading and writing as it always did
+        let text = refusal(read_scan, below_scans);
+        assert!(text.contains("scan"), "{text}");
+        assert!(text.contains(&SCAN_WIRE_VERSION.to_string()), "{text}");
+        assert_eq!(Privileges::ALL.committed_at(below_scans), Ok(Privileges::READ_WRITE));
+        // `all` beside critical is refused for critical alone, since its scan was never named
+        let text = refusal(all_critical, below_scans);
+        assert!(text.contains("critical") && !text.contains("scan"), "{text}");
+        // and a grant naming both is refused naming both, holding exactly what was named and held out
+        let text = refusal(read_scan_critical, below_scans);
+        assert!(text.contains("scan") && text.contains("critical"), "{text}");
+        assert_eq!(
+            read_scan_critical.committed_at(below_scans),
+            Err(GrantError::NotYetGrantable {
+                held: Privileges::SCAN.union(Privileges::CRITICAL),
+                activated: below_scans,
+            })
+        );
+        // from levels every set is committed as asked
+        for asked in [read_critical, Privileges::CRITICAL, all_critical, read_scan, read_scan_critical, Privileges::ALL] {
+            assert_eq!(asked.committed_at(LEVELS_WIRE_VERSION), Ok(asked));
+        }
     }
 
     /// Reading a table by key never reaches a scan of it, and `all` does

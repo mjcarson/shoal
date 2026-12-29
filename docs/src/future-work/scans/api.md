@@ -179,7 +179,9 @@ a member built before scans still reads it. Built at M25's first step ([F151](..
 2026-11-15): the version is 18, every replica judges a grant naming `scan` again at apply, and from 18 a
 grant of `all` is committed as itself; a bootstrap's seeded grants are held to the same rule, and
 `shoaladm`'s bootstrap grants again what it held out once it has activated 18
-([Resolved #404](../../appendix/resolved/seeded-scan-grants.md)).
+([Resolved #404](../../appendix/resolved/seeded-scan-grants.md)). ~~Below 18 a grant of `[read, scan]` was committed as
+`read`;~~ since [Resolved #540](../../appendix/resolved/grants-refused-below-their-wire.md) a grant naming `scan` below
+18 is refused whole by name, and `all` is still committed as `read` and `write` there.
 
 ### Node counters
 

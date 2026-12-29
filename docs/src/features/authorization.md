@@ -331,7 +331,9 @@ the control state and in every config file; a new privilege is a new name. `scan
 ([F140](scan-frames.md)): a build from before it refuses the name, so every privilege is written
 `all`, which that build reads, and a cluster's committed grants hold no `scan` until every member
 reads it. `critical` is the second ([F173](latency-levels-on-the-wire.md)), held out of a cluster's grants until wire 30,
-and never part of `all`, so `all` is still a name every build reads.
+and never part of `all`, so `all` is still a name every build reads. A grant or a revoke naming either below its wire
+is refused whole, naming the version it waits on, never lowered to the rest; `all` below 18 is committed as `read`
+and `write` ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)).
 
 **A refusal is `Unauthorized` and the query was not routed.** A client that retries is refused the
 same way, and a refused write changed nothing. A query of a bucket's generated table is refused
