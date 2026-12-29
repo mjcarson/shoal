@@ -52,8 +52,11 @@ Three things W43 had not seen changed its wire design, each decided with the use
 
   An admin, and any connection to a server that requires no authentication, is held to nothing, as for every privilege.
 - **The `critical` privilege.** `Privileges::CRITICAL`, a fourth bit. `all` is read, write and scan, never `critical`.
-  `all` and `critical` together are written `[all, critical]`. `Privileges::admits(level)` says whether a set holds
-  what a level needs.
+  `all` and `critical` together are written `[all, critical]`. ~~`Privileges::admits(level)` says whether a set holds
+  what a level needs.~~ `Privileges::admits(kind, level)` says whether a set holds what a level needs of a request's
+  kind, and `Privileges::needed_for` what that is: since [Resolved #537](../appendix/resolved/standard-scans-granted.md) Standard on a whole scan, a listing
+  or an aggregate needs `standard`, a fifth bit, or `critical`, and wire 31 gates committing `standard` as 30 does
+  `critical`.
 - **Wire 30** (`LEVELS_WIRE_VERSION`). No grant naming `critical` commits below it:
   - ~~the proposer takes `critical` out of a grant that names something else, and refuses a grant of nothing else
     `WireVersion` by name;~~ the proposer refuses a grant or a revoke naming `critical` `WireVersion` by name,
@@ -94,7 +97,8 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - **Refused, never lowered.** A client misconfigured to ask for Critical finds out at once (Q63).
 - **`critical` held out at a bootstrap with `scan`**, through one table of what each wire version allows
   (`held_below`, since [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) read from
-  `Privileges::GATED`), so a third privilege gated later is one line. A grant or a revoke naming it below wire 30 is
+  `Privileges::GATED`), so a third privilege gated later is one line, as `standard` was at 31
+  ([Resolved #537](../appendix/resolved/standard-scans-granted.md)). A grant or a revoke naming it below wire 30 is
   refused whole since Resolved #540, as a request is.
 - **`.latency(..)`**, decided with the user: a scan builder's `.level(..)` was its read level, and a second meaning
   of the word on the same builder would be read wrong.
@@ -127,10 +131,10 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - ~~**`shoal-bench` and `shoaladm bench` name no level** (m40-bench).~~ Since [F180](bench-latency-levels.md)
   `shoaladm bench` runs an arm, its scan event and its paced stream at a level. **`shoal-bench` names none.**
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
-- **Standard on a whole scan, a listing or an aggregate takes no grant**, though each one's default is Bulk and Standard
-  escapes every Bulk limit ([item 537](../appendix/known-issues.md), its question Q67).
-  [Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) settled on 2026-12-29 that it is to take
-  `standard`, a privilege of its own granted by name alone, which `critical` admits too; item 537's fix builds it.
+- ~~**Standard on a whole scan, a listing or an aggregate takes no grant**, though each one's default is Bulk and Standard
+  escapes every Bulk limit (item 537, its question Q67).~~ Since [Resolved #537](../appendix/resolved/standard-scans-granted.md) it takes `standard`, a
+  privilege of its own granted by name alone, which `critical` admits too, as
+  [Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) settled on 2026-12-29.
 - ~~**Below wire 30 a grant naming `critical` beside another privilege commits the rest** and answers `Applied`, saying
   nothing of what it held out ([item 540](../appendix/known-issues.md)).~~ Since
   [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) it is refused `WireVersion` whole, naming
@@ -148,7 +152,9 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - **No grant naming `critical` commits below wire 30**, at the proposer, at every replica and at a bootstrap. The
   proposer refuses a grant or a revoke naming it there whole, never lowered to the rest, and so passes nothing the
   apply refuses ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)).
-- **`all` never includes `critical`**, and a level never widens a grant: a Critical request is judged beside its work's
+- **A level above its kind's default takes that level's grant**, and one at or below it none (`Privileges::needed_for`,
+  since [Resolved #537](../appendix/resolved/standard-scans-granted.md)).
+- **`all` never includes `critical`**, nor `standard`, and a level never widens a grant: a Critical request is judged beside its work's
   grant, never in place of it.
 - **The level is no part of a scan's identity nor its token.**
 - **`ForwardPreamble`'s byte 33 is the level**, zero for none, as a build before it writes.

@@ -406,9 +406,9 @@ impl Deployment {
                 }
             }
         }
-        // the inventory's grants of `scan` and `critical`, which a bootstrap below their wire versions, or one whose
-        // activation or grants failed part way, committed without them, granted for each version crossed since they
-        // were last made (Resolved #419, F173), ~~made whole on every activation~~, which undid a revoke made since;
+        // the inventory's grants of `scan`, `critical` and `standard` (Resolved #537), which a bootstrap below their
+        // wire versions, or one whose activation or grants failed part way, committed without them, granted for each
+        // version crossed since they were last made (Resolved #419, F173), ~~made whole on every activation~~, which undid a revoke made since;
         // nothing crossed since grants nothing ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
         if activate {
             let model = crate::cluster::poll(&shoal)

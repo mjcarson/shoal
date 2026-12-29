@@ -885,7 +885,12 @@ go through `shoal`.**
   privilege in `authorize`, `judge_scan`, `judge_ordered`, `judge_listing` and `handle_object`, refused `Unauthorized`
   by name, never lowered. **No grant naming `critical` commits below wire 30** (`LEVELS_WIRE_VERSION`): not at the
   proposer, not at apply, and not in `seeded_grants` (`Privileges::held_below`). ~~Nothing honours a level yet (M40's
-  later steps).~~ A shard's loop and its tasks honour it since F174. No frame moved. Wire 30
+  later steps).~~ A shard's loop and its tasks honour it since F174. **Standard where it is above its kind's default (a
+  whole scan, a listing or an aggregate) needs `Privileges::STANDARD` or `CRITICAL`** since Resolved #537:
+  `Privileges::needed_for(kind, latency)` is the one rule, `admits(kind, latency)` takes the request's `RequestKind`, an
+  ungranted page waits in the inbox as Bulk (`ServerMsg::placement`'s judge takes the level), and no grant naming
+  `standard` commits below wire 31 (`STANDARD_GRANT_WIRE_VERSION`), at the proposer or at apply, whose generic check
+  refuses whatever `Privileges::GATED` holds out. No frame moved. Wire 30
 - Since [F174](docs/src/features/latency-levels-in-the-shard.md) a shard's loop drains its one kanal channel at each
   turn (`Shard::next_message`) into `LeveledInbox` (`shard/inbox.rs`): System, Critical, Standard and Bulk, the
   highest level's head taken first, a lower level's once its head has waited `FORCED_EVERY` since first passed over

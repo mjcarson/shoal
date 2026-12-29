@@ -141,8 +141,9 @@ as [item 537](../../appendix/known-issues.md), and whether it should take a gran
 ([Q67](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29), settled 2026-12-29 with the user): Standard on a whole
 scan, a listing or an aggregate, whose default is Bulk, takes `standard`, a privilege on a table or a bucket granted by
 name alone and never in `all`, which `critical` admits too. Bulk, and Standard on any other kind, take none, since a
-client asks there for its kind's default or less. Not built: until [item 537](../../appendix/known-issues.md)'s fix, a
-node takes Standard on those kinds with no grant. A
+client asks there for its kind's default or less. ~~Not built: until item 537's fix, a
+node takes Standard on those kinds with no grant.~~ Built by [Resolved #537](../../appendix/resolved/standard-scans-granted.md) (2026-12-29), wire 31
+(`STANDARD_GRANT_WIRE_VERSION`) gating committing `standard`. A
 request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
 misconfigured finds out (settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
 as they do now.
@@ -387,12 +388,12 @@ costs two system calls a Bulk stream (F177). Critical's task queue is one more q
 - **What a write leaves owing is never Bulk**: a table's compaction and an order index's merges keep pace with the
   writes that made them.
 - **A level never widens a grant**: Critical by grant alone, `all` never including `critical` (Q63); Standard on a
-  whole scan, a listing or an aggregate by `standard` or `critical`, `all` never including `standard` (Q67, built by
-  item 537's fix); and a request's table grant judged as before.
+  whole scan, a listing or an aggregate by `standard` or `critical`, `all` never including `standard` (Q67, ~~built by
+  item 537's fix~~ built by [Resolved #537](../../appendix/resolved/standard-scans-granted.md)); and a request's table grant judged as before.
 - **An older node runs a request at its kind's default**, never refuses it for its level: a page or an operation names
   one only down a connection whose ack said it reads levels ([F173](../../features/latency-levels-on-the-wire.md)).
-- **No grant naming `critical` commits below wire 30**, nor, once item 537's fix builds it, one naming `standard`
-  below its wire, 31 (Q67).
+- **No grant naming `critical` commits below wire 30**, nor ~~, once item 537's fix builds it,~~ one naming `standard`
+  below its wire, 31 (Q67, [Resolved #537](../../appendix/resolved/standard-scans-granted.md)).
 
 ## Prerequisites
 
@@ -472,7 +473,7 @@ question is kept with its answer.
   Standard's places, no device's gate and no link's share, with no grant. ~~Open; Q63's answer stands meanwhile.~~
   **Settled** 2026-12-29 with the user ([Q67's record](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)): a level above
   a kind's default takes that level's grant, so Standard on these kinds takes `standard`, granted by name alone and
-  never in `all`, `critical` admitting it too; item 537's fix builds it.
+  never in `all`, `critical` admitting it too; ~~item 537's fix builds it~~ built by [Resolved #537](../../appendix/resolved/standard-scans-granted.md).
 
 ## Related
 

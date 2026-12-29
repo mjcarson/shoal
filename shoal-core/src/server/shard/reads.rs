@@ -776,6 +776,8 @@ where
             ReadVerb::Walks => Ok(serde_json::to_value(self.scan_figures()).unwrap_or_default()),
             // what this shard's clients were answered and how long each waited on the node (item 391)
             ReadVerb::Queries => Ok(serde_json::to_value(self.meter.counters()).unwrap_or_default()),
+            // what this shard's requests and pages came to at each latency level (F180, Resolved #537)
+            ReadVerb::Levels => Ok(serde_json::to_value(self.level_figures()).unwrap_or_default()),
             // what is resident, and what the reads have cost and dropped
             ReadVerb::Gathers => Ok(serde_json::json!({
                 "resident": self.gathering.len(),

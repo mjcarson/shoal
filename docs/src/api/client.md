@@ -297,7 +297,8 @@ Since [F173](../features/latency-levels-on-the-wire.md) `SendOptions::latency(La
 every node reads it and a node built before levels keeps it and serves the bundle at its default, Standard.
 `client.at(LatencyLevel::Critical)` is a borrowing handle that sends at a level with the client's own options. A level
 past what the principal holds is refused by name: Critical needs the `critical` privilege on every table the bundle
-names. ~~No node honours a level yet; it is carried and judged.~~ Since [F174](../features/latency-levels-in-the-shard.md) a node's shard takes a
+names. A bundle at Standard or Bulk needs nothing past its queries' privileges; a whole scan, a listing or an aggregate at
+Standard, above its default of Bulk, needs `standard` or `critical` ([Resolved #537](../appendix/resolved/standard-scans-granted.md)). ~~No node honours a level yet; it is carried and judged.~~ Since [F174](../features/latency-levels-in-the-shard.md) a node's shard takes a
 Critical bundle ahead of its Standard and Bulk work, and a Bulk one within a bound behind it. A Critical bundle goes
 on connections of its own, `StreamConfig::critical_connections` of them to each node (two unless set, opened when
 first needed, zero for none), which a node reads and writes in its shard's Critical queue for a principal that may
@@ -569,7 +570,8 @@ grants beside streams, on F73's connections set apart for long streams (on the s
 when a client keeps none apart). A client that routes sends one to the node leading its row. `client.objects(BucketId)` is the same operations untyped, which
 is what the bench drives. `.latency(LatencyLevel)` on either names its operations' latency level, Standard unless named;
 an operation carries it only to a node whose ack said it reads levels, and Critical needs `critical` on the bucket
-([F173](../features/latency-levels-on-the-wire.md)). ~~Writing in place and truncating are M15's.~~ Since
+([F173](../features/latency-levels-on-the-wire.md)); a listing through the handle at Standard needs `standard` or
+`critical` on it ([Resolved #537](../appendix/resolved/standard-scans-granted.md)). ~~Writing in place and truncating are M15's.~~ Since
 [F86](../features/replicated-pools.md#the-client) the handle writes in place (`write_at`), appends
 (`append`, at the size the server reads, so two appenders never overwrite each other) and cuts or
 extends with zeros (`truncate`). An object past its pool's inline threshold is kept as stripes, and

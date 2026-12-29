@@ -272,7 +272,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// two header flag bits a build before it never reads on a bundle, and a scan page or an object operation names one
 /// only to a node whose hello ack said it reads them. What moved is a committed grant's names, which a build before it
 /// refuses to read, so no grant commits `critical` until [`LEVELS_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 30;
+///
+/// Went to 31 when a principal could be granted `standard`, the privilege naming Standard on a whole scan, a listing
+/// or an aggregate needs, since each one's default is Bulk
+/// ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)). No frame moved: what moved is a
+/// committed grant's names again, so no grant commits `standard` until [`STANDARD_GRANT_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 31;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -418,6 +423,15 @@ pub const SCRUB_SHORTFALL_WIRE_VERSION: u8 = 29;
 /// before it runs a request naming one at its kind's default. A standalone node grants `critical` from its file at
 /// its start.
 pub const LEVELS_WIRE_VERSION: u8 = 30;
+
+/// The wire version a cluster commits a grant of `standard` at: below it no grant names it, the proposer and every
+/// replica refusing it by name and a bootstrap holding it out of its seed, since a member built before it cannot read
+/// the name; past it a principal may be granted Standard on a whole scan, a listing or an aggregate of a table or a
+/// bucket, whose kind's default is Bulk ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md),
+/// Q67). A page naming Standard needs no version: every build since levels judges it against the grants, and a
+/// principal holding `critical` is admitted at Standard before it too. A standalone node grants `standard` from its
+/// file at its start.
+pub const STANDARD_GRANT_WIRE_VERSION: u8 = 31;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

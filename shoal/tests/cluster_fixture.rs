@@ -6016,6 +6016,80 @@ async fn critical_is_grantable_only_after_activation() -> Result<(), FixtureErro
     Ok(())
 }
 
+/// A cluster commits no `standard` before its own wire version is activated, even past the levels', and grants it as
+/// asked once it is ([Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md))
+///
+/// One node requiring authentication, every wire version short of the standard grant's activated. A grant naming
+/// `standard`, beside every privilege, beside scan or alone, is refused `WireVersion` by name and commits nothing, and
+/// so is a revoke naming it, which leaves what it would have revoked held, while `critical` beside `all` commits: a
+/// member built before it never reads the name, and the operator is told. Once the version is activated each grant is
+/// committed as asked, written beside `all` and before `critical`.
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_is_grantable_only_after_activation() -> Result<(), FixtureError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::{GrantOn, Privileges};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::STANDARD_GRANT_WIRE_VERSION;
+    let mut cluster = Cluster::builder()
+        .cluster(1, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_voters(0, 1)?;
+    activate_wire(&mut cluster, STANDARD_GRANT_WIRE_VERSION - 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let alice = pinned_as(&addr, Credentials::scram("alice", "alpha")).await.map_err(ok)?;
+    let grant = |name: &str, privileges| AdminKind::Grant {
+        principal: "bob".to_string(),
+        on: GrantOn::Table,
+        name: name.to_string(),
+        privileges,
+    };
+    let revoke = |name: &str, privileges| AdminKind::Revoke {
+        principal: "bob".to_string(),
+        on: GrantOn::Table,
+        name: name.to_string(),
+        privileges,
+    };
+    // below its wire version a grant naming standard is refused by name, whatever stands beside it
+    for (name, privileges) in [
+        ("Row", Privileges::ALL.union(Privileges::STANDARD)),
+        ("Entry", Privileges::SCAN.union(Privileges::STANDARD)),
+        ("Note", Privileges::STANDARD),
+    ] {
+        let refused = ask_once(&alice, &mut cluster, grant(name, privileges)).await?;
+        let error = refused.outcome.as_ref().expect_err("standard was granted below its wire version");
+        assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+        assert!(error.msg.contains("standard"), "{}", error.msg);
+    }
+    // and none of them committed anything
+    let below = read_grants(&alice).await;
+    assert!(below.get("bob").is_none(), "a grant naming standard committed something: {below}");
+    // a revoke naming standard is refused the same way, leaving what it would have revoked held, while critical
+    // beside all, which never names standard, commits
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::CRITICAL))).await?;
+    let refused = ask_once(&alice, &mut cluster, revoke("Row", Privileges::CRITICAL.union(Privileges::STANDARD))).await?;
+    let error = refused.outcome.as_ref().expect_err("a revoke naming standard was committed below its wire version");
+    assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+    assert!(error.msg.contains("standard"), "{}", error.msg);
+    let below = read_grants(&alice).await;
+    assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["all", "critical"]), "{below}");
+    // once it is activated, each grant is committed as asked
+    activate_newest(&mut cluster)?;
+    ask_applied(&alice, &mut cluster, grant("Note", Privileges::STANDARD)).await?;
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::STANDARD))).await?;
+    ask_applied(&alice, &mut cluster, grant("Entry", Privileges::SCAN.union(Privileges::STANDARD))).await?;
+    let past = read_grants(&alice).await;
+    assert_eq!(past["bob"]["tables"]["Note"], serde_json::json!(["standard"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Row"], serde_json::json!(["all", "standard", "critical"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Entry"], serde_json::json!(["scan", "standard"]), "{past}");
+    Ok(())
+}
+
 /// A bootstrap's seeded grants commit no `scan` before the scans' wire version is activated
 /// ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md))
 ///
@@ -35638,7 +35712,8 @@ async fn critical_bundles_reaching_two_nodes_never_wait_on_each_others_connectio
 /// node one's copy will not reach, filling the eight places node one's shard holds for pages waiting, each within its
 /// principal's half. Alice's Standard page of the same tablet beside them waits its turn and is refused for its floor
 /// as theirs are. Before item 518 the eight Bulk pages filled every waiting place of the shard, and the Standard page
-/// was shed for them.
+/// was shed for them. Alice holds `standard` on the notes, which a whole scan at Standard needs since
+/// [Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md).
 #[tokio::test(flavor = "multi_thread")]
 async fn bulk_pages_waiting_on_floors_never_shed_a_standard_page() -> Result<(), FixtureError> {
     use shoal::server::AdminKind;
@@ -35663,9 +35738,12 @@ async fn bulk_pages_waiting_on_floors_never_shed_a_standard_page() -> Result<(),
     let addr0 = cluster.node(0).endpoints.client.to_string();
     let addr1 = cluster.node(1).endpoints.client.to_string();
     let root = pinned_as(&addr0, Credentials::scram("root", "rootpw")).await.map_err(ok)?;
-    // both may read and scan the notes
+    // both may read and scan the notes, and alice may scan them at Standard
     let mut version = 0;
-    for who in ["alice", "bob"] {
+    for (who, privileges) in [
+        ("alice", Privileges::READ.union(Privileges::SCAN).union(Privileges::STANDARD)),
+        ("bob", Privileges::READ.union(Privileges::SCAN)),
+    ] {
         version = ask_applied(
             &root,
             &mut cluster,
@@ -35673,7 +35751,7 @@ async fn bulk_pages_waiting_on_floors_never_shed_a_standard_page() -> Result<(),
                 principal: who.to_string(),
                 on: GrantOn::Table,
                 name: "Note".to_string(),
-                privileges: Privileges::READ.union(Privileges::SCAN),
+                privileges,
             },
         )
         .await?;

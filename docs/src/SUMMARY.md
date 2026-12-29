@@ -849,6 +849,7 @@
   - [528, 529. A level's figures attributed](appendix/resolved/level-figures-attributed.md)
   - [530. Seeded grants made where they are owed](appendix/resolved/seeded-grants-on-crossing.md)
   - [531. A bundle's connections in node order](appendix/resolved/critical-checkout-in-order.md)
+  - [537. Standard on a whole scan, a listing or an aggregate takes `standard`](appendix/resolved/standard-scans-granted.md)
   - [538. Critical judged by what a message names](appendix/resolved/critical-judged-by-table.md)
   - [540. A grant naming a privilege its wire holds out refused](appendix/resolved/grants-refused-below-their-wire.md)
   - [541. A root's media read through its mount, or warned of](appendix/resolved/root-media-unread.md)

@@ -900,6 +900,11 @@ pub enum ReadVerb {
         /// How many milliseconds to block for
         ms: u64,
     },
+    /// This shard's requests and pages by latency level, with the node's devices' and scan budget's figures by level
+    /// as this shard reads them ([F180](../../../../docs/src/features/bench-latency-levels.md)), for a test on a
+    /// standalone node, which reports no figures of its own
+    /// ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
+    Levels,
 }
 
 impl ShardReplication {

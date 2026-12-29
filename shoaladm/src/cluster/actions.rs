@@ -427,7 +427,7 @@ impl ClusterAction {
                 // a principal, what the grant is on, and the privileges, in that order; a grant
                 // is on a table unless the word `bucket` says otherwise
                 let usage = format!(
-                    "{verb} takes <principal> [bucket] <name|*> <read|write|read,write>"
+                    "{verb} takes <principal> [bucket] <name|*> <privileges: read, write, scan, standard, critical or all, comma separated>"
                 );
                 let principal = words.next().ok_or_else(|| usage.clone())?.to_string();
                 let mut name = words.next().ok_or_else(|| usage.clone())?.to_string();

@@ -20,7 +20,7 @@ use shoal::shared::identity::TableId;
 use shoal::shared::placement::{tablet_of, TABLET_COUNT};
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{ScanToken, TabletSet, TokenError, SCAN_DATA_FRAME_BYTES};
-use shoal::shared::protocol::stats::ScanFigures;
+use shoal::shared::protocol::stats::{LevelsFigures, ScanFigures};
 use shoal::shared::protocol::{self, handshake, MessageType};
 use shoal::shared::traits::{PartitionKeySupport, QuerySupport};
 use shoal::storage::FileSystem;
@@ -2088,8 +2088,9 @@ async fn a_scan_needs_its_grant() -> Result<(), TestError> {
 }
 
 /// A scan at Critical needs `critical` on its table beside `scan`, which `all` never implies: without it its first page
-/// is refused `Unauthorized` by name and the scan goes no further; with it, it reads every row; and a scan at Bulk or
-/// Standard needs nothing past `scan` ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+/// is refused `Unauthorized` by name and the scan goes no further; with it, it reads every row; and a scan at Bulk, or
+/// at none, needs nothing past `scan` ([F173](../../docs/src/features/latency-levels-on-the-wire.md)), ~~or
+/// Standard~~, which needs `standard` or `critical` since Resolved #537 (`a_standard_scan_needs_its_grant`)
 #[tokio::test]
 async fn a_critical_scan_needs_its_grant() -> Result<(), TestError> {
     let _turn = turn();
@@ -2121,8 +2122,8 @@ async fn a_critical_scan_needs_its_grant() -> Result<(), TestError> {
         other => panic!("a scan at critical was not refused: {:?}", other.map(|row| row.map(|film| film.id))),
     }
     assert!(scan.next().await.is_none(), "a refused scan went on");
-    // at Bulk and Standard it reads every row
-    for level in [LatencyLevel::Bulk, LatencyLevel::Standard] {
+    // at Bulk it reads every row, and Standard takes a grant of its own since Resolved #537
+    for level in [LatencyLevel::Bulk] {
         let mut scan = owner.scan(FilmScan::new()).latency(level).start().await?;
         let mut got = Vec::new();
         while let Some(row) = scan.next().await {
@@ -2140,6 +2141,124 @@ async fn a_critical_scan_needs_its_grant() -> Result<(), TestError> {
     assert_eq!(ids_once(&got).len(), rows.len(), "the pager could not scan at critical");
     drop(pool);
     Ok(())
+}
+
+/// A whole scan or an aggregate at Standard, above its kind's default of Bulk, needs `standard` or `critical` on its table
+/// beside `scan`, which `all` never implies: without either its first page is refused `Unauthorized` by name, naming
+/// `standard`, and goes no further; unnamed or at Bulk it reads every row as before; and once granted `standard` a
+/// principal's scan at Standard beside another principal's at Bulk is served at Standard, its pages counted there
+/// ([Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md), Q67)
+#[tokio::test]
+async fn a_standard_scan_needs_its_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("owner", password)
+        .user("stander", password)
+        .user("pager", password)
+        .grant("owner", "Film", Privileges::ALL)
+        .grant("stander", "Film", Privileges::ALL.union(Privileges::STANDARD))
+        .grant("pager", "Film", Privileges::ALL.union(Privileges::CRITICAL));
+    let conf = utils::build_config(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    let rows: Vec<Film> = (0..50).map(|id| film(id, 100)).collect();
+    load(&owner, &rows).await?;
+    // the owner's scan at Standard is refused by name, and goes no further
+    let mut scan = owner.scan(FilmScan::new()).latency(LatencyLevel::Standard).start().await?;
+    match scan.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("scan Film at standard"), "{msg}");
+        }
+        other => panic!("a scan at standard was not refused: {:?}", other.map(|row| row.map(|film| film.id))),
+    }
+    assert!(scan.next().await.is_none(), "a refused scan went on");
+    // and so is its aggregate at Standard
+    let mut aggregate = owner
+        .aggregate(FilmScan::new(), Aggregates::new().sum(FilmAggregate::Year))
+        .latency(LatencyLevel::Standard)
+        .start()
+        .await?;
+    match aggregate.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("scan Film at standard"), "{msg}");
+        }
+        other => panic!("an aggregate at standard was not refused: {:?}", other.map(|partial| partial.is_ok())),
+    }
+    drop((scan, aggregate));
+    // unnamed and at Bulk the owner reads every row as before
+    for level in [None, Some(LatencyLevel::Bulk)] {
+        let mut builder = owner.scan(FilmScan::new());
+        if let Some(level) = level {
+            builder = builder.latency(level);
+        }
+        let mut scan = builder.start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        assert_eq!(ids_once(&got).len(), rows.len(), "the owner could not scan at {level:?}");
+    }
+    // the stander, granted `standard`, scans at Standard beside the owner's scan at Bulk, and each reads every row
+    let stander = connect("stander").await?;
+    let before = level_figures(&pool);
+    let read = |client: Shoal<DriveDbClient>, level: LatencyLevel| async move {
+        let mut scan = client.scan(FilmScan::new()).latency(level).start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        Ok::<_, TestError>(got)
+    };
+    let (standard, bulk) = tokio::join!(read(stander, LatencyLevel::Standard), read(owner, LatencyLevel::Bulk));
+    assert_eq!(ids_once(&standard?).len(), rows.len(), "the stander could not scan at standard");
+    assert_eq!(ids_once(&bulk?).len(), rows.len(), "the owner could not scan at bulk beside it");
+    // and its pages were served at Standard, the owner's at Bulk
+    let after = level_figures(&pool);
+    assert!(
+        after.standard.pages > before.standard.pages,
+        "the stander's scan was not served at standard: {before:?} then {after:?}"
+    );
+    assert!(after.bulk.pages > before.bulk.pages, "the owner's scan was not served at bulk: {before:?} then {after:?}");
+    assert_eq!(after.critical.pages, before.critical.pages, "a page was served at critical: {after:?}");
+    // the pager, whose `critical` admits Standard too, reads every row at Standard
+    let pager = connect("pager").await?;
+    let mut scan = pager.scan(FilmScan::new()).latency(LatencyLevel::Standard).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got).len(), rows.len(), "the pager could not scan at standard");
+    drop(pool);
+    Ok(())
+}
+
+/// Every shard's figures by latency level, summed
+/// ([Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md))
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn level_figures(pool: &ShoalPool<DriveDb>) -> LevelsFigures {
+    let mut figures = LevelsFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Levels)
+        .expect("the shards answered")
+    {
+        let shard: LevelsFigures =
+            serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
 }
 
 /// A get with no keys is still refused: it is answered `InvalidRequest` by name, reads nothing

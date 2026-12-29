@@ -110,9 +110,10 @@ impl<'a> Served<'a> {
     }
 }
 
-/// What a grant allows: reading, writing, scanning, asking at the Critical latency level, any of them, or nothing
+/// What a grant allows: reading, writing, scanning, asking at the Critical latency level, asking at Standard where a
+/// kind's default is Bulk, any of them, or nothing
 ///
-/// A set of ~~two~~ ~~three~~ four bits rather than an enum, so a check is one mask. It is written in a
+/// A set of ~~two~~ ~~three~~ ~~four~~ five bits rather than an enum, so a check is one mask. It is written in a
 /// file and on the wire as a list of names, `[read, write]`, and read from that or from one
 /// string of names separated by commas, `read, write`.
 ///
@@ -121,6 +122,12 @@ impl<'a> Served<'a> {
 /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md), Q63). A cluster commits it only once
 /// [`LEVELS_WIRE_VERSION`](super::protocol::LEVELS_WIRE_VERSION) is activated, since a build before levels cannot
 /// read the name, and refuses a grant naming it before ([`Privileges::committed_at`], Resolved #540).
+///
+/// **`standard` is granted by name alone too**: a whole scan, a listing and an aggregate default to Bulk, so naming
+/// Standard on one asks for more than its kind's default, which takes that level's grant (Q67,
+/// [Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)). `critical` admits it too, and
+/// `all` never implies it. A cluster commits it only once
+/// [`STANDARD_GRANT_WIRE_VERSION`](super::protocol::STANDARD_GRANT_WIRE_VERSION) is activated.
 ///
 /// **`read` never implies `scan`**: a scan reads a table whole, and an operator may want an
 /// application to get rows by key and never read everything. **`all` includes `scan`**, decided
@@ -145,23 +152,32 @@ impl Privileges {
     ///
     /// Never implied by any other privilege, nor held by [`Privileges::ALL`] (Q63): granted by name alone.
     pub const CRITICAL: Privileges = Privileges(1 << 3);
+    /// Asking at the Standard latency level on a kind whose default is Bulk: a whole scan, a listing or an aggregate
+    ///
+    /// Never implied by any other privilege, nor held by [`Privileges::ALL`] (Q67): granted by name alone.
+    /// [`Privileges::CRITICAL`] admits Standard on these kinds too ([`Privileges::needed_for`]).
+    pub const STANDARD: Privileges = Privileges(1 << 4);
     /// Reading and writing, without scanning: what `all` meant before scans existed
     pub const READ_WRITE: Privileges = Privileges(Privileges::READ.0 | Privileges::WRITE.0);
-    /// Everything `all` names: reading, writing and scanning, never `critical` (Q63)
+    /// Everything `all` names: reading, writing and scanning, never `critical` (Q63) nor `standard` (Q67)
     pub const ALL: Privileges =
         Privileges(Privileges::READ.0 | Privileges::WRITE.0 | Privileges::SCAN.0);
     /// Each privilege a cluster commits only once a wire version is activated, beside that version
     ///
     /// A member built before a privilege existed refuses to read a committed grant naming it, so each waits on the
-    /// version that brought it: `scan` on [`SCAN_WIRE_VERSION`] (F151), and `critical` on [`LEVELS_WIRE_VERSION`]
-    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)). This is the one table both
-    /// [`Privileges::held_below`] and a refusal's text read, so a third gated privilege is one more row here.
+    /// version that brought it: `scan` on [`SCAN_WIRE_VERSION`] (F151), `critical` on [`LEVELS_WIRE_VERSION`]
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)), and `standard` on
+    /// [`STANDARD_GRANT_WIRE_VERSION`] ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)).
+    /// This is the one table [`Privileges::held_below`], a refusal's text and a deployment's grants after an
+    /// activation read, so ~~a third~~ a fourth gated privilege is one more row here.
     ///
     /// [`SCAN_WIRE_VERSION`]: super::protocol::SCAN_WIRE_VERSION
     /// [`LEVELS_WIRE_VERSION`]: super::protocol::LEVELS_WIRE_VERSION
-    pub const GATED: [(Privileges, u8); 2] = [
+    /// [`STANDARD_GRANT_WIRE_VERSION`]: super::protocol::STANDARD_GRANT_WIRE_VERSION
+    pub const GATED: [(Privileges, u8); 3] = [
         (Privileges::SCAN, super::protocol::SCAN_WIRE_VERSION),
         (Privileges::CRITICAL, super::protocol::LEVELS_WIRE_VERSION),
+        (Privileges::STANDARD, super::protocol::STANDARD_GRANT_WIRE_VERSION),
     ];
 
     /// The privilege a query needs, by whether it changes its table
@@ -227,8 +243,8 @@ impl Privileges {
     /// The names of the privileges in this set, in the order they are written
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
-        // each privilege this set holds, read before write before scan before critical
-        let mut names = Vec::with_capacity(4);
+        // each privilege this set holds, read before write before scan before standard before critical
+        let mut names = Vec::with_capacity(5);
         if self.contains(Privileges::READ) {
             names.push("read");
         }
@@ -237,6 +253,9 @@ impl Privileges {
         }
         if self.contains(Privileges::SCAN) {
             names.push("scan");
+        }
+        if self.contains(Privileges::STANDARD) {
+            names.push("standard");
         }
         if self.contains(Privileges::CRITICAL) {
             names.push("critical");
@@ -248,8 +267,9 @@ impl Privileges {
     ///
     /// A member built before a privilege existed refuses to read a committed grant naming it, so each is held out
     /// until its wire version is activated, as [`Privileges::GATED`] lists them: `scan` below
-    /// [`SCAN_WIRE_VERSION`] (F151), and `critical` below [`LEVELS_WIRE_VERSION`]
-    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    /// [`SCAN_WIRE_VERSION`] (F151), `critical` below [`LEVELS_WIRE_VERSION`]
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)), and `standard` below
+    /// [`STANDARD_GRANT_WIRE_VERSION`] (Resolved #537).
     ///
     /// # Arguments
     ///
@@ -259,14 +279,16 @@ impl Privileges {
     ///
     /// ```
     /// use shoal_proto::shared::grants::Privileges;
-    /// use shoal_proto::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+    /// use shoal_proto::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION, STANDARD_GRANT_WIRE_VERSION};
     ///
-    /// assert_eq!(Privileges::held_below(LEVELS_WIRE_VERSION), Privileges::NONE);
-    /// assert_eq!(Privileges::held_below(SCAN_WIRE_VERSION), Privileges::CRITICAL);
+    /// assert_eq!(Privileges::held_below(STANDARD_GRANT_WIRE_VERSION), Privileges::NONE);
+    /// assert_eq!(Privileges::held_below(LEVELS_WIRE_VERSION), Privileges::STANDARD);
+    /// assert_eq!(Privileges::held_below(SCAN_WIRE_VERSION), Privileges::CRITICAL.union(Privileges::STANDARD));
     /// ```
     ///
     /// [`SCAN_WIRE_VERSION`]: super::protocol::SCAN_WIRE_VERSION
     /// [`LEVELS_WIRE_VERSION`]: super::protocol::LEVELS_WIRE_VERSION
+    /// [`STANDARD_GRANT_WIRE_VERSION`]: super::protocol::STANDARD_GRANT_WIRE_VERSION
     #[must_use]
     pub const fn held_below(activated: u8) -> Privileges {
         // each gated privilege whose wire version the cluster has not activated yet
@@ -329,45 +351,102 @@ impl Privileges {
         Ok(asked)
     }
 
-    /// Whether a principal holding these privileges may ask at the latency level a request names
+    /// The privileges any one of which lets a request of a kind ask at the latency level it names
     ///
-    /// Critical asks for `critical`, which `read`, `write` and `all` never imply; Standard, Bulk and no level at
-    /// all ask for nothing past what the request's own work needs
-    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    /// A level at or below its kind's default asks for nothing past what the request's own work needs, since a client
+    /// may always ask for less: Bulk on anything, Standard on a bundle, an object operation or an ordered scan, and no
+    /// level at all. A level above its kind's default takes that level's grant (Q67): Critical takes `critical` on
+    /// every kind ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)), and Standard on a whole scan, a
+    /// listing or an aggregate, whose default is Bulk, takes `standard` or `critical`, since a principal that may ask
+    /// ahead of every request may ask for less than that
+    /// ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)).
     ///
     /// # Arguments
     ///
+    /// * `kind` - The kind of request
     /// * `latency` - The level the request named, if it named one
     ///
     /// # Examples
     ///
     /// ```
     /// use shoal_proto::shared::grants::Privileges;
-    /// use shoal_proto::shared::levels::LatencyLevel;
+    /// use shoal_proto::shared::levels::{LatencyLevel, RequestKind};
     ///
-    /// assert!(!Privileges::ALL.admits(Some(LatencyLevel::Critical)));
-    /// assert!(Privileges::ALL.admits(Some(LatencyLevel::Bulk)));
-    /// assert!(Privileges::READ.union(Privileges::CRITICAL).admits(Some(LatencyLevel::Critical)));
+    /// let either = Privileges::STANDARD.union(Privileges::CRITICAL);
+    /// assert_eq!(Privileges::needed_for(RequestKind::Scan, Some(LatencyLevel::Standard)), either);
+    /// assert_eq!(Privileges::needed_for(RequestKind::Queries, Some(LatencyLevel::Standard)), Privileges::NONE);
+    /// assert_eq!(Privileges::needed_for(RequestKind::Object, Some(LatencyLevel::Critical)), Privileges::CRITICAL);
+    /// assert_eq!(Privileges::needed_for(RequestKind::Listing, None), Privileges::NONE);
     /// ```
     #[must_use]
-    pub const fn admits(self, latency: Option<super::levels::LatencyLevel>) -> bool {
-        // only Critical has a privilege of its own
-        match latency {
-            Some(super::levels::LatencyLevel::Critical) => self.contains(Privileges::CRITICAL),
-            _ => true,
+    pub const fn needed_for(
+        kind: super::levels::RequestKind,
+        latency: Option<super::levels::LatencyLevel>,
+    ) -> Privileges {
+        // a request that names no level takes its kind's default, which needs nothing
+        let Some(level) = latency else {
+            return Privileges::NONE;
+        };
+        // a level at or below its kind's default needs nothing, since its index is no lower than the default's
+        if level.index() >= super::levels::LatencyLevel::default_of(kind).index() {
+            return Privileges::NONE;
         }
+        // above it, Critical takes its own grant, and Standard its own or Critical's
+        match level {
+            super::levels::LatencyLevel::Critical => Privileges::CRITICAL,
+            super::levels::LatencyLevel::Standard => {
+                Privileges(Privileges::STANDARD.0 | Privileges::CRITICAL.0)
+            }
+            super::levels::LatencyLevel::Bulk => Privileges::NONE,
+        }
+    }
+
+    /// Whether a principal holding these privileges may ask at the latency level a request of a kind names
+    ///
+    /// It holds any one of what [`Privileges::needed_for`] asks, or that asks nothing: Critical asks for `critical`,
+    /// which `read`, `write` and `all` never imply; Standard on a whole scan, a listing or an aggregate asks for
+    /// `standard` or `critical`, which neither do (Q67); and anything at or below its kind's default asks for nothing
+    /// past what the request's own work needs
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md),
+    /// [Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind of request
+    /// * `latency` - The level the request named, if it named one
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::grants::Privileges;
+    /// use shoal_proto::shared::levels::{LatencyLevel, RequestKind};
+    ///
+    /// assert!(!Privileges::ALL.admits(RequestKind::Queries, Some(LatencyLevel::Critical)));
+    /// assert!(Privileges::ALL.admits(RequestKind::Scan, Some(LatencyLevel::Bulk)));
+    /// assert!(!Privileges::ALL.admits(RequestKind::Scan, Some(LatencyLevel::Standard)));
+    /// assert!(Privileges::ALL.union(Privileges::STANDARD).admits(RequestKind::Scan, Some(LatencyLevel::Standard)));
+    /// assert!(Privileges::READ.union(Privileges::CRITICAL).admits(RequestKind::Queries, Some(LatencyLevel::Critical)));
+    /// ```
+    #[must_use]
+    pub const fn admits(self, kind: super::levels::RequestKind, latency: Option<super::levels::LatencyLevel>) -> bool {
+        // what the level asks of this kind, of which any one held is enough
+        let needed = Privileges::needed_for(kind, latency);
+        needed.is_empty() || self.intersects(needed)
     }
 
     /// The names these privileges are written as in a file and on the wire
     ///
     /// Every privilege `all` names is written `all`, which a build from before scans reads as reading and
-    /// writing, and `critical` beside it when held, since `all` never names it; any other set is written as its
-    /// names.
+    /// writing, and `standard` and `critical` beside it when held, since `all` names neither; any other set is
+    /// written as its names.
     #[must_use]
     pub fn written(self) -> Vec<&'static str> {
-        // `all` for what it names, and `critical` by its own name
+        // `all` for what it names, and `standard` and `critical` by their own names
         if self.contains(Privileges::ALL) {
             let mut written = vec!["all"];
+            if self.contains(Privileges::STANDARD) {
+                written.push("standard");
+            }
             if self.contains(Privileges::CRITICAL) {
                 written.push("critical");
             }
@@ -393,6 +472,7 @@ impl Privileges {
             "read" => Ok(Privileges::READ),
             "write" => Ok(Privileges::WRITE),
             "scan" => Ok(Privileges::SCAN),
+            "standard" => Ok(Privileges::STANDARD),
             "critical" => Ok(Privileges::CRITICAL),
             "all" => Ok(Privileges::ALL),
             _ => Err(GrantError::UnknownPrivilege(name.trim().to_string())),
@@ -566,9 +646,11 @@ impl fmt::Display for GrantError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GrantError::UnknownPrivilege(name) => {
-                write!(f, "{name} is not a privilege; read, write, scan, critical or all")
+                write!(f, "{name} is not a privilege; read, write, scan, standard, critical or all")
             }
-            GrantError::NoPrivileges => write!(f, "a grant has to name a privilege: read, write, scan, critical or all"),
+            GrantError::NoPrivileges => {
+                write!(f, "a grant has to name a privilege: read, write, scan, standard, critical or all")
+            }
             GrantError::NoPrincipal => write!(f, "a grant has to name a principal"),
             GrantError::UnknownTable {
                 principal,
@@ -1162,17 +1244,102 @@ mod tests {
         assert_eq!(again, grants);
     }
 
-    /// A cluster holds out each privilege until its wire version is activated: `scan` below 18, `critical` below 30
+    /// `all` is read, write and scan, never `standard`: Standard on a whole scan, a listing or an aggregate is granted
+    /// by name alone, and `critical` admits it too (Q67,
+    /// [Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md))
+    #[test]
+    fn all_never_includes_standard() {
+        // nothing but its own name holds it, critical neither
+        assert!(!Privileges::ALL.contains(Privileges::STANDARD));
+        for other in [Privileges::READ, Privileges::WRITE, Privileges::SCAN, Privileges::READ_WRITE, Privileges::CRITICAL] {
+            assert!(!other.contains(Privileges::STANDARD), "{other} holds standard");
+            assert!(!Privileges::STANDARD.contains(other), "standard holds {other}");
+        }
+        // parsed by its name, and written beside `all` and before `critical`
+        assert_eq!(Privileges::parse("standard").unwrap(), Privileges::STANDARD);
+        assert_eq!(Privileges::parse("Standard, scan").unwrap(), Privileges::STANDARD.union(Privileges::SCAN));
+        let every = Privileges::parse("all, standard, critical").unwrap();
+        assert_eq!(every, Privileges::ALL.union(Privileges::STANDARD).union(Privileges::CRITICAL));
+        assert_eq!(every.written(), vec!["all", "standard", "critical"]);
+        assert_eq!(Privileges::ALL.union(Privileges::STANDARD).written(), vec!["all", "standard"]);
+        assert_eq!(Privileges::SCAN.union(Privileges::STANDARD).written(), vec!["scan", "standard"]);
+        assert_eq!(every.to_string(), "read, write, scan, standard, critical");
+        // an unknown name's refusal lists it among the privileges
+        let refused = Privileges::parse("urgent").unwrap_err().to_string();
+        assert!(refused.contains("standard"), "{refused}");
+        // a catalog reads it and writes it back as it was granted
+        let grants: Grants = serde_yaml::from_str(
+            "viewer:\n  tables:\n    Movie: [scan, standard]\n    Review: all\n  buckets:\n    Posters: [all, standard]\n",
+        )
+        .unwrap();
+        assert!(grants.on_table("viewer", "Movie").contains(Privileges::STANDARD));
+        assert!(!grants.on_table("viewer", "Review").contains(Privileges::STANDARD));
+        assert_eq!(grants.on_bucket("viewer", "Posters"), Privileges::ALL.union(Privileges::STANDARD));
+        let again: Grants = serde_yaml::from_str(&serde_yaml::to_string(&grants).unwrap()).unwrap();
+        assert_eq!(again, grants);
+    }
+
+    /// A level above its kind's default takes that level's grant, and one at or below it none: Critical takes
+    /// `critical` on every kind, Standard takes `standard` or `critical` on a whole scan, a listing or an aggregate,
+    /// and Bulk or no level takes nothing (Q67, [Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md))
+    #[test]
+    fn a_level_above_its_kinds_default_takes_its_grant() {
+        use crate::shared::levels::{LatencyLevel, RequestKind};
+        // the kinds, by their defaults
+        let bulk_kinds = [RequestKind::Scan, RequestKind::Listing, RequestKind::Aggregate];
+        let standard_kinds = [RequestKind::Queries, RequestKind::Object, RequestKind::Ordered];
+        // the principals: `all`, `all` and `standard`, `read` and `critical`, and `standard` alone
+        let all = Privileges::ALL;
+        let all_standard = Privileges::ALL.union(Privileges::STANDARD);
+        let read_critical = Privileges::READ.union(Privileges::CRITICAL);
+        let standard = Privileges::STANDARD;
+        for kind in bulk_kinds.into_iter().chain(standard_kinds) {
+            // no level, and Bulk, ask nothing of anyone
+            for held in [Privileges::NONE, all, all_standard, read_critical, standard] {
+                assert!(held.admits(kind, None), "{held} on {kind:?} unnamed");
+                assert!(held.admits(kind, Some(LatencyLevel::Bulk)), "{held} on {kind:?} at bulk");
+            }
+            // Critical asks critical, which standard never admits
+            assert_eq!(Privileges::needed_for(kind, Some(LatencyLevel::Critical)), Privileges::CRITICAL);
+            assert!(read_critical.admits(kind, Some(LatencyLevel::Critical)), "{kind:?}");
+            for held in [all, all_standard, standard] {
+                assert!(!held.admits(kind, Some(LatencyLevel::Critical)), "{held} on {kind:?} at critical");
+            }
+        }
+        // Standard above a Bulk default asks standard or critical, which all never holds
+        for kind in bulk_kinds {
+            let needed = Privileges::needed_for(kind, Some(LatencyLevel::Standard));
+            assert_eq!(needed, Privileges::STANDARD.union(Privileges::CRITICAL), "{kind:?}");
+            assert!(!all.admits(kind, Some(LatencyLevel::Standard)), "{kind:?}");
+            assert!(!Privileges::NONE.admits(kind, Some(LatencyLevel::Standard)), "{kind:?}");
+            for held in [all_standard, read_critical, standard] {
+                assert!(held.admits(kind, Some(LatencyLevel::Standard)), "{held} on {kind:?} at standard");
+            }
+        }
+        // while Standard at a Standard default asks nothing
+        for kind in standard_kinds {
+            assert_eq!(Privileges::needed_for(kind, Some(LatencyLevel::Standard)), Privileges::NONE, "{kind:?}");
+            assert!(Privileges::NONE.admits(kind, Some(LatencyLevel::Standard)), "{kind:?}");
+        }
+    }
+
+    /// A cluster holds out each privilege until its wire version is activated: `scan` below 18, `critical` below 30,
+    /// `standard` below 31
     #[test]
     fn each_privilege_is_held_out_until_its_wire_version() {
         use crate::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
         // below scans both, past scans critical alone, and from levels nothing
         let scans = SCAN_WIRE_VERSION;
         let levels = LEVELS_WIRE_VERSION;
-        assert_eq!(Privileges::held_below(scans - 1), Privileges::SCAN.union(Privileges::CRITICAL));
-        assert_eq!(Privileges::held_below(scans), Privileges::CRITICAL);
-        assert_eq!(Privileges::held_below(levels - 1), Privileges::CRITICAL);
-        assert_eq!(Privileges::held_below(levels), Privileges::NONE);
+        // and standard held out until its own version past them (Resolved #537)
+        let standard = crate::shared::protocol::STANDARD_GRANT_WIRE_VERSION;
+        let gated = Privileges::CRITICAL.union(Privileges::STANDARD);
+        assert_eq!(Privileges::held_below(scans - 1), Privileges::SCAN.union(gated));
+        assert_eq!(Privileges::held_below(scans), gated);
+        assert_eq!(Privileges::held_below(levels - 1), gated);
+        assert_eq!(Privileges::held_below(levels), Privileges::STANDARD);
+        assert_eq!(Privileges::held_below(standard - 1), Privileges::STANDARD);
+        assert_eq!(Privileges::held_below(standard), Privileges::NONE);
         // a catalog held out below levels keeps everything but critical, and names each grant that held it
         let mut grants = Grants::default();
         grants.grant("urgent", "Movie", Privileges::READ.union(Privileges::CRITICAL));

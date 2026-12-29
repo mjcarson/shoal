@@ -1488,8 +1488,10 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
     ///
     /// A level is named only to a node whose hello ack said it reads levels; a node built before them is asked at
     /// the default, since it would refuse the page's flag. Critical needs the `critical` grant on the table, or
-    /// on the bucket a listing reads, and is refused by name without it. It is no part of the scan's identity, so
-    /// a scan resumed from a token may name another
+    /// on the bucket a listing reads, and is refused by name without it; Standard, above these kinds' default, needs
+    /// `standard` or `critical` there, and is refused by name without either
+    /// ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md)). It is no part of the
+    /// scan's identity, so a scan resumed from a token may name another
     /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
     ///
     /// # Arguments

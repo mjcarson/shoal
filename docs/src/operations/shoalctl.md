@@ -190,7 +190,8 @@ Shortcut mode (`app.rs:402-432`):
 The status bar shows the tab's level (`latency: default`, critical in red, bulk in grey). Every query the tab runs is
 asked at it, a `SELECT` through `client.at(..)` and a scan, listing or ordered scan by its builder's `.latency(..)`; a
 query's own `AT <level>` ([SHQL](../api/shql.md#a-latency-level-at)) wins over the tab's. Critical is refused by name
-unless the principal holds `critical` on what the query names.
+unless the principal holds `critical` on what the query names, and Standard on a scan or a listing unless it holds
+`standard` or `critical` there ([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
 
 Query box, when the completion menu is open (`TabState::handle_query_input`,
 `shoalctl/src/components/tab.rs`):

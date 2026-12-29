@@ -596,7 +596,9 @@ async fn a_listing_needs_the_buckets_scan_grant() -> Result<(), TestError> {
 
 /// An object's operation and a bucket's listing at Critical need `critical` on the bucket, which `all` never implies:
 /// without it each is refused `Unauthorized` by name, naming `critical`; with it each is answered; and at Standard or
-/// Bulk each needs nothing past what it did ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+/// Bulk each needs nothing past what it did ([F173](../../docs/src/features/latency-levels-on-the-wire.md)), ~~a
+/// listing at Standard included~~, which needs `standard` or `critical` since Resolved #537
+/// (`a_standard_listing_needs_its_grant`)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_critical_object_or_listing_needs_its_grant() -> Result<(), TestError> {
     let _turn = turn();
@@ -649,9 +651,12 @@ async fn a_critical_object_or_listing_needs_its_grant() -> Result<(), TestError>
             other.map(|object| object.map(|object| object.path))
         ),
     }
-    // at Standard and Bulk the owner gets and lists as before
+    // at Standard and Bulk the owner gets as before, and lists at Bulk, since Standard on a listing takes a grant of
+    // its own (Resolved #537)
     for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
         assert_eq!(owner.bucket::<Posters>().latency(level).get("paged/1").await?.1, bytes(100, 1));
+    }
+    for level in [LatencyLevel::Bulk] {
         let mut listing = owner.bucket::<Posters>().list().latency(level).start().await?;
         let mut got = Vec::new();
         while let Some(object) = listing.next().await {
@@ -670,6 +675,83 @@ async fn a_critical_object_or_listing_needs_its_grant() -> Result<(), TestError>
         got.push(object?);
     }
     assert_eq!(paths_once(&got).len(), 6, "the pager could not list at critical");
+    drop(pool);
+    Ok(())
+}
+
+/// A bucket's listing at Standard, above its kind's default of Bulk, needs `standard` or `critical` on the bucket beside
+/// `scan`, which `all` never implies: without either it is refused `Unauthorized` by name, naming `standard`, through
+/// its own level or its handle's, while the bucket's objects are read and written at Standard as before, which is
+/// their default; unnamed or at Bulk it lists every object; and with `standard` or `critical` it lists at Standard
+/// ([Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md), Q67)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standard_listing_needs_its_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("owner", password)
+        .user("stander", password)
+        .user("pager", password)
+        .grant_bucket("owner", "Posters", Privileges::ALL)
+        .grant_bucket("stander", "Posters", Privileges::ALL.union(Privileges::STANDARD))
+        .grant_bucket("pager", "Posters", Privileges::ALL.union(Privileges::CRITICAL));
+    let conf = conf_of(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<Media>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<MediaClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    for at in 0..5u64 {
+        owner.bucket::<Posters>().put(&format!("listed/{at}"), &bytes(100, at)).await?;
+    }
+    // the owner's listing at Standard is refused by name
+    let mut listing = owner.bucket::<Posters>().list().latency(LatencyLevel::Standard).start().await?;
+    match listing.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("list bucket Posters at standard"), "{msg}");
+        }
+        other => panic!("a listing at standard was not refused: {:?}", other.map(|object| object.map(|object| object.path))),
+    }
+    // and through its handle at Standard, whose get and put are answered as ever, Standard being an object's default
+    let standard = owner.bucket::<Posters>().latency(LatencyLevel::Standard);
+    assert_eq!(standard.get("listed/1").await?.1, bytes(100, 1));
+    standard.put("listed/5", &bytes(100, 5)).await?;
+    let mut listing = standard.list().start().await?;
+    match listing.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => assert_eq!(code, ErrorCode::Unauthorized, "{msg}"),
+        other => panic!(
+            "a listing through a handle at standard was not refused: {:?}",
+            other.map(|object| object.map(|object| object.path))
+        ),
+    }
+    // unnamed and at Bulk the owner lists every object
+    for level in [None, Some(LatencyLevel::Bulk)] {
+        let mut builder = owner.bucket::<Posters>().list();
+        if let Some(level) = level {
+            builder = builder.latency(level);
+        }
+        let mut listing = builder.start().await?;
+        let mut got = Vec::new();
+        while let Some(object) = listing.next().await {
+            got.push(object?);
+        }
+        assert_eq!(paths_once(&got).len(), 6, "the owner could not list at {level:?}");
+    }
+    // the stander, granted `standard`, and the pager, whose `critical` admits it too, list at Standard
+    for user in ["stander", "pager"] {
+        let client = connect(user).await?;
+        let mut listing = client.bucket::<Posters>().list().latency(LatencyLevel::Standard).start().await?;
+        let mut got = Vec::new();
+        while let Some(object) = listing.next().await {
+            got.push(object?);
+        }
+        assert_eq!(paths_once(&got).len(), 6, "{user} could not list at standard");
+    }
     drop(pool);
     Ok(())
 }

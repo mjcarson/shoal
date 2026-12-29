@@ -71,7 +71,7 @@ auth:
 ```
 
 - **`Privileges`** is ~~two bits, `READ` and `WRITE`~~ ~~three bits since
-  [F140](scan-frames.md)~~ four bits since [F173](latency-levels-on-the-wire.md), `READ`, `WRITE`, `SCAN` and `CRITICAL` (below), written as a list of names or one string of
+  [F140](scan-frames.md)~~ ~~four bits since [F173](latency-levels-on-the-wire.md)~~ five bits since [Resolved #537](../appendix/resolved/standard-scans-granted.md), `READ`, `WRITE`, `SCAN`, `STANDARD` and `CRITICAL` (below), written as a list of names or one string of
   them; ~~`all` reads as both~~ `all` reads as every one, scanning with it, decided with the user
   on 2026-11-10, and the full set is written back as `all`. `scan` is a scan's privilege, which no
   build answers before M24's later steps; `read` never implies it, and a cluster commits none
@@ -82,12 +82,11 @@ auth:
   level needs on its table or bucket, beside the privilege its work needs. It is granted by name alone: `all` is read,
   write and scan, never `critical` (decided with the user under Q63, 2026-12-25), and the two together are written
   `[all, critical]`. A request at Critical without it is refused `Unauthorized` by name (*owner may not read Ledger at
-  critical: it holds all on it*), never lowered; Standard and Bulk need nothing, ~~since a client may always ask for less~~
-  though Standard asks for more than a whole scan's, a listing's or an aggregate's default, Bulk, and escapes every Bulk
-  limit with no grant: filed as [item 537](../appendix/known-issues.md), its question Q67, settled on 2026-12-29 that
-  Standard on those kinds is to take `standard`, a privilege of its own granted by name alone and never in `all`, which
-  `critical` admits too ([the record](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)), built by item
-  537's fix. A cluster commits no grant naming it
+  critical: it holds all on it*), never lowered. ~~Standard and Bulk need nothing, since a client may always ask for less~~
+  ~~though Standard asks for more than a whole scan's, a listing's or an aggregate's default, Bulk, and escapes every Bulk
+  limit with no grant: filed as item 537, its question Q67~~ A level at or below its kind's default needs nothing, since
+  a client may always ask for less: Bulk anywhere, and Standard on a bundle, an object's operation or an ordered scan.
+  A cluster commits no grant naming `critical`
   before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
   the activation. Since [F174](latency-levels-in-the-shard.md) it also decides a connection's place at its shard: a
   principal holding `critical` on any table or bucket, an admin, or anyone on a node that asks no authentication *may
@@ -98,6 +97,16 @@ auth:
   Critical only where what it names holds `critical` for its principal, judged as its shard drains it
   (`Access::critical_on_tables`, `critical_on` and `critical_on_bucket`), and a Critical connection is closed at its
   next frame once a recompile leaves its principal holding `critical` nowhere.
+- **`standard`**, a fifth bit since [Resolved #537](../appendix/resolved/standard-scans-granted.md), is what Standard needs where it is above its
+  kind's default: on a table for its whole scans and aggregates, on a bucket for its listing, each Bulk unless named
+  (decided with the user under [Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29),
+  2026-12-29). It is granted by name alone and never in `all`, written `[all, standard]` or `[all, standard,
+  critical]`, and `critical` admits Standard there too, since a principal that may ask ahead of every request may
+  ask for less (`Privileges::needed_for`). Without either, such a page is refused `Unauthorized` by name (*owner
+  may not scan Film at standard: it holds all on it*), never lowered, and waits in a shard's inbox as Bulk until it
+  is. A cluster commits no grant naming it before wire 31 is activated (`STANDARD_GRANT_WIRE_VERSION`), as for
+  `critical`. Before it a whole scan, a listing or an aggregate at Standard needed nothing past `scan`, and escaped
+  every Bulk limit (item 537).
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
   principal holds on a table is its grant on that name and its grant on `*` together. Since
@@ -334,7 +343,8 @@ the control state and in every config file; a new privilege is a new name. `scan
 ([F140](scan-frames.md)): a build from before it refuses the name, so every privilege is written
 `all`, which that build reads, and a cluster's committed grants hold no `scan` until every member
 reads it. `critical` is the second ([F173](latency-levels-on-the-wire.md)), held out of a cluster's grants until wire 30,
-and never part of `all`, so `all` is still a name every build reads. A grant or a revoke naming either below its wire
+and never part of `all`, so `all` is still a name every build reads. `standard` is the third
+([Resolved #537](../appendix/resolved/standard-scans-granted.md)), held out until wire 31 and never part of `all` either. A grant or a revoke naming ~~either~~ any of them below its wire
 is refused whole, naming the version it waits on, never lowered to the rest; `all` below 18 is committed as `read`
 and `write` ([Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md)).
 

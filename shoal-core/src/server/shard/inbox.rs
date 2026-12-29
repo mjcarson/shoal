@@ -573,9 +573,10 @@ impl<S: ShoalDatabase> RelayTx<S> {
     ///
     /// The shard's channel is gone.
     pub(crate) async fn send(&self, msg: ServerMsg<S>) -> Result<(), kanal::SendError> {
-        // where it will wait at the lowest, a message naming Critical counted as Standard, since whether it may wait as
-        // Critical is judged where the shard drains it, against the grants as they stand then (item 538)
-        let placement = msg.placement(|| false);
+        // where it will wait at the lowest, a message naming Critical counted as Standard and a scan's page naming
+        // Standard above its default of Bulk counted as Bulk, since whether either may wait at its level is judged
+        // where the shard drains it, against the grants as they stand then (item 538, Resolved #537)
+        let placement = msg.placement(|_| false);
         let mut lowest = self.lowest.get();
         lowest.saw(placement);
         self.lowest.set(lowest);

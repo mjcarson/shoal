@@ -1767,22 +1767,23 @@ impl Deployment {
             self.activate(shoal, model.version, shoal::shared::protocol::PROTOCOL_VERSION)
                 .await?;
         }
-        // the bootstrap committed its grants without `scan` and `critical`, which a cluster takes only
-        // once each one's wire version is activated, so the inventory's grants of them are made now that
+        // the bootstrap committed its grants without `scan`, `critical` and `standard`, which a cluster takes
+        // only once each one's wire version is activated, so the inventory's grants of them are made now that
         // they are ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
-        // [F173](../../docs/src/features/latency-levels-on-the-wire.md))
+        // [F173](../../docs/src/features/latency-levels-on-the-wire.md), Resolved #537)
         self.grant_seeded_scans(shoal, 0, shoal::shared::protocol::PROTOCOL_VERSION).await?;
         // made, so an activation grants on from here (Resolved #530)
         record.seeded_through = Some(shoal::shared::protocol::PROTOCOL_VERSION);
         self.state.save(record)
     }
 
-    /// Grant the inventory's grants of `scan` and `critical` that an activation made grantable, which its
-    /// bootstrap committed without them
+    /// Grant the inventory's grants of `scan`, `critical` and `standard` that an activation made grantable, which
+    /// its bootstrap committed without them
     ///
-    /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan` and
-    /// `critical` out of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
-    /// [F173](../../docs/src/features/latency-levels-on-the-wire.md)). What is gated between the wire they were
+    /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan`, `critical` and
+    /// `standard` out of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
+    /// [F173](../../docs/src/features/latency-levels-on-the-wire.md),
+    /// [Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md)). What is gated between the wire they were
     /// last made at and the wire activated now is granted where the inventory writes it, and nothing else of the
     /// grant; ~~each such grant is made whole on every activation~~, which undid a revoke made since, on the next
     /// `upgrade --activate` ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md)).
@@ -2799,13 +2800,13 @@ pub fn grants_from(seeded_through: Option<u8>, activated_before: u8) -> u8 {
 mod tests {
 
 
-    /// An activation grants the inventory's `scan` and `critical` only where it crosses each one's wire version, so
-    /// a revoke made since is never undone by an activation that crosses neither
+    /// An activation grants the inventory's `scan`, `critical` and `standard` only where it crosses each one's wire
+    /// version, so a revoke made since is never undone by an activation that crosses none of them
     /// ([Resolved #530](../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
     #[test]
     fn an_activation_grants_only_what_it_crosses() {
         use shoal::shared::grants::Privileges;
-        use shoal::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+        use shoal::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION, STANDARD_GRANT_WIRE_VERSION};
         // a bootstrap's grants, and an activation across both versions
         assert_eq!(super::crossed_privileges(0, LEVELS_WIRE_VERSION), Privileges::SCAN.union(Privileges::CRITICAL));
         assert_eq!(
@@ -2816,8 +2817,15 @@ mod tests {
         assert_eq!(super::crossed_privileges(SCAN_WIRE_VERSION, LEVELS_WIRE_VERSION), Privileges::CRITICAL);
         // one across the scans' version alone
         assert_eq!(super::crossed_privileges(SCAN_WIRE_VERSION - 1, SCAN_WIRE_VERSION), Privileges::SCAN);
-        // and an activation past both, or none at all, grants nothing
-        assert_eq!(super::crossed_privileges(LEVELS_WIRE_VERSION, LEVELS_WIRE_VERSION + 1), Privileges::NONE);
+        // one across the standard grant's version alone, and a bootstrap's across all three (Resolved #537)
+        assert_eq!(super::crossed_privileges(LEVELS_WIRE_VERSION, STANDARD_GRANT_WIRE_VERSION), Privileges::STANDARD);
+        assert_eq!(
+            super::crossed_privileges(0, STANDARD_GRANT_WIRE_VERSION),
+            Privileges::SCAN.union(Privileges::CRITICAL).union(Privileges::STANDARD)
+        );
+        // and an activation past every one, or none at all, grants nothing
+        let newest = STANDARD_GRANT_WIRE_VERSION;
+        assert_eq!(super::crossed_privileges(newest, newest + 1), Privileges::NONE);
         assert_eq!(super::crossed_privileges(LEVELS_WIRE_VERSION, LEVELS_WIRE_VERSION), Privileges::NONE);
         // a bootstrap whose grants never finished is owed them all at the next activation, one whose grants were made
         // is owed nothing until a version past them, and a record from before keeps the wire it found active

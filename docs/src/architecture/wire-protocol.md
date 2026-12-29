@@ -36,10 +36,10 @@ id" check possible — and `Header::request_payload_len`'s "shorter than the tra
 check beside it.
 
 `version` is `PROTOCOL_VERSION`, ~~currently 1~~ ~~currently 3~~ ~~**currently 4**~~ ~~**28 since
-O214**~~ ~~**29 since [F172](../features/scrub-shortfall.md)**~~ **30 since [F173](../features/latency-levels-on-the-wire.md)**. ~~A frame naming
+O214**~~ ~~**29 since [F172](../features/scrub-shortfall.md)**~~ ~~**30 since [F173](../features/latency-levels-on-the-wire.md)**~~ **31 since [Resolved #537](../appendix/resolved/standard-scans-granted.md)**. ~~A frame naming
 any other version is refused.~~ Since [F48](../features/rolling-compatibility.md) a frame is read at any version from
 `MIN_PEER_VERSION` (4) up to it, the one a peer link negotiated, and a client's frames name `CLIENT_WIRE_VERSION`
-(6); a version moves with a node's own formats as well as its frames, and neither 28 nor 29 moved a frame here, nor did 30, which gates committing the `critical` grant. It went to 2 when a get's answer started carrying the index of the
+(6); a version moves with a node's own formats as well as its frames, and neither 28 nor 29 moved a frame here, nor did 30, which gates committing the `critical` grant, nor 31, which gates committing the `standard` grant. It went to 2 when a get's answer started carrying the index of the
 partitions its rows came from ([F27](../features/grouped-responses.md)), to 3 when a request
 frame started being able to carry a trace context ([F35](../features/wire-trace-context.md)),
 and to 4 when a tablet group's log gained the scrub entry and the replication lane the digest

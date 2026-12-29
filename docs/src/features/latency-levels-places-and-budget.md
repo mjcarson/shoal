@@ -120,10 +120,12 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
   pages waiting never shed a Standard one.
 - **A principal's unwritten answers share one allowance across levels** (F148's half of the budget), so a Bulk export
   whose answers its link's share holds can shed its own Standard page ([item 542](../appendix/known-issues.md)).
-- **Standard on a whole scan, a listing or an aggregate takes no grant,** and so takes Standard's places, apart from
-  Bulk's, by naming it ([item 537](../appendix/known-issues.md), its question Q67). Q67 settled on 2026-12-29 that it is
-  to take `standard`, a privilege of its own ([the record](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)),
-  which item 537's fix builds.
+- ~~**Standard on a whole scan, a listing or an aggregate takes no grant,** and so takes Standard's places, apart from
+  Bulk's, by naming it (item 537, its question Q67).~~ Since [Resolved #537](../appendix/resolved/standard-scans-granted.md)
+  it takes `standard` or `critical` on its table or bucket
+  ([Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)), and a page
+  without either waits in its shard's inbox as Bulk until it is refused. An ordered scan is Standard by its kind and
+  takes Standard's places with no grant, as Q67 chose.
 
 ## Invariants to uphold
 

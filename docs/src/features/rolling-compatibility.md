@@ -33,8 +33,12 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ ~~`PROTOCOL_VERSION` is 25 since~~
 ~~`PROTOCOL_VERSION` is 26 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md), below~~
 ~~`PROTOCOL_VERSION` is 27 since O203, below~~ ~~`PROTOCOL_VERSION` is 28 since O214, below~~
-~~`PROTOCOL_VERSION` is 29 since F172, below~~
-`PROTOCOL_VERSION` is 30 since [F173](latency-levels-on-the-wire.md), whose cluster nodes commit a grant naming
+~~`PROTOCOL_VERSION` is 29 since F172, below~~ ~~`PROTOCOL_VERSION` is 30 since F173, below~~
+`PROTOCOL_VERSION` is 31 since [Resolved #537](../appendix/resolved/standard-scans-granted.md), whose cluster nodes commit
+a grant naming `standard` only once 31 is activated (`STANDARD_GRANT_WIRE_VERSION`), at the proposer and at every
+replica, and hold it out of a bootstrap's seeded grants, for the reason 30 gave `critical` below. No frame moved at 31
+and no file, so a cluster on 30 rolls onto it and can roll back until it activates, and after it as far as its files go.
+30 came with [F173](latency-levels-on-the-wire.md), whose cluster nodes commit a grant naming
 `critical` only once 30 is activated (`LEVELS_WIRE_VERSION`), at the proposer and at every replica, and hold it out of a
 bootstrap's seeded grants: a build before it refuses a privilege's name it does not know, and could not read the
 cluster's state, as one built before scans refused `scan` ([F151](scan-wire-version.md)). No frame moved at 30 and no file. A request's latency level rides
@@ -216,6 +220,7 @@ with it:
 | Chunk files, 15 to 16 | None a 15 cannot serve: no frame moved, and a holder sizes a chunk's file by its class only once 16 is activated, so every file is a whole chunk's. A coordinator of 16 stages a write that takes a chunk past its class whole either way ([F96](chunk-file-classes.md)) | A chunk's file may be shorter than its chunk. A coordinator of 15 would stage units past it, which its holder refuses by name, but a build below 16 is refused at the hello |
 | Control log, 16 to 17 | None a 16 applies otherwise: no frame moved, a progress's term is a field a 16 drops, and until 17 is activated a 17 sets the term aside as a 16 does and takes any member's progress ([Resolved #336](../appendix/resolved/restore-drives-fenced.md)) | A restore's group refuses a drive under an older lead or of a try retried since, never moves its phase back, and answers a drive behind it with the record (`RestoreAhead`); a build below 17 is refused at the hello |
 | Control log and client lane, 17 to 18 | None a 17 applies otherwise: no frame moved, and until 18 is activated an 18 grants no connection scans and commits no grant naming `scan`, its bootstrap's seed held to the same ([F151](scan-wire-version.md), [Resolved #404](../appendix/resolved/seeded-scan-grants.md)) | A cluster's node grants a client's connection `CLIENT_CAP_SCANS` and its control log commits `scan`; a build below 18 is refused at the hello |
+| Control log, 30 to 31 | None a 30 cannot read: no frame moved, and until 31 is activated a 31 commits no grant naming `standard`, its bootstrap's seed held to the same ([Resolved #537](../appendix/resolved/standard-scans-granted.md)). A 31 refuses a whole scan, a listing or an aggregate at Standard without `standard` or `critical` whatever is activated, where a 30 served it | The control log may commit `standard`, whose name a 30 refuses; a build below 31 is refused at the hello. `shoaladm upgrade --activate` grants the inventory's `standard` again |
 | Control log, 29 to 30 | None a 29 cannot read: no frame moved, and until 30 is activated a 30 commits no grant naming `critical`, its bootstrap's seed held to the same. A 30's client names a bundle's level in flags a 29 never reads, and a page's or an operation's only to a node whose ack said it reads levels ([F173](latency-levels-on-the-wire.md)) | The control log may commit `critical`, whose name a 29 refuses; a build below 30 is refused at the hello. `shoaladm upgrade --activate` grants the inventory's `critical` again |
 | Scrub steps, 28 to 29 | None a 28 cannot read: no frame moved, and until 29 is activated a 29's scrub steps are the tag 6 a 28 applies, its files the bytes a 28 reads, with the count of groups judged short past the sidecar's payload and in a snapshot's section 2, which a 28 reads past ([F172](scrub-shortfall.md)) | A stripe group's log may carry a step of tag 9, which a 28 refuses while every 29 applies it; a build below 29 is refused at the hello. A 28 started on a 29's files reads every group's shortfall as not known, so the pass after reads uncounted |
 | Archive maps, 27 to 28 | None a 27 cannot read: no frame moved, and until 28 is activated a 28 writes every run of its archive maps with its footer whole, the `SHOALRUN` bytes a 27 reads ([O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)) | A node's commits write paged runs: a `SHOALRN2` trailer is no run a 27 reads, so a 27 started on that map refuses it, and a node is never rolled back past 28 once it has flushed; a build below 28 is refused at the hello. A standalone node pages from its start, and is never rolled back past 28 once it has flushed a map |
@@ -333,6 +338,8 @@ into a new directory. The refusals say so now rather than naming a milestone.
   `CLIENT_WIRE_VERSION`, which went to 6 with it.
 - **A forward crosses only between nodes whose data lane grants `CAP_NAMED_BUNDLES_V1`**, since it carries a client's
   bundle whole and a bundle's bytes moved with the client wire (Resolved #453).
+- **No grant naming `standard` commits before wire 31 is activated** (`STANDARD_GRANT_WIRE_VERSION`), as for `critical`
+  below, the apply judging every row of `Privileges::GATED` ([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
 - **No grant naming `critical` commits before wire 30 is activated** (`LEVELS_WIRE_VERSION`), at the proposer, at
   every replica from committed state alone, and in a bootstrap's seeded grants (`Privileges::held_below`), since a build
   before it refuses a privilege's name it does not know and could not read the cluster's state. **A client names a scan page's or an object operation's level

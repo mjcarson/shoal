@@ -188,7 +188,9 @@ is a level with no statement after it. The statement's own parser never sees the
 refusal of the rest to its place in the whole query. The client's text entry points (`scan_text`, `aggregate_text`,
 `list_text`, `ordered_text`) and shoalctl's query bar take it; a caller that parses a `SELECT` itself splits the prefix
 with `latency_prefix` and sends the rest through `client.at(level)`. A level is judged where the request is admitted:
-`AT CRITICAL` needs the `critical` privilege on what the statement names.
+`AT CRITICAL` needs the `critical` privilege on what the statement names, and `AT STANDARD` on a whole scan, an aggregate
+or a `LIST` needs `standard` or `critical` there, since each one's default is Bulk
+([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
 
 ## What it does not support
 

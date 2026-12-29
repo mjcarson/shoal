@@ -296,7 +296,9 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
     ///
     /// Named only to a node whose hello ack said it reads levels; a node built before them is asked at the
     /// default, since it would refuse the operation's flag. Critical needs the `critical` grant on the bucket, and
-    /// is refused by name without it ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    /// is refused by name without it ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)); a listing
+    /// through the handle at Standard, above a listing's default of Bulk, needs `standard` or `critical` on it
+    /// ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md)).
     ///
     /// # Arguments
     ///

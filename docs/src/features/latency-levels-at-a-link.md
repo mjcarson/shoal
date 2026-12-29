@@ -135,8 +135,9 @@ levels:
   delivery (2026-12-27); a gate that opens for a scan alone is
   [X46](../future-work/scans/spikes.md#x46-a-links-gate-for-a-bulk-scan-alone-priced)'s to price.
 - **A Standard scan of resident rows may fill its link.** That is what a Standard request is under W43, and a whole
-  scan, a listing or an aggregate is Standard by naming it, with no grant ([item 537](../appendix/known-issues.md)) until
-  item 537's fix builds [Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)'s `standard`. What it
+  scan, a listing or an aggregate is Standard by naming it, ~~with no grant (item 537) until
+  item 537's fix builds Q67's `standard`~~ with `standard` or `critical` since
+  [Resolved #537](../appendix/resolved/standard-scans-granted.md). What it
   costs another Standard request beside it was M40's exit's to measure (`m40-exit`), which [ran no Standard
   scan](../future-work/scans/m40-exit.md), so it is still unmeasured.
 - **A client of an older build keeps one scan pool.** A Standard page and a Bulk one may share a connection, and

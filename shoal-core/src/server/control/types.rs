@@ -5103,6 +5103,18 @@ impl ControlState {
                 ),
             );
         }
+        // nor one naming any other privilege `Privileges::GATED` holds out, `standard` below its own wire version among
+        // them: judged from the one table the proposer reads too, so a privilege gated after these two is never applied
+        // early by a replica that names only them, as `standard` was until it was looked for here
+        // ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
+        let activated = self.activated_wire();
+        let held = privileges.without(privileges.without(Privileges::held_below(activated)));
+        if !held.is_empty() {
+            return ControlResponse::refused(
+                RefusalKind::WireVersion,
+                GrantError::NotYetGrantable { held, activated }.to_string(),
+            );
+        }
         // the name has to be one the schema serves, once the initialization recorded which;
         // before it, the proposer resolved the name against its own schema
         if !self.tables.is_empty() {
@@ -7164,6 +7176,73 @@ mod tests {
         ));
         let grants = &state.policy.as_ref().expect("a policy").grants;
         assert_eq!(grants.on_table("pager", "Note"), Privileges::ALL.union(Privileges::CRITICAL));
+    }
+
+    /// No replica applies a grant naming `standard` before its own wire version is activated, even past the levels',
+    /// and every one applies it after, from committed state alone; `all` and `critical` never name it, so they apply at
+    /// the levels' version ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
+    #[test]
+    fn a_standard_grant_is_refused_at_apply_below_its_wire_version() {
+        use crate::shared::grants::Privileges;
+        use crate::shared::protocol::{LEVELS_WIRE_VERSION, PROTOCOL_VERSION, STANDARD_GRANT_WIRE_VERSION};
+        // a cluster bootstrapped with no grants, every wire version to the levels' activated
+        let mut state = ControlState::default();
+        let node = NodeId::mint();
+        assert!(matches!(
+            state.apply(&ControlCommand::Bootstrap {
+                cluster: ClusterId::mint(),
+                policy: Cluster::default().policy(),
+                member: member(node, "a"),
+            }),
+            ControlResponse::Applied { .. }
+        ));
+        let activate = |state: &ControlState, wire| ControlCommand::Activate {
+            op: Uuid::new_v4(),
+            principal: "admin".to_string(),
+            expected_version: state.topology_version,
+            wire,
+            members: [(node, PROTOCOL_VERSION)].into_iter().collect(),
+        };
+        assert!(STANDARD_GRANT_WIRE_VERSION > LEVELS_WIRE_VERSION);
+        let below = activate(&state, STANDARD_GRANT_WIRE_VERSION - 1);
+        assert!(matches!(state.apply(&below), ControlResponse::Applied { .. }));
+        let grant = |expected_version, privileges| ControlCommand::Grant {
+            op: Uuid::new_v4(),
+            principal: "alice".to_string(),
+            expected_version,
+            grantee: "viewer".to_string(),
+            on: GrantOn::Table,
+            name: "Note".to_string(),
+            privileges,
+        };
+        // below it a grant naming standard is refused by name, alone or beside anything else
+        let all_standard = Privileges::ALL.union(Privileges::STANDARD);
+        for privileges in [Privileges::STANDARD, all_standard, Privileges::SCAN.union(Privileges::STANDARD)] {
+            let version = state.topology_version;
+            match state.apply(&grant(version, privileges)) {
+                ControlResponse::Refused {
+                    kind: RefusalKind::WireVersion,
+                    reason,
+                } => assert!(reason.contains("standard"), "{reason}"),
+                other => panic!("a grant of {privileges} applied below the standard grant's wire version: {other:?}"),
+            }
+        }
+        // while `all` beside `critical`, which never names it, applies as it does past the levels' version
+        let version = state.topology_version;
+        let all_critical = Privileges::ALL.union(Privileges::CRITICAL);
+        assert!(matches!(state.apply(&grant(version, all_critical)), ControlResponse::Applied { .. }));
+        let grants = &state.policy.as_ref().expect("a policy").grants;
+        assert_eq!(grants.on_table("viewer", "Note"), all_critical);
+        // once the version is activated, every replica takes it
+        let at = activate(&state, PROTOCOL_VERSION);
+        assert!(matches!(state.apply(&at), ControlResponse::Applied { .. }));
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&grant(version, Privileges::STANDARD)),
+            ControlResponse::Applied { .. }
+        ));
+        let grants = &state.policy.as_ref().expect("a policy").grants;
+        assert_eq!(grants.on_table("viewer", "Note"), all_critical.union(Privileges::STANDARD));
     }
 
     /// A bootstrap seeds the grants it was given; a grant and a revoke are versioned and

@@ -5077,10 +5077,10 @@ where
         (!access.is_everything()).then_some(access)
     }
 
-    /// Whether a client's message that names Critical may wait as Critical in this shard's inbox
+    /// Whether a client's message that names a level above its kind's default may wait at it in this shard's inbox
     ///
-    /// Judged as the message is drained, against the grants as they stand then, by the table or bucket it names
-    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)):
+    /// Critical is judged as the message is drained, against the grants as they stand then, by the table or bucket it
+    /// names ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)):
     ///
     /// - a connection with no principal is held to nothing, on a node that asks no authentication or a connection that
     ///   did not authenticate, and an admin holds everything;
@@ -5093,30 +5093,50 @@ where
     /// One not admitted waits as Standard, and is refused by name when it is handled if what it names does not hold
     /// `critical` then.
     ///
+    /// Standard is judged so only for a scan's page whose kind defaults to Bulk, a whole scan's, a listing's or an
+    /// aggregate's, by the table it reads or the bucket it lists holding `standard` or `critical`; one not admitted
+    /// waits as Bulk, to be refused by name when it is handled
+    /// ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)). Any other level, and Standard
+    /// on any other message, is admitted.
+    ///
     /// # Arguments
     ///
-    /// * `msg` - The message, one that names Critical
-    fn admits_critical(&self, msg: &ServerMsg<D>) -> bool
+    /// * `msg` - The message
+    /// * `level` - The level it names, above its kind's default
+    fn admits_level(&self, msg: &ServerMsg<D>, level: LatencyLevel) -> bool
     where
         for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
             CheckBytes<Strategy<Validator<ArchiveValidator<'b>, SharedValidator>, rkyv::rancor::Error>>,
     {
-        // the connection it came on: only a client's bundle, page or object operation names Critical
+        // the connection it came on: only a client's bundle, page or object operation names a level
         let client = match msg {
             ServerMsg::Client { peer, .. } => peer,
             ServerMsg::ScanFrame { client, .. } | ServerMsg::Object { client, .. } => client,
             _ => return false,
         };
-        // judged by what its principal holds on what it names
-        self.critical_access(client, |access| match msg {
-            // a bundle, by every table it names
-            ServerMsg::Client { data, .. } => critical_bundle::<D>(access, data),
-            // a scan's page, by the table it reads or the bucket it lists
-            ServerMsg::ScanFrame { page, .. } => scan::page_holds_critical::<D>(access, page),
-            // an object operation, by its bucket
-            ServerMsg::Object { op, .. } => object_holds_critical::<D>(access, op),
-            _ => false,
-        })
+        match level {
+            // Critical, judged by what its principal holds on what it names
+            LatencyLevel::Critical => self.judged_access(client, |access| match msg {
+                // a bundle, by every table it names
+                ServerMsg::Client { data, .. } => critical_bundle::<D>(access, data),
+                // a scan's page, by the table it reads or the bucket it lists
+                ServerMsg::ScanFrame { page, .. } => scan::page_holds::<D>(access, page, Privileges::CRITICAL),
+                // an object operation, by its bucket
+                ServerMsg::Object { op, .. } => object_holds_critical::<D>(access, op),
+                _ => false,
+            }),
+            // Standard, which only a scan's page whose kind defaults to Bulk asks a grant for
+            LatencyLevel::Standard => match msg {
+                ServerMsg::ScanFrame { page, .. } => {
+                    // `standard` or `critical` on the table it reads or the bucket it lists
+                    let needed = Privileges::needed_for(page.request_kind(), Some(LatencyLevel::Standard));
+                    needed.is_empty() || self.judged_access(client, |access| scan::page_holds::<D>(access, page, needed))
+                }
+                _ => true,
+            },
+            // Bulk is no kind's above its default
+            LatencyLevel::Bulk => true,
+        }
     }
 
     /// Judge what a connection's principal holds now by a test of it, or admit a connection held to nothing
@@ -5127,7 +5147,7 @@ where
     ///
     /// * `client` - The connection
     /// * `judge` - What its principal's grants must pass, asked of neither a connection with no principal nor an admin
-    fn critical_access(&self, client: &Uuid, judge: impl FnOnce(&Access) -> bool) -> bool {
+    fn judged_access(&self, client: &Uuid, judge: impl FnOnce(&Access) -> bool) -> bool {
         // nobody on this shard authenticated, which is every server requiring nothing
         if self.principals.is_empty() {
             return true;
@@ -5339,10 +5359,12 @@ where
             if !held.contains(needed) {
                 refused[offset] = true;
                 denied.push((offset, table, format!("{} may not {needed} {table}: it holds {held} on it", principal())));
-            } else if !held.admits(latency) {
-                // allowed the work but not the level it asked for, which is refused rather than lowered
+            } else if !held.admits(RequestKind::Queries, latency) {
+                // allowed the work but not the level it asked for, which is refused rather than lowered: only Critical
+                // is above a bundle's default
                 refused[offset] = true;
-                denied.push((offset, table, format!("{} may not {needed} {table} at critical: it holds {held} on it", principal())));
+                let level = LatencyLevel::or_default(latency, RequestKind::Queries).name();
+                denied.push((offset, table, format!("{} may not {needed} {table} at {level}: it holds {held} on it", principal())));
             }
         }
         // a bundle within its grants is routed whole
@@ -6241,7 +6263,7 @@ where
             // [item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
             match LatencyLevel::or_default(latency, RequestKind::Queries) {
                 LatencyLevel::Critical
-                    if !self.critical_access(&peer, |access| bundle_holds_critical::<D>(access, archived)) =>
+                    if !self.judged_access(&peer, |access| bundle_holds_critical::<D>(access, archived)) =>
                 {
                     LatencyLevel::Standard
                 }
@@ -6509,7 +6531,9 @@ where
             }
             // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
             // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
-            if !Privileges::NONE.admits(op.latency) && !access.allows_bucket(position, Privileges::CRITICAL) {
+            if !Privileges::NONE.admits(RequestKind::Object, op.latency)
+                && !access.allows_bucket(position, Privileges::CRITICAL)
+            {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
                 let why = format!("{principal} may not {verb} bucket {} at critical", ops.name());
                 let reply = objects::failure_reply(op.id, ErrorCode::Unauthorized, &why, attempt, &span);
@@ -8547,9 +8571,10 @@ where
     /// comes after its opening on the mesh, so nothing it sends is drained before it
     /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md)).
     ///
-    /// A client's message that names Critical waits as Critical only where [`Shard::admits_critical`] admits it, against
-    /// its own table's or bucket's grant as the grants stand now
-    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+    /// A client's message that names a level above its kind's default waits at it only where [`Shard::admits_level`]
+    /// admits it, against its own table's or bucket's grant as the grants stand now: Critical
+    /// ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)), and Standard on a scan's page whose
+    /// kind defaults to Bulk ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)).
     ///
     /// # Arguments
     ///
@@ -8570,8 +8595,9 @@ where
             return;
         }
         // anything else waits at its level, Critical only where its own table or bucket holds `critical` for its
-        // principal, beside the arrival it was stamped with as it was drained
-        let placement = msg.placement(|| self.admits_critical(&msg));
+        // principal and a scan's Standard above its default of Bulk only where it holds `standard` or `critical`,
+        // beside the arrival it was stamped with as it was drained
+        let placement = msg.placement(|level| self.admits_level(&msg, level));
         let arrived = self.arrival(&msg);
         self.inbox.push((arrived, msg), placement);
     }

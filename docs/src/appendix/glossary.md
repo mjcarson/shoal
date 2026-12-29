@@ -467,7 +467,8 @@ bucket's `scan` grant, at `Quorum` unless asked ([F158](../features/bucket-listi
 
 **Latency level** — How urgent a request says it is: `Critical`, `Standard` or `Bulk` (`LatencyLevel`), in two of its
 frame header's flags, `00` for its kind's default: Standard for a bundle, an object operation and an ordered scan, Bulk
-for a whole scan, a listing and an aggregate. Critical needs the `critical` **privilege**. Named by
+for a whole scan, a listing and an aggregate. Critical needs the `critical` **privilege**, and Standard where it is
+above its kind's default `standard` or `critical`. Named by
 `SendOptions::latency`, `client.at(..)`, a builder's `.latency(..)` or SHQL's `AT <level>`; a scan page or an object
 operation carries one only to a node whose hello ack set `READS_LATENCY_LEVELS`
 ([F173](../features/latency-levels-on-the-wire.md)). Distinct from a read's **level** (`ReadLevel`), which says what state
@@ -565,7 +566,9 @@ in memory, a list of names in a file and on the control lane. See
 [F77](../features/authorization.md). Since [F140](../features/scan-frames.md) a third,
 `scan`, a table read whole a page at a time, which `read` never implies and `all` includes. Since
 [F173](../features/latency-levels-on-the-wire.md) a fourth, `critical`, a request at the Critical **latency level**,
-granted by name alone and never part of `all`.
+granted by name alone and never part of `all`. Since [Resolved #537](resolved/standard-scans-granted.md) a fifth,
+`standard`, a whole scan, a listing or an aggregate at Standard, above its default of Bulk, granted by name alone and
+never part of `all`, which `critical` admits too.
 
 **Partition** — The unit of storage, caching, eviction, and IO, addressed by a `u64` partition
 key. A sorted partition holds a `BTreeMap` of rows; an unsorted partition holds exactly one

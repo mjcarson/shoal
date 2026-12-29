@@ -11,7 +11,12 @@
 //!
 //! **A level never widens a grant.** Critical is taken only by a principal granted `critical` on what it asks of,
 //! and `all` never holds it ([Q63](../../../docs/src/future-work/scans/contract.md#q63-the-latency-levels-a-request-names-2026-12-25)).
-//! Standard and Bulk take none, since a client may always ask for less.
+//! ~~Standard and Bulk take none, since a client may always ask for less.~~ A level above its kind's default takes
+//! that level's grant, and one at or below it none, since a client may always ask for less
+//! ([Q67](../../../docs/src/future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)):
+//! Standard on a whole scan, a listing or an aggregate, whose default is Bulk, takes `standard` or `critical`
+//! ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)), and Bulk on anything, or Standard
+//! on a bundle, an object operation or an ordered scan, takes none (`Privileges::needed_for`).
 //!
 //! **A node that reads no level runs a request at its kind's default**, never refuses it for its level. A bundle's
 //! level bits are read by no build before levels; a scan page and an object operation name one only to a node whose

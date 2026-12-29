@@ -81,7 +81,8 @@ pub struct ClusterRecord {
     /// Absent in a record written before F103, whose every cluster ran mutual TLS.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plaintext_lanes: bool,
-    /// The wire version through which the inventory's grants of what a bootstrap held out (`scan`, `critical`) were
+    /// The wire version through which the inventory's grants of what a bootstrap held out (`scan`, `critical`,
+    /// `standard`) were
     /// last made: 0 from a bootstrap's `Initialize` until its grants are made, then the wire they were made at, which
     /// the next activation grants on from ([Resolved #530](../../../docs/src/appendix/resolved/seeded-grants-on-crossing.md))
     ///

@@ -1326,17 +1326,30 @@ impl<D: ShoalDatabase> ServerMsg<D> {
     ///
     /// # Arguments
     ///
-    /// * `admits_critical` - Whether this message may wait as Critical, asked only of a client's bundle, scan page or
-    ///   object operation that names Critical, and only once: the shard judges it against the grant of the table or
-    ///   bucket it names, as the grants stand as it drains it, and one it does not admit is waited as Standard and
-    ///   refused by name where it is handled; a connection's relay never admits one, so its fences wait behind it
-    ///   ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md))
+    /// * `admits` - Whether this message may wait at the level it names, asked only of a client's bundle, scan page or
+    ///   object operation that names a level above its kind's default, and only once: Critical on any of them
+    ///   ([item 538](../../../docs/src/appendix/resolved/critical-judged-by-table.md)), or Standard on a scan's page
+    ///   whose kind defaults to Bulk ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)).
+    ///   The shard judges it against the grant of the table or bucket it names, as the grants stand as it drains it,
+    ///   and one it does not admit waits a level down, Critical as Standard and Standard as Bulk, to be refused by
+    ///   name where it is handled; a connection's relay never admits one, so its fences wait behind it
     #[must_use]
-    pub fn placement(&self, admits_critical: impl FnOnce() -> bool) -> Placement {
-        // a client's message at the level it named or its kind's default, Critical only where it is admitted
-        let named = |level: Option<LatencyLevel>, kind: RequestKind| match LatencyLevel::or_default(level, kind) {
-            LatencyLevel::Critical if !admits_critical() => Placement::At(QueueLevel::Standard),
-            level => Placement::At(QueueLevel::of(level)),
+    pub fn placement(&self, admits: impl FnOnce(LatencyLevel) -> bool) -> Placement {
+        // a client's message at the level it named or its kind's default, above that default only where it is admitted
+        let named = |level: Option<LatencyLevel>, kind: RequestKind| {
+            // the level it named, or its kind's default
+            let level = LatencyLevel::or_default(level, kind);
+            // a level above its kind's default takes a grant, judged where the shard drains it
+            let asks = !crate::shared::grants::Privileges::needed_for(kind, Some(level)).is_empty();
+            if asks && !admits(level) {
+                // not admitted: a level down, Critical as Standard and Standard as Bulk
+                let lowered = match level {
+                    LatencyLevel::Critical => QueueLevel::Standard,
+                    LatencyLevel::Standard | LatencyLevel::Bulk => QueueLevel::Bulk,
+                };
+                return Placement::At(lowered);
+            }
+            Placement::At(QueueLevel::of(level))
         };
         match self {
             // what must never wait behind a request, in the order it came

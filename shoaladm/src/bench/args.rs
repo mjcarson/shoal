@@ -394,7 +394,8 @@ pub struct BenchRunArgs {
     pub bundles: Option<List<usize>>,
     /// The latency levels every arm runs at, comma separated: critical, standard, bulk; each level an arm of its own
     /// named `at-<level>` before its event, and every arm at its requests' defaults if not given (F180). Critical
-    /// needs the `critical` grant on a node that authenticates
+    /// needs the `critical` grant on a node that authenticates, and Standard on a scan arm or event `standard` or
+    /// `critical` (Resolved #537)
     #[clap(long, value_parser = list::<LatencyLevel>)]
     pub levels: Option<List<LatencyLevel>>,
     /// The events, comma separated: none, kill, stop, rebalance, decommission, remove, repair, backup,

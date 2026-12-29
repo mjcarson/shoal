@@ -589,13 +589,84 @@ async fn a_critical_get_of_a_table_without_its_grant_waits_as_standard() -> Resu
 fn the_logs_completions_wait_at_system() {
     use shoal::server::messages::ServerMsg;
     // where each is placed, as its Debug form, whatever its principal may name
-    let placed = |msg: ServerMsg<LevelsDb>| format!("{:?}", msg.placement(|| false));
+    let placed = |msg: ServerMsg<LevelsDb>| format!("{:?}", msg.placement(|_| false));
     assert_eq!(placed(ServerMsg::DataFlushed), "At(System)");
     assert_eq!(placed(ServerMsg::WalSealed { generation: 1 }), "At(System)");
     assert_eq!(
         placed(ServerMsg::SegmentCompacted { table: LevelsDbTableNames::Warm, generation: 1 }),
         "At(System)"
     );
+}
+
+/// A scan's page naming Standard above its kind's default of Bulk waits as Standard only where its grant admits it, and
+/// as Bulk otherwise, to be refused where it is handled; one at its kind's default asks nothing
+/// ([Resolved #537](../../docs/src/appendix/resolved/standard-scans-granted.md))
+///
+/// A whole scan's, an aggregate's and a listing's page at Standard ask the shard's judge, and wait as Bulk when it does
+/// not admit them, as a page at Critical not admitted waits as Standard (item 538); an ordered page at Standard, its
+/// default, and a page naming no level never ask it.
+#[test]
+fn an_ungranted_standard_scan_page_waits_at_bulk() {
+    use shoal::server::messages::ServerMsg;
+    use shoal::shared::partitions::PARTITION_LAYOUT;
+    use shoal::shared::protocol::scan::{ScanBody, ScanPage, ScanTarget};
+    // a page of a kind, a body and a level
+    let page = |kind: ScanTarget, body: ScanBody, latency: Option<LatencyLevel>| ServerMsg::<LevelsDb>::ScanFrame {
+        client: uuid::Uuid::new_v4(),
+        span: tracing::Span::none(),
+        page: Box::new(ScanPage {
+            page: uuid::Uuid::now_v7(),
+            scan: uuid::Uuid::now_v7(),
+            target: 1,
+            fingerprint: 2,
+            layout: PARTITION_LAYOUT,
+            kind,
+            level: None,
+            latency,
+            body,
+            tablet_bits: 12,
+            groups: false,
+            rows: 100,
+            answer_bytes: 1 << 20,
+            work: 1 << 20,
+            deadline_ms: 250,
+            tablets: [0u16].into_iter().collect(),
+            cursors: Vec::new(),
+            floors: Vec::new(),
+            terms: Vec::new(),
+            spec: Default::default(),
+        }),
+    };
+    // where each is placed, as its Debug form, and the level the judge was asked of, if it was
+    let placed = |msg: ServerMsg<LevelsDb>, admitted: bool| {
+        let mut asked = None;
+        let placement = format!("{:?}", msg.placement(|level| {
+            asked = Some(level);
+            admitted
+        }));
+        (placement, asked)
+    };
+    let standard = Some(LatencyLevel::Standard);
+    // a whole scan's, an aggregate's and a listing's page at Standard ask, waiting as Bulk unless admitted
+    for (kind, body) in [
+        (ScanTarget::Table, ScanBody::Partitions),
+        (ScanTarget::Table, ScanBody::Aggregate),
+        (ScanTarget::Listing, ScanBody::Partitions),
+    ] {
+        let refused = placed(page(kind, body, standard), false);
+        assert_eq!(refused, ("At(Bulk)".to_string(), standard), "{kind:?} {body:?}");
+        let admitted = placed(page(kind, body, standard), true);
+        assert_eq!(admitted, ("At(Standard)".to_string(), standard), "{kind:?} {body:?}");
+        // and one naming no level waits at its default of Bulk, asking nothing
+        assert_eq!(placed(page(kind, body, None), false), ("At(Bulk)".to_string(), None), "{kind:?} {body:?}");
+    }
+    // an ordered page at Standard, its default, asks nothing
+    let ordered = placed(page(ScanTarget::Ordered, ScanBody::Partitions, standard), false);
+    assert_eq!(ordered, ("At(Standard)".to_string(), None));
+    // and a page at Critical not admitted waits as Standard, as item 538 left it
+    let critical = Some(LatencyLevel::Critical);
+    let refused = placed(page(ScanTarget::Table, ScanBody::Partitions, critical), false);
+    assert_eq!(refused, ("At(Standard)".to_string(), critical));
 }
 
 /// A Critical write's answer comes ahead of a held shard's queue of Standard gets on a standalone node

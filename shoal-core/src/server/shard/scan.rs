@@ -54,6 +54,7 @@ use super::walk::{Serve, WalkAsk, WalkCall, WalkPage, WalkRefusal, AGGREGATE_WAL
 use super::{objects, Shard, ShardContact};
 use crate::server::messages::{Reply, ReplyKind};
 use crate::shared::grants::Privileges;
+use crate::shared::levels::RequestKind;
 use crate::shared::placement::TABLET_BITS;
 use crate::shared::protocol::scan::ScanTarget;
 use crate::shared::traits::{QuerySupport, TableNameSupport};
@@ -189,25 +190,36 @@ fn listed_bucket<D: ShoalDatabase>(bucket: BucketId) -> Option<(&'static str, us
     Some((ops.name(), position, TableId::of(ops.object_table())))
 }
 
-/// Whether a page's principal holds `critical` on what the page reads: the table it names, or a listing's bucket, and
-/// nothing a page names that this schema does not have
+/// Whether a page's principal holds any of some privileges on what the page reads: the table it names, or a listing's
+/// bucket, and nothing a page names that this schema does not have; an admin holds them all
 ///
-/// What a scan's page naming Critical is judged by where its shard drains it, so one its principal may not name Critical
-/// on waits as Standard, to be refused by name when it is judged
-/// ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)).
+/// What a scan's page naming a level above its kind's default is judged by where its shard drains it: one naming
+/// Critical its principal may not name Critical on waits as Standard
+/// ([item 538](../../../../docs/src/appendix/resolved/critical-judged-by-table.md)), and one naming Standard above a
+/// default of Bulk without `standard` or `critical` waits as Bulk
+/// ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md)), each to be refused by name when
+/// it is judged.
 ///
 /// # Arguments
 ///
 /// * `access` - What the page's principal holds now
 /// * `page` - The page
-pub(super) fn page_holds_critical<D: ShoalDatabase>(access: &crate::server::authorize::Access, page: &ScanPage) -> bool {
+/// * `needed` - The privileges any one of which is enough, as `Privileges::needed_for` names them
+pub(super) fn page_holds<D: ShoalDatabase>(
+    access: &crate::server::authorize::Access,
+    page: &ScanPage,
+    needed: Privileges,
+) -> bool {
+    // an admin's holds everything, `standard` and `critical` with it, though `all` names neither
+    if access.is_everything() {
+        return true;
+    }
     match page.kind {
         // a listing names its bucket, never the table it reads
-        ScanTarget::Listing => {
-            listed_bucket::<D>(BucketId(page.target)).is_some_and(|(_, position, _)| access.critical_on_bucket(position))
-        }
+        ScanTarget::Listing => listed_bucket::<D>(BucketId(page.target))
+            .is_some_and(|(_, position, _)| access.on_bucket(position).intersects(needed)),
         // a table's page, ordered or not, names its table
-        _ => D::table_of_id(TableId(page.target)).is_some_and(|table| access.critical_on(table.position())),
+        _ => D::table_of_id(TableId(page.target)).is_some_and(|table| access.on(table.position()).intersects(needed)),
     }
 }
 
@@ -3920,13 +3932,16 @@ where
                     format!("{principal} may not scan {name}: it holds {held} on it"),
                 ));
             }
-            // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
-            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
-            if !held.admits(page.latency) {
+            // and the level it asked at, refused rather than lowered: Critical needs a grant of its own
+            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)), and Standard on a whole scan
+            // or an aggregate, above its kind's default of Bulk, `standard` or `critical`
+            // ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
+            if !held.admits(page.request_kind(), page.latency) {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                let level = page.latency_level().name();
                 return Err((
                     ErrorCode::Unauthorized,
-                    format!("{principal} may not scan {name} at critical: it holds {held} on it"),
+                    format!("{principal} may not scan {name} at {level}: it holds {held} on it"),
                 ));
             }
         }
@@ -4023,12 +4038,14 @@ where
                     format!("{principal} may not list bucket {name}: it holds {held} on it"),
                 ));
             }
-            // and the level it asked at, which Critical needs a grant of its own for (F173)
-            if !held.admits(page.latency) {
+            // and the level it asked at, refused rather than lowered: Critical needs a grant of its own (F173), and
+            // Standard on a listing, above its kind's default of Bulk, `standard` or `critical` (Resolved #537)
+            if !held.admits(RequestKind::Listing, page.latency) {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                let level = page.latency_level().name();
                 return Err((
                     ErrorCode::Unauthorized,
-                    format!("{principal} may not list bucket {name} at critical: it holds {held} on it"),
+                    format!("{principal} may not list bucket {name} at {level}: it holds {held} on it"),
                 ));
             }
         }
@@ -4117,12 +4134,14 @@ where
                 ));
             }
             // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
-            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
-            if !held.admits(page.latency) {
+            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)); Standard is an ordered page's
+            // default, which takes none (Q67)
+            if !held.admits(RequestKind::Ordered, page.latency) {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                let level = page.latency_level().name();
                 return Err((
                     ErrorCode::Unauthorized,
-                    format!("{principal} may not scan {name} at critical: it holds {held} on it"),
+                    format!("{principal} may not scan {name} at {level}: it holds {held} on it"),
                 ));
             }
         }

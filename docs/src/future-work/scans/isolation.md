@@ -256,8 +256,9 @@ among one principal's scans by the same rule, a scan's turn held only once it as
 half the node's scan budget, each shed by name. Since [F178](../../features/latency-levels-places-and-budget.md) each
 latency level has places, a queue and a fair share of its own, so a Bulk export never takes a Standard page's place;
 the budget's half is still one a principal across its levels ([item 542](../../appendix/known-issues.md)), and naming
-Standard on a whole scan takes no grant ([item 537](../../appendix/known-issues.md)) until item 537's fix builds
-[Q67](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)'s `standard`. A shard's bounds on its bundles
+Standard on a whole scan takes ~~no grant (item 537) until item 537's fix builds Q67's `standard`~~ `standard` or
+`critical` since [Resolved #537](../../appendix/resolved/standard-scans-granted.md), as
+[Q67](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) settled. A shard's bounds on its bundles
 read no level ([todos](../../appendix/todos.md#a-shards-admission-of-bundles-by-level)).
 
 ### Network
