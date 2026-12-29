@@ -1543,6 +1543,12 @@ async fn cluster_server_child() {
             if let Some(bytes) = staged.object_cache.or_else(utils::object_cache_run) {
                 conf.resources.object_cache = Some(usize::try_from(bytes).unwrap_or(usize::MAX));
             }
+            // and its shard loop's poll budget, 0 for its queue's timer alone, if the test set it
+            // ([Resolved #547](../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+            if let Some(micros) = staged.loop_poll_budget_us {
+                conf.storage.loop_poll_budget =
+                    (micros > 0).then(|| Duration::from_micros(micros).into());
+            }
             // and how long what is retired is kept and how often it is looked for (F92)
             if let Some((grace, poll)) = staged.reclaim_ms {
                 conf.storage.object_timings.reclaim_grace = Duration::from_millis(grace).into();
@@ -12316,23 +12322,22 @@ async fn a_burst_on_a_leader_leaves_its_hops_answered() -> Result<(), FixtureErr
     Ok(())
 }
 
-/// A group given more writes than it commits within the write timeout sheds them (item 129)
+/// Flood one group whose followers append slowly, through its leader and a follower at once, and
+/// count each path's answers (item 129)
 ///
-/// One group's followers complete their appends a delay apart, so it commits at a bounded rate,
-/// and two bundles of writes far past what it commits in `write_timeout` are sent at once: one
-/// through its leader and one through a follower, which hops each write to the leader. Every
-/// write that could not be committed in time used to wait out the timeout in openraft's queue
-/// and be answered `OutcomeUnknown`. A leader now lets a bounded number of a group's writes into
-/// openraft and sheds one that waits for a place past a quarter of its budget, so the answers are
-/// writes that committed and writes refused `Shedding`, which is definite. The timeout is long
-/// enough for this group to commit the gate's first bound in time; a group slower than that can
-/// still end the first burst's tail unknown, and then the bound halves
-/// ([Resolved #129](../../docs/src/appendix/resolved/overload-sheds.md)). And the leader's own
-/// figures count every write its gate shed, hopped or not, under the gate
-/// ([item 357](../../docs/src/appendix/resolved/preload-sheds-waited-out.md)).
-#[tokio::test(flavor = "multi_thread")]
-async fn an_overloaded_group_sheds_rather_than_timing_out() -> Result<(), FixtureError> {
-    let mut cluster = Cluster::builder()
+/// Three nodes at a factor of three, `write_timeout` 3 s. Both followers of one group node zero
+/// leads complete each append 100 ms after the last (`SLOW_WAL`), so the group commits at a bounded
+/// rate, and 8,000 writes are sent through its leader and 8,000 through a follower at once, which
+/// hops each to the leader: far more than the group commits in its timeout. The delay is lifted
+/// before the answers are returned, so the cluster can be read and stopped.
+///
+/// # Arguments
+///
+/// * `builder` - The cluster's builder, before its nodes, factor and timeouts are set
+async fn flood_a_slowed_group(
+    builder: cluster::ClusterBuilder,
+) -> Result<(Cluster, FloodAnswers, FloodAnswers), FixtureError> {
+    let mut cluster = builder
         .cluster(3, CoreClaim::Count(1))
         .replication_factor(3)
         .write_timeout(Duration::from_secs(3))
@@ -12358,13 +12363,141 @@ async fn an_overloaded_group_sheds_rather_than_timing_out() -> Result<(), Fixtur
         flood_notes(&follower, &keys, 8_000)
     );
     let (local, hopped) = (local?, hopped?);
-    eprintln!("through the leader: {:?}; through a follower: {:?}", local.codes, hopped.codes);
+    eprintln!(
+        "through the leader: {:?}; through a follower: {:?}",
+        local.codes, hopped.codes
+    );
     // lift the delay so the cluster can be read and stopped
     for follower in [1, 2] {
         cluster
             .node_mut(follower)
             .command(&format!("SLOW_WAL {group} 0"))?;
     }
+    Ok((cluster, local, hopped))
+}
+
+/// Check that node zero's figures count every write its gate shed, its own and those hopped to it,
+/// once it has reported them (item 357)
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster, whose node zero led the flooded group
+/// * `shed` - How many writes its clients saw refused `Shedding`
+async fn leader_counts_every_shed(cluster: &mut Cluster, shed: usize) -> Result<(), FixtureError> {
+    let leader_id = cluster.node_ids()[0].clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // the leader reports its figures every few seconds, so wait for the count to reach the sheds
+    let (counted, members) = loop {
+        let view = stats_via(cluster, 0, None)?;
+        let sheds = view["members"]
+            .as_array()
+            .and_then(|members| {
+                members
+                    .iter()
+                    .find(|member| member["node"] == leader_id.as_str())
+            })
+            .map(|member| member["stats"]["write_sheds"].clone())
+            .unwrap_or_default();
+        let gate = sheds["gate"].as_u64().unwrap_or(0) as usize;
+        if gate >= shed || std::time::Instant::now() > deadline {
+            // each member's node and whether its figures are in the view, for a failure to name
+            let members: Vec<String> = view["members"]
+                .as_array()
+                .map(|members| {
+                    members
+                        .iter()
+                        .map(|member| {
+                            format!(
+                                "{} sheds {}",
+                                member["node"], member["stats"]["write_sheds"]
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            break (sheds, members);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    eprintln!("the leader counted {counted} of the {shed} writes its clients saw shed");
+    assert_eq!(
+        counted["gate"].as_u64().unwrap_or(0) as usize,
+        shed,
+        "the leader {leader_id}'s figures count {counted} sheds, and its clients saw {shed}; members {members:?}"
+    );
+    Ok(())
+}
+
+/// Check that the members' figures together count every write their clients saw shed, under
+/// whichever cause shed it, once they have reported them (item 357)
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `shed` - How many writes its clients saw refused `Shedding`
+async fn members_count_every_shed(cluster: &mut Cluster, shed: usize) -> Result<(), FixtureError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // each member reports its figures every few seconds, so wait for the sum to reach the sheds
+    let (counted, members) = loop {
+        let view = stats_via(cluster, 0, None)?;
+        let listed = view["members"].as_array().cloned().unwrap_or_default();
+        // every member's sheds summed over every cause, its gate's and its own forgotten identities'
+        let counted: u64 = listed
+            .iter()
+            .filter_map(|member| member["stats"]["write_sheds"].as_object())
+            .flat_map(|causes| causes.values().filter_map(|count| count.as_u64()))
+            .sum();
+        let counted = usize::try_from(counted).unwrap_or(usize::MAX);
+        if counted >= shed || std::time::Instant::now() > deadline {
+            // each member's node and its sheds by cause, for a failure to name
+            let members: Vec<String> = listed
+                .iter()
+                .map(|member| {
+                    format!(
+                        "{} sheds {}",
+                        member["node"], member["stats"]["write_sheds"]
+                    )
+                })
+                .collect();
+            break (counted, members);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    eprintln!(
+        "the members counted {counted} of the {shed} writes their clients saw shed: {members:?}"
+    );
+    assert_eq!(
+        counted, shed,
+        "the members' figures count {counted} sheds, and their clients saw {shed}: {members:?}"
+    );
+    Ok(())
+}
+
+/// A group given more writes than it commits within the write timeout sheds them (item 129)
+///
+/// One group's followers complete their appends a delay apart, so it commits at a bounded rate,
+/// and two bundles of writes far past what it commits in `write_timeout` are sent at once: one
+/// through its leader and one through a follower, which hops each write to the leader. Every
+/// write that could not be committed in time used to wait out the timeout in openraft's queue
+/// and be answered `OutcomeUnknown`. A leader now lets a bounded number of a group's writes into
+/// openraft and sheds one that waits for a place past a quarter of its budget, so the answers are
+/// writes that committed and writes refused `Shedding`, which is definite. The timeout is long
+/// enough for this group to commit the gate's first bound in time; a group slower than that can
+/// still end the first burst's tail unknown, and then the bound halves
+/// ([Resolved #129](../../docs/src/appendix/resolved/overload-sheds.md)). And the leader's own
+/// figures count every write its gate shed, hopped or not, under the gate
+/// ([item 357](../../docs/src/appendix/resolved/preload-sheds-waited-out.md)).
+///
+/// Its nodes run with `storage.loop_poll_budget: null`, so each path's bundle reaches the gate as
+/// a burst, as every one did before [Resolved #547](../../docs/src/appendix/resolved/log-io-held-by-a-burst.md).
+/// At the default budget the group commits several times as fast, and one path's writes can reach
+/// the gate at its own pace behind the other's burst and so never wait past its quarter, by the
+/// gate's rule: `an_overloaded_group_answers_every_write_by_name_at_the_loops_budget` floods it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overloaded_group_sheds_rather_than_timing_out() -> Result<(), FixtureError> {
+    // every loop at its queue's preempt timer alone, so both bundles reach the gate as bursts
+    let (mut cluster, local, hopped) =
+        flood_a_slowed_group(Cluster::builder().loop_poll_budget(None)).await?;
     // each failure says every code's first message, which names a refusal's reason (item 284)
     for (path, answers) in [("the leader", &local), ("a follower", &hopped)] {
         assert_eq!(
@@ -12385,31 +12518,52 @@ async fn an_overloaded_group_sheds_rather_than_timing_out() -> Result<(), Fixtur
     // reached the leader in; that some did is the point
     let committed = local.count("ok") + hopped.count("ok");
     assert!(committed > 0, "nothing committed: {local:?}, {hopped:?}");
-    // and the leader says what shed them: its gate, every one, its own and those hopped to it, on
-    // its own figures once it has reported them (item 357)
+    // and the leader says what shed them: its gate, every one, its own and those hopped to it
     let shed = local.count("Shedding") + hopped.count("Shedding");
-    let leader_id = cluster.node_ids()[0].clone();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let counted = loop {
-        let view = stats_via(&mut cluster, 0, None)?;
-        let sheds = view["members"]
-            .as_array()
-            .and_then(|members| members.iter().find(|member| member["node"] == leader_id.as_str()))
-            .map(|member| member["stats"]["write_sheds"].clone())
-            .unwrap_or_default();
-        let gate = sheds["gate"].as_u64().unwrap_or(0) as usize;
-        if gate >= shed || std::time::Instant::now() > deadline {
-            break sheds;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    eprintln!("the leader counted {counted} of the {shed} writes its clients saw shed");
-    assert_eq!(
-        counted["gate"].as_u64().unwrap_or(0) as usize,
-        shed,
-        "the leader's figures count {counted} sheds, and its clients saw {shed}"
-    );
-    Ok(())
+    leader_counts_every_shed(&mut cluster, shed).await
+}
+
+/// At the shard loop's default poll budget an overloaded group still answers every write by name,
+/// and its leader's gate counts every write it shed (item 129,
+/// [Resolved #547](../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+///
+/// The flood of `an_overloaded_group_sheds_rather_than_timing_out`, at the default budget. The
+/// group commits several times as fast there, since its links' sends and answers no longer wait for
+/// a busy loop's 100 ms timer, and which path's writes are shed is the order they reach the gate
+/// in: one path's can arrive at the gate's own pace and never be shed. And a hop that waits while
+/// the leader commits its own burst can be refused on the follower once its group forgets
+/// identities minted after its own ([Resolved #180](../../docs/src/appendix/resolved/first-write-past-identity-memory.md)),
+/// counted in the follower's figures, not the leader's gate's. So only what holds whatever the order
+/// is asserted: every write committed or shed, none answered `OutcomeUnknown`, some shed, and every
+/// shed counted in the members' figures under its cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overloaded_group_answers_every_write_by_name_at_the_loops_budget(
+) -> Result<(), FixtureError> {
+    let (mut cluster, local, hopped) = flood_a_slowed_group(Cluster::builder()).await?;
+    // every write through either path committed or was refused `Shedding`, and none given up
+    for (path, answers) in [("the leader", &local), ("a follower", &hopped)] {
+        assert_eq!(
+            answers.count("OutcomeUnknown"),
+            0,
+            "writes through {path} were answered OutcomeUnknown: {:?}, first of each: {:?}",
+            answers.codes,
+            answers.first
+        );
+        assert_eq!(
+            answers.count("ok") + answers.count("Shedding"),
+            8_000,
+            "writes through {path} were answered other than committed or shed: {:?}, first of each: {:?}",
+            answers.codes,
+            answers.first
+        );
+    }
+    // each code's first message names what refused it
+    eprintln!("first of each: {:?}; {:?}", local.first, hopped.first);
+    // far more than the group commits in its timeout, so some were shed
+    let shed = local.count("Shedding") + hopped.count("Shedding");
+    assert!(shed > 0, "nothing was shed: {local:?}, {hopped:?}");
+    // and the members' figures counted every one, whichever member and cause shed it
+    members_count_every_shed(&mut cluster, shed).await
 }
 
 /// A tablet without a quorum consumes bounded resources while the others continue (C5 M4)

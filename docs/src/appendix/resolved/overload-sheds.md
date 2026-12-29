@@ -160,7 +160,8 @@ the builds.
 
 | Test | What breaks if this is reverted |
 | --- | --- |
-| `an_overloaded_group_sheds_rather_than_timing_out` (`shoal/tests/cluster_fixture.rs`) | A group given more writes than it commits within `write_timeout` answers them `OutcomeUnknown`, through its leader and through a follower |
+| `an_overloaded_group_sheds_rather_than_timing_out` (`shoal/tests/cluster_fixture.rs`) | A group given more writes than it commits within `write_timeout` answers them `OutcomeUnknown`, through its leader and through a follower. It runs at `loop_poll_budget: null` since [Resolved #547](log-io-held-by-a-burst.md), so both paths' bundles reach the gate as bursts |
+| `an_overloaded_group_answers_every_write_by_name_at_the_loops_budget` (the same file) | The same flood at the default budget answers a write `OutcomeUnknown`, or leaves one unanswered |
 | `slow_tablet_does_not_block_other_tablets` (the same file) | A group with no quorum holds more than the gate's least bound to an unknown outcome, or sheds before anything pends |
 | `a_full_gate_hands_places_over_and_sheds_the_late`, `a_waiter_that_gave_up_is_passed_over`, `the_bound_follows_how_long_commits_take` (`server/replication/admission.rs`) | The gate's hand-over, its refusal of a late write, and its bound's movement |
 | The lab's load at 8 × 4,096 (`target/lab/r11/abload.sh`) | The loader stops on `OutcomeUnknown` about fifty seconds in |

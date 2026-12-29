@@ -4062,7 +4062,9 @@ leader's append, a vote. In the burst row a hop was answered 2.4 s late, and a f
 other leaders' appends wait the same way, so their commits lean on the rest of their quorum. A queue
 of its own for replication messages, taken ahead of client queries, would answer them within a
 slice. Not built: it changes the order the loop judges admission in, which the gates and the
-read-your-writes waits are judged by, and the row did not need it.
+read-your-writes waits are judged by, and the row did not need it. Since
+[Resolved #547](resolved/log-io-held-by-a-burst.md) the loop also polls its rings within `storage.loop_poll_budget`, so
+a link's sends and reads move in a burst; a request still waits its turn among the messages before it.
 
 ## The shard loop's yield measured on the lab
 
@@ -4071,6 +4073,12 @@ shard loop's messages, a check when the slice is not spent, and took a link's an
 queue. Both are on every query's path, and the repository's rule is a before and after on the lab for
 any change that adds work there. Not taken with the fix, which the fixture's burst row proves
 correct; the A/B is the table and object arms of the store comparison's SSD leg, before and after.
+
+**The yield's budget was measured on the lab** with [Resolved #547](resolved/log-io-held-by-a-burst.md#performance)
+(2026-12-29): one build, `storage.loop_poll_budget` `null` (#284's yield at the timer alone) against `100us`, on
+hyperion's inserts, a mixed grid arm, resident gets and a cluster of one. Only inserts moved, 1.50 times as fast; a
+resident get's p99 was higher in 13 of 16 pairs, its ranges within (O256). #284's yield itself, against none, is still
+unmeasured.
 
 [Resolved #249](resolved/an-executor-parked-with-work.md)'s fix in the glommio fork belongs in the
 same session. It takes nothing off a path, but an executor that went to sleep with work waited for

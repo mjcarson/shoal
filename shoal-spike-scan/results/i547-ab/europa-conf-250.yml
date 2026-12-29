@@ -1,0 +1,17 @@
+# I547's europa sweep (2026-12-29): two shards on cores 8 and 9, off tmdb's cpus (0-7, 16, 23) and reef's (15),
+# the client under taskset on cores 12 and 13; storage on the Optane; tracing at Warn, no remote sink
+resources:
+  cores: 2
+  exclude_cores: [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]
+  memory: "4Gi"
+storage:
+  loop_poll_budget: 250us
+  default:
+    filesystem:
+      latency_sensitive:
+        path: "/optane/i547-sweep"
+        buffer_size: 4096
+      throughput_sensitive:
+        path: "/optane/i547-sweep"
+tracing:
+  level: Warn

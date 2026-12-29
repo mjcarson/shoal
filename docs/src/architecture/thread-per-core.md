@@ -156,7 +156,10 @@ There is a third, unnamed queue — the executor's default — used by
 `glommio::spawn_local` calls that do not specify a queue: the per-client rx/tx relays
 (`shard.rs:133-134`, with a `// TODO: do this with a task queue?`) and the intent log's
 background writes (`fs/stream.rs:189`). Write completion therefore competes with client IO
-on the default queue rather than being explicitly prioritised.
+on the default queue rather than being explicitly prioritised. The shard's loop runs in that queue too, so
+everything it spawns there runs only once the loop yields. In a burst that was the queue's 100 ms timer until
+[Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md), since which the loop yields once
+`storage.loop_poll_budget` (100 µs) has passed since the last poll of its rings.
 
 `_medium_priority` is stored with a leading underscore because the field is only read when
 spawning the shutdown watcher; the handle is otherwise passed to tables at construction.

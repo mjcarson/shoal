@@ -182,6 +182,8 @@ pub struct ClusterBuilder {
     bulk_queue_bytes: Option<usize>,
     /// The object lane's queue bound, if shrunk
     object_queue_bytes: Option<usize>,
+    /// Every node's shard loop poll budget in microseconds, 0 for none, if set (Resolved #547)
+    loop_poll_budget_us: Option<u64>,
     /// The cluster's default read level, if set
     read_consistency: Option<String>,
     /// The bundle deadline, in milliseconds, if shortened
@@ -938,6 +940,22 @@ impl ClusterBuilder {
         self
     }
 
+    /// Set every node's shard loop poll budget, `None` for its queue's preempt timer alone
+    /// ([Resolved #547](../../../docs/src/appendix/resolved/log-io-held-by-a-burst.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - How long a loop that never drains runs past its executor's last poll of its rings
+    #[must_use]
+    pub fn loop_poll_budget(mut self, budget: Option<Duration>) -> Self {
+        // a budget of nothing is refused at start, so 0 stands for none on the way to the child
+        let micros = budget.map_or(0, |budget| {
+            u64::try_from(budget.as_micros()).unwrap_or(u64::MAX).max(1)
+        });
+        self.loop_poll_budget_us = Some(micros);
+        self
+    }
+
     /// Shrink the bulk lane's queue bound, so a sender waits for room chunk by chunk
     ///
     /// # Arguments
@@ -1492,6 +1510,7 @@ impl Cluster {
             snapshot_chunk_bytes: None,
             bulk_queue_bytes: None,
             object_queue_bytes: None,
+            loop_poll_budget_us: None,
             read_consistency: None,
             query_deadline_ms: None,
         }
@@ -2778,6 +2797,7 @@ fn build_membership_cluster(
             snapshot_chunk_bytes: builder.snapshot_chunk_bytes,
             bulk_queue_bytes: builder.bulk_queue_bytes,
             object_queue_bytes: builder.object_queue_bytes,
+            loop_poll_budget_us: builder.loop_poll_budget_us,
             crash_at: None,
             install_hold_ms: None,
             read_consistency: builder.read_consistency.clone(),

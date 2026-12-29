@@ -245,7 +245,8 @@ thread-local add and one throttle's check. No before and after was taken on the 
 | `a_shed_run_is_warned_of_once_then_every_interval` (`shoal-core/src/server/sheds.rs`) | Every shed is a WARN, or none is, or a cause's next warning does not say how many were shed since |
 | `a_shards_count_is_its_own_threads` (the same file) | Another shard's sheds are counted in this one's |
 | `a_preloads_sheds_name_each_member_and_cause` (`shoaladm/src/bench/orchestrate.rs`) | A failed preload's line does not name each member's causes |
-| `an_overloaded_group_sheds_rather_than_timing_out` (`shoal/tests/cluster_fixture.rs`) | The leader's figures do not count every write its gate shed, its own and those hopped to it |
+| `an_overloaded_group_sheds_rather_than_timing_out` (`shoal/tests/cluster_fixture.rs`) | The leader's figures do not count every write its gate shed, its own and those hopped to it (at `loop_poll_budget: null` since [Resolved #547](log-io-held-by-a-burst.md)) |
+| `an_overloaded_group_answers_every_write_by_name_at_the_loops_budget` (the same file) | At the default budget the members' figures do not count every shed, whichever member and cause shed it: there a hop is refused on its follower once its group forgets identities minted after its own |
 
 ## Related
 

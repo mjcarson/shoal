@@ -8038,3 +8038,15 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 | **Blocks** | Nothing |
 | **Tradeoff** | The pace is what holds a Bulk scan where a device, not a link or a shard, is what the foreground waits on: writes beside the scan, a slower device, a node whose shard runs few Standard requests. One cluster with its scan mostly on an Optane says nothing of those |
 | **Benchmark** | `m23-lab.sh` `BIGCELL_ONLY=1` as M40's exit ran it, B against a side with `device_time` loosened, the cell's read and insert p99 during over before and the whole scan's seconds beside the cell |
+
+### O256. A resident get's p99 at the loop's 100 µs poll budget, higher in 13 of 16 paired rounds on a Zen1
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Filed by [Resolved #547](resolved/log-io-held-by-a-burst.md#performance) (2026-12-29) from its lab A/B. Nothing is built for it |
+| **Impact** | **Measured; not a result by the rule.** On hyperion (Zen1, `performance`, two shards on cpus 2 and 4, [the record](../../../shoal-spike-scan/results/i547-ab/README.md)), `macro/get_resident`'s p99 over sixteen rounds was 849 µs [525, 1,099] at `storage.loop_poll_budget: 100us` against 737 [478, 1,027] at `null`, 1.15 of before, the ranges within. It was higher in 13 of 16 paired rounds, by 2 µs to 418. At `250us` it was 774 [520, 954], higher in 7 of 16. Its rate was 0.981 of before and its p50 within. The first eight rounds' median was 1.35 of before and the next eight's 0.79, so the figure moves with the batch, and the sign is what is left |
+| **Difficulty** | Low to try. Two candidates: the budget asked only while a shard's logs have I/O in flight (the alternative item 547 rejected for its answers' relays, which a read-only burst does not have), or a longer default, since 250 µs kept the inserts' gain within its ranges (39,874 ops/s [27,442, 45,069]). What a poll costs a get beside its queue is not measured: a turn's io poll per 100 µs is one `io_uring_enter` and a pass of the rings |
+| **Depends on** | [Resolved #547](resolved/log-io-held-by-a-burst.md), built |
+| **Blocks** | Nothing |
+| **Tradeoff** | Any budget gives up some of the inserts' 1.50 times: a log write waits for a poll up to the budget's length |
+| **Benchmark** | `i547-ab-host.sh` on a Zen1 lab host as Resolved #547 ran it, `macro/get_resident` and `macro/insert_unsorted`, sixteen rounds a side, the p99 paired by round |

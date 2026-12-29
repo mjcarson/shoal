@@ -1,0 +1,17 @@
+# I547's lab A/B, side `after`, the default: o156-conf.yml's layout for a four core Zen1 host (two shards on cpus 2 and 4,
+# exclude_cores [0, 3]), storage on /opt/shoal, tracing at Warn, no remote sink; only the loop's poll budget differs
+resources:
+  cores: 2
+  exclude_cores: [0, 3]
+  memory: "4Gi"
+storage:
+  loop_poll_budget: 100us
+  default:
+    filesystem:
+      latency_sensitive:
+        path: "/opt/shoal"
+        buffer_size: 4096
+      throughput_sensitive:
+        path: "/opt/shoal"
+tracing:
+  level: Warn

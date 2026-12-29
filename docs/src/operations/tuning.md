@@ -62,9 +62,9 @@ the durability barrier says so, and everything else is behind that.
   measured it**: it is not in the configuration sweep yet ([Todos](../appendix/todos.md)).
 - **`storage.loop_poll_budget`** bounds how long a shard's loop handles messages past its executor's last poll of
   its rings, 100 µs by default, so a burst never holds its logs' writes and syncs, its relays or its timers longer.
-  `null` leaves the loop to its queue's preempt timer, 100 ms. On europa 100, 250 and 500 µs were each within noise
-  of `null` on inserts, a mixed grid arm and resident gets
-  ([Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md#performance)).
+  `null` leaves the loop to its queue's preempt timer, 100 ms. On a Zen1 lab host the default ran saturated inserts
+  1.50 times as fast as `null`, and every other arm within noise; a resident get's p99 was higher in 13 of 16 paired
+  rounds, its ranges within ([Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md#performance), O256).
 - **`latency_sensitive.max_buffer_size`** is the ceiling that sizing stops at, 256 KiB by default,
   and it is the setting that matters if your rows are wide. Above it the writer is back to one
   record per DMA write and one DMA allocation per insert, with nothing left for the group commit to

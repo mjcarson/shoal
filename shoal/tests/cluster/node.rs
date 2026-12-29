@@ -285,6 +285,9 @@ pub struct StagedCluster {
     /// The object lane's queue bound, if the test shrank it (item 238)
     #[serde(default)]
     pub object_queue_bytes: Option<usize>,
+    /// The shard loop's poll budget in microseconds, 0 for none, if the test set it (Resolved #547)
+    #[serde(default)]
+    pub loop_poll_budget_us: Option<u64>,
     /// A crash point the node arms as it starts, so its next install dies there
     #[serde(default)]
     pub crash_at: Option<String>,

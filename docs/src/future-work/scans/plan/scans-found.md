@@ -3491,6 +3491,16 @@ nodes:
       details: "Found 2026-12-29 while fixing item 541, by reading the source: `DeviceState::rotational` returns `Facts::rotational`, read by `rotational_rules`, the executor split, `recovery_rate` and the object store's `Paces::of_media`. Since Resolved #541 the claim warns of it truly and a pool's readiness warns that its devices' kernels disagree; nothing else does. Its page is known-issues.md's item 552."
     acceptance:
       - integration: "A device of class hdd on a filesystem whose media the probe cannot read is served as a disk, or refused by name unless its configuration names its media"
+  - id: "O256"
+    title: "O256 A resident get's p99 at the loop's 100 µs poll budget, higher in 13 of 16 paired rounds on a Zen1"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1"]
+    description:
+      why: "Since Resolved #547 a shard's loop polls its rings 100 µs past its last poll; on hyperion a resident get's p99 was 849 µs against 737 at null over sixteen rounds, higher in 13 pairs, its ranges within."
+      what: "A resident get's p99 at the loop's default budget is level with the timer alone's, paired by round on a Zen1, and the inserts keep their gain."
+      details: "Found 2026-12-29 by item 547's lab A/B (shoal-spike-scan/results/i547-ab/README.md): sixteen rounds of macro/get_resident on hyperion, 100 µs higher in 13 of 16 pairs by 2 to 418 µs, 250 µs in 7 of 16; no range apart, so by the rule no result. Candidates are the budget asked only while a shard's logs have I/O in flight, or a longer default (250 µs kept the inserts' gain within its ranges). Nothing is built for it."
+    acceptance:
+      - performance: "A resident get's p99 at the default budget is within its timer-alone side, paired by round over sixteen rounds on a Zen1, with inserts' rate still apart above it"
 ---
 # Found on the way, any time
 

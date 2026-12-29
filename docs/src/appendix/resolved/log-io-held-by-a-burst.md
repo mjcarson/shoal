@@ -77,6 +77,23 @@ keeps up pays nothing more.
 The budget is the loop's, so it moves everything the loop hands work to: a write's log I/O, its connections'
 relays, and its timers. A cluster node's loop takes it too.
 
+**What it moved in a cluster.** The workspace run found it, by
+`an_overloaded_group_sheds_rather_than_timing_out` (item 129). That row slows one group's followers to an append every
+100 ms, then floods 8,000 writes through its leader and 8,000 through a follower at once.
+
+- **Before:** at `null` the group committed about 3,100 of them in 2.8 s, and the leader's gate shed the rest from both
+  paths.
+- **After:** at the default budget it committed 8,300 to 13,600 in 4 to 6 s, since its links' sends and answers no
+  longer wait a busy loop's 100 ms timer. Its sheds then came from its identity memory, not its gate: a write that
+  waited until its group forgot identities minted after its own was refused by name and counted on the node that
+  proposed it ([Resolved #180](first-write-past-identity-memory.md)).
+
+Every write was still committed or refused by name. But one path's 8,000 could all commit while only the other's
+were shed, so the row's claim that both paths shed failed, alone three times in three. So the row runs at
+`null`, where both paths' bundles reach the gate as bursts, the arrival it was written for. A new row floods the
+default and asserts what holds whatever the arrival: every write committed or shed, none `OutcomeUnknown`, and every
+shed counted in the members' figures under its cause. The fixture's `loop_poll_budget` sets a node's budget.
+
 ### Performance
 
 **On europa, as a guide to the default** (2026-12-29, in process). The runs used `shoal-workload` built
@@ -113,7 +130,30 @@ rounds an arm a budget, the budgets' order turned by round, and each run was a f
 Every budget is within noise of null on every figure: each range overlaps null's. The shortest, 100 µs, is
 the default.
 
-**On the lab**: the A/B at the fix's commit is taken after it, and its figures are added here.
+**On the lab** (2026-12-29, hyperion: Zen1, `performance`, [the record](../../../../shoal-spike-scan/results/i547-ab/README.md)).
+One znver1 build of `shoal-workload` at the fix's commit, `dde43714`, ran with three confs as its sides: `null` (the
+timer alone, as before), `100us` and `250us`. Each run had two shards on cpus 2 and 4 and the client on 6 and 7, on
+a wiped `/opt/shoal`, with the sides' order turned by round. There were eight rounds of four arms, and sixteen of
+`get_resident`. Medians [ranges]; a difference is a result only where the ranges are apart:
+
+| Arm, figure | `null` | `100us` | after / before | `250us` |
+| --- | --- | --- | --- | --- |
+| `insert_unsorted`, operations a second | 25,294 [20,290, 31,822] | **37,834 [33,024, 45,007]** | **1.496, apart** | 39,874 [27,442, 45,069] |
+| `insert_unsorted`, insert p50 | 96.4 ms [79.6, 188.9] | **54.3 ms [46.0, 63.4]** | **0.564, apart** | |
+| `insert_unsorted`, insert p99 | 605 ms [452, 706] | 487 ms [398, 618] | 0.805 | 491 ms [399, 556] |
+| `grid/unsorted/r50/1024`, operations a second | 8,036 [7,827, 8,267] | 8,068 [7,778, 8,183] | 1.004 | 8,023 [7,846, 8,075] |
+| `grid/unsorted/r50/1024`, read p99 | 406 µs [394, 437] | 419 µs [382, 504] | 1.033 | 402 µs [377, 536] |
+| `grid/unsorted/r50/1024`, write p99 | 14.8 ms [13.4, 16.5] | 15.0 ms [14.6, 16.4] | 1.016 | 15.0 ms [14.2, 16.1] |
+| `get_resident` (16 rounds), operations a second | 52,557 [48,668, 56,883] | 51,568 [44,219, 55,299] | 0.981 | 53,841 [46,402, 55,977] |
+| `get_resident` (16 rounds), get p99 | 737 µs [478, 1,027] | 849 µs [525, 1,099] | 1.152 | 774 µs [520, 954] |
+| `cluster/overhead/nodes/1`, operations a second | 5,780 [5,717, 5,813] | 5,749 [5,724, 5,817] | 0.995 | 5,747 [5,681, 5,792] |
+| `cluster/overhead/nodes/1`, write p99 | 17.3 ms [17.0, 19.7] | 17.4 ms [17.1, 19.7] | 1.004 | 18.7 ms [17.4, 20.0] |
+
+**Saturated inserts gain half again**, the one result: a burst of inserts never drains its queue, so without the
+budget each write's log I/O waited the loop's 100 ms timer a step, and the client's window of writes waited with
+it. Nothing else is apart. A resident get's p99 at `100us` was higher than `null`'s in 13 of 16 paired rounds, by 2 µs
+to 418, its ranges within. That is no result by the rule, but it is filed as
+[O256](../optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1).
 
 ## Alternatives rejected
 
@@ -142,10 +182,15 @@ the default.
 
 ## Still open
 
+- A resident get's p99 at the default budget was higher than the timer alone's in 13 of 16 paired rounds on a Zen1,
+  its ranges within ([O256](../optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1)).
 - A Critical get beside Standard saturation still waits for O253's two waits: its frame's readiness, reaped only
   at a poll, and its woken queue's turn behind the busy queue's next poll
   ([O253](../optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)). The budget
   bounds the first at 100 µs past the loop's last poll; neither is this item's.
+- At the default budget an overloaded group sheds by its identity memory before its gate, and which path's writes are
+  shed is the order they arrive in. Both are definite and counted, and neither is new, but the gate's quarter of its
+  budget no longer decides most sheds in the fixture's flood.
 - No row measures a cluster node's write behind a held burst. Its WAL's writer and its groups' tasks are spawned
   on the loop's executor too, and are polled within the budget now.
 
@@ -155,6 +200,7 @@ the default.
 | --- | --- |
 | `levels::a_critical_writes_answer_is_not_held_behind_the_standard_queue` (no longer ignored) | The Critical write is answered 2,000th of 2,001 |
 | `levels::a_writes_answer_is_not_held_behind_the_burst_it_came_before` | A write sent ahead of the burst is answered 2,000th of 2,001 |
+| `cluster_fixture::an_overloaded_group_answers_every_write_by_name_at_the_loops_budget` | Nothing of this fix's own: it holds the default budget's flood to answering every write committed or shed, and to every shed counted under its cause, which item 129's row, at `null` since, no longer asserted there |
 | `conf::tests::a_loop_poll_budget_is_read_and_zero_refused` (`shoal-core`) | The budget is not read, `null` is not taken as the timer alone, its default is not 100 µs, or a budget of nothing is taken |
 
 ## Related
@@ -166,3 +212,5 @@ the default.
 - [O224](../optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short):
   `yield_if_past`, a scan step's own clock
 - [F174](../../features/latency-levels-in-the-shard.md): a shard's loop and its tasks by level
+- [Resolved #129](overload-sheds.md) and [Resolved #180](first-write-past-identity-memory.md): the gate and the identity
+  memory whose sheds the budget moved between, in item 129's row
