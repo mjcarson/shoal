@@ -129,6 +129,8 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
 - **Standard on a whole scan, a listing or an aggregate takes no grant**, though each one's default is Bulk and Standard
   escapes every Bulk limit ([item 537](../appendix/known-issues.md), its question Q67).
+  [Q67](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) settled on 2026-12-29 that it is to take
+  `standard`, a privilege of its own granted by name alone, which `critical` admits too; item 537's fix builds it.
 - ~~**Below wire 30 a grant naming `critical` beside another privilege commits the rest** and answers `Applied`, saying
   nothing of what it held out ([item 540](../appendix/known-issues.md)).~~ Since
   [Resolved #540](../appendix/resolved/grants-refused-below-their-wire.md) it is refused `WireVersion` whole, naming

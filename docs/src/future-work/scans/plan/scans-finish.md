@@ -99,23 +99,26 @@ nodes:
         - { name: "A failed device's moves settled after, at 16 in flight", key: "failure-moves-s-16", unit: s, better: lower, before: [103, 91.1, 109], after: [117, 114, 123] }
   - id: "Q67"
     title: "Q67 Whether Standard on a kind whose default is Bulk needs a grant"
+    status: done
     docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
     description:
       why: "Q63 took Standard and Bulk without a grant since a client may always ask for less, but for a whole scan, a listing or an aggregate, whose default is Bulk, Standard asks for more (item 537)."
       what: "Settled with the user: whether naming a level above a kind's default takes a grant, or Standard scans are held to a share of their own, recorded on contract.md."
-      details: "Opened 2026-12-27 by M40's security review as Q64, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stands meanwhile. Renumbered Q67 on 2026-12-28 with the user, since the shoalctl plan's Q64 came first and the filesystem plan holds Q66. contract.md's Q67 row and latency-levels.md's questions name it."
+      details: "Opened 2026-12-27 by M40's security review as Q64, with the user, who chose to file item 537 and draw this question rather than change Q63's answer; Q63 stood meanwhile. Renumbered Q67 on 2026-12-28 with the user, since the shoalctl plan's Q64 came first and the filesystem plan holds Q66. contract.md's Q67 row and latency-levels.md's questions name it.\n\nSettled 2026-12-29 with the user (docs/src/future-work/scans/contract.md, its Q67 record): a grant of its own. A level above a kind's default takes that level's grant, so Standard on a whole scan, a listing or an aggregate takes `standard`, a fifth privilege on a table or a bucket granted by name alone and never in `all`, which `critical` admits too; a page without it is refused by name, never lowered; a grant naming it commits only once wire 31 is activated. Not closed by it, and recorded: an ordered scan is Standard by its kind with no grant, and gets at Standard keep a device's gate shut. Rejected: a share of its own, a refusal outright, `critical` asked for it, and Q63 standing. Item 537's fix builds it."
     acceptance:
-      - feature: "contract.md's Q67 row says Settled, and its record says what a Standard scan, listing or aggregate needs"
+      - feature: { text: "contract.md's Q67 row says Settled, and its record says what a Standard scan, listing or aggregate needs", test: "docs/src/future-work/scans/contract.md" }
+        status: met
   - id: "I537"
     title: "Item 537: naming Standard on a scan, listing or aggregate needs no grant and escapes every Bulk limit"
     docs: ["../../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit"]
     needs: ["Q67"]
     description:
       why: "A whole scan's, a listing's and an aggregate's default is Bulk, yet naming Standard takes no grant and escapes Bulk's places, every device's gate and F147's link share, and keeps Bulk's gate shut for everyone."
-      what: "Q67's answer is built: a grant for a level above a kind's default, or Standard scans held to a share of their own."
-      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stands until Q67 (filed as Q64, renumbered 2026-12-28) is answered. Its page is known-issues.md's item 537."
+      what: "Q67's answer is built: a privilege `standard` on a table or a bucket, granted by name alone and never in `all`, is needed to name Standard on a whole scan, a listing or an aggregate, and `critical` admits it too; a page without it is refused by name, never lowered, and a grant naming it commits only once wire 31 is activated."
+      details: "Filed 2026-12-27 by M40's review. Found by M40's security review. Q63 settled that Standard takes no grant since a client may always ask for less, which does not hold where a kind's default is Bulk; Q63 stood until Q67 (filed as Q64, renumbered 2026-12-28) was answered. Its page is known-issues.md's item 537.\n\nQ67 was settled 2026-12-29 with the user (docs/src/future-work/scans/contract.md, its Q67 record): a level above a kind's default takes that level's grant. The fix gives `Privileges` a fifth bit, `standard`, never in `ALL`; `Privileges::admits` takes the request's kind (`RequestKind`), so `judge_scan` and `judge_listing` refuse Standard on a whole scan, a listing or an aggregate without `standard` or `critical`; one more row in `Privileges::GATED`, at wire 31; and shoaladm, shoalctl and the grant parser learn the name. Check that no other plan has taken wire 31 first."
     acceptance:
-      - integration: "A client naming Standard on a whole scan is served as Q67 decided, by a row beside a Bulk scan of another tenant"
+      - integration: "A principal holding `scan` but neither `standard` nor `critical` that names Standard on a whole scan, a listing or an aggregate is refused by name, and once granted `standard` its Standard scan beside a Bulk scan of another tenant is served at Standard; an unnamed or Bulk page is served as before"
+      - unit: "`all` never includes `standard`, and a grant naming `standard` is refused whole below its wire version"
   - id: "I538"
     title: "Item 538: whether a connection may name Critical is judged by its principal once, at its handshake"
     status: done

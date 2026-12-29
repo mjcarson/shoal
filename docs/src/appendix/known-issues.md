@@ -1053,11 +1053,15 @@ floor, streams its answers unpaced where Bulk's are held to F147's share, and dr
 queued Bulk draws. Before M40 every scan was held to those limits.
 
 [Q63](../future-work/scans/contract.md) chose that Standard takes no grant, for a reason that does not hold for these
-three kinds. Whether it should is [Q67](../future-work/scans/contract.md), drawn ~~in "Found on the way"~~ in "Before the merge" since 2026-12-28; Q63 stands
-meanwhile.
+three kinds. Whether it should is [Q67](../future-work/scans/contract.md), drawn ~~in "Found on the way"~~ in "Before the merge" since 2026-12-28; ~~Q63 stands
+meanwhile~~ settled 2026-12-29 with the user ([the record](../future-work/scans/contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)).
 
-**Fix direction:** Q67's answer: a grant for a level above a kind's default, or Standard scans held to a share of their
-own.
+**Fix direction:** ~~Q67's answer: a grant for a level above a kind's default, or Standard scans held to a share of their
+own.~~ Q67's answer: a level above a kind's default takes that level's grant. Standard on a whole scan, a listing or an
+aggregate takes `standard`, a fifth privilege on a table or a bucket, granted by name alone and never in `all`, which
+`critical` admits too. `Privileges::admits` takes the request's kind, and `judge_scan` and `judge_listing` refuse a
+page without it by name, never lowered; a grant naming it commits only once wire 31 is activated, one more row in
+`Privileges::GATED`.
 
 ### 525. A floor's turns are taken by polling, so a rebuild's piece has no bound on its wait
 

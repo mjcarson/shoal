@@ -1184,7 +1184,8 @@ what a client could reach by naming a level. It found no way to Critical without
 of membership a client can cause. It fixed items 511 to 536 but 525, and 546, each reproduced on the tree first
 ([Found by M40's review](plan/review40.md)), and filed items 525, 537 to 545 and 547 in *Found on the way*, with
 [Q67](contract.md#questions-to-answer) (filed as Q64): whether Standard on a kind whose default is Bulk, a whole scan, a listing or
-an aggregate, needs a grant. Q63 stands meanwhile.
+an aggregate, needs a grant. ~~Q63 stands meanwhile.~~ Q63 stood meanwhile, until Q67 was settled on 2026-12-29 with the user:
+it takes `standard`, a grant of its own ([the record](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29)).
 
 **M40's exit** (2026-12-27, [the record](m40-exit.md)) met W43's rows 1, 2 and 4 and measured row 3 unmet, a Critical
 get's p99 beside Standard saturation 631 µs against a budget of 350. **M40 is delivered** (2026-12-28), as decided
@@ -1213,7 +1214,7 @@ it is all the work left in this plan.
 - **A cluster**: [item 494](../../appendix/resolved/handback-waits-for-apply.md) (a restarted member ~~handed its leads while it still applies~~ handed its leads only once it has applied, fixed 2026-12-28), [item 502](../../appendix/resolved/map-kept-past-a-full-mailbox.md) (a full mailbox ~~drops a map install~~ loses no map install, fixed 2026-12-28),
   [item 548](../../appendix/resolved/empty-pool-scrub-served.md) (an empty pool's scrub ~~is never served~~ served at once, fixed 2026-12-28) and [item 549](../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times) (a rebuild halves the gets beside it), whose fix
   is tried first as a gate kept by the drive under a volume.
-- **Levels**: [Q67](contract.md#questions-to-answer) and [item 537](../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit) (Standard on a kind whose default is Bulk),
+- **Levels**: [Q67](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) and [item 537](../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit) (Standard on a kind whose default is Bulk, Q67 settled 2026-12-29 as a grant of its own, `standard`, which item 537 builds),
   [item 538](../../appendix/resolved/critical-judged-by-table.md) (Critical ~~judged once, at the handshake~~ judged by what a message names where its shard drains it, fixed 2026-12-29, finding [item 551](../../appendix/known-issues.md#551-nothing-caps-the-connections-a-principal-holds-nor-how-fast-it-opens-them): nothing caps a principal's connections), [item 540](../../appendix/resolved/grants-refused-below-their-wire.md) (a held-out `critical` ~~dropped in silence~~ refused whole, with `scan` below 18, fixed 2026-12-29),
   [item 541](../../appendix/resolved/root-media-unread.md) (a root of unknown media ~~gated as solid state~~ read through its mount, or warned of, fixed 2026-12-29, finding [item 552](../../appendix/known-issues.md#552-an-object-device-whose-media-the-probe-cannot-read-is-served-as-solid-state-whatever-its-class-says): an object device's guess overrules its class), [item 547](../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued) (a standalone Critical write answered last)
   and [item 509](../../appendix/resolved/level-byte-past-the-three-levels.md) (a byte past the three levels ~~read as a level~~ read as none, fixed 2026-12-29).

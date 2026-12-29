@@ -540,7 +540,7 @@ plan's M32 and M39 ([the record](whats-left-todo.md#before-the-merge)), so it no
 - the pace's keys under `levels.bulk`, the old `scans.*` ones refused by name at a node's start.
 
 Its review found no way to Critical without its grant, and no panic, hang or loss of membership a client can cause;
-it fixed items 511 to 536 but 525, and 546, and filed items 525, 537 to 545 and 547 and Q67 (filed as Q64). Its exit was run on the
+it fixed items 511 to 536 but 525, and 546, and filed items 525, 537 to 545 and 547 and Q67 (filed as Q64, [settled](contract.md#q67-a-level-above-a-kinds-default-takes-its-grant-2026-12-29) 2026-12-29: Standard on a kind whose default is Bulk takes a grant of its own). Its exit was run on the
 lab ([the record](m40-exit.md)): rows 1, 2 and 4 met, row 3 unmet. It closed on the decisions taken with the user
 ([2026-12-27](m40-exit.md#decided-with-the-user-2026-12-27)): delivered with row 3 recorded unmet, O253 and O254 left
 optional; F177's quarter of a link kept, a gate for a scan alone filed as
