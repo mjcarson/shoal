@@ -839,6 +839,7 @@
   - [503. A standalone node's row types judged at its start](appendix/resolved/standalone-table-fingerprints.md)
   - [504. An apply's read left off its eviction list](appendix/resolved/apply-reads-left-unlisted.md)
   - [506. A delete merged under a read in flight](appendix/resolved/tombstones-swept-under-a-read.md)
+  - [509. A level byte past the three levels read as none](appendix/resolved/level-byte-past-the-three-levels.md)
   - [511, 512. A client's cancel bounded as it is drained](appendix/resolved/cancel-bounded-at-arrival.md)
   - [513, 514, 515, 546. A read's answer raised to its waiters](appendix/resolved/waits-raised-to-their-waiters.md)
   - [516, 517. A leveled draw keeps its bound](appendix/resolved/leveled-draws-keep-their-bound.md)

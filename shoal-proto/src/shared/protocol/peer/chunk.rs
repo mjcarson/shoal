@@ -2242,7 +2242,7 @@ mod tests {
 
     /// A request's level rides in its head's first reserved byte: none writes the body byte for byte as before levels,
     /// each level reads back from the head, the request decodes the same whatever its level, its parts carry it too,
-    /// and the five bytes after it are read by nobody (F179)
+    /// a byte past the three levels reads as none (item 509), and the five bytes after it are read by nobody (F179)
     #[test]
     fn a_lane_requests_level_rides_its_head_and_none_encodes_as_before() {
         let read = ChunkRequest::Read {
@@ -2274,6 +2274,11 @@ mod tests {
         let body = background.encode_body_at(5, Some(LatencyLevel::Standard));
         assert_eq!((body[9], level_of(&body)), (1, Some(LatencyLevel::Standard)));
         assert_eq!(ChunkRequest::decode(&body).unwrap(), (5, background));
+        // a level byte past the three, as a later build might write, reads as none and the request decodes the same
+        let mut unknown = read.encode_body_at(21, None);
+        unknown[10] = 9;
+        assert_eq!(level_of(&unknown), None);
+        assert_eq!(ChunkRequest::decode(&unknown).unwrap(), (21, read.clone()));
         // the reserved bytes are read by nobody, so a later build's use of them changes nothing here
         let mut later = read.encode_body_at(21, Some(LatencyLevel::Bulk));
         later[11..CHUNK_HEAD_LEN].copy_from_slice(&[0xff; 5]);

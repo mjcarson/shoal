@@ -219,6 +219,11 @@ impl LatencyLevel {
     /// * `raw` - The byte the preamble carries
     #[must_use]
     pub const fn from_byte(raw: u8) -> Option<Self> {
+        // a byte past the three levels' two bits names no level this build knows, so the request takes its default
+        if raw > 0b11 {
+            return None;
+        }
+        // the byte's two bits read as the header's level bits are
         Self::of_flags(Flags::from_bits((raw as u16) << LEVEL_SHIFT))
     }
 }
@@ -293,6 +298,20 @@ mod tests {
         assert_eq!(LatencyLevel::from_byte(0), None);
         // a byte past the three levels names none rather than refusing the request
         assert_eq!(LatencyLevel::from_byte(4), None);
+    }
+
+    /// Every byte a preamble or a lane head may carry reads as the level whose byte it is, and every other byte, the
+    /// ones a later build might give new values, reads as none rather than as one of the three (item 509)
+    #[test]
+    fn every_byte_past_the_three_levels_reads_as_none() {
+        for raw in 0..=u8::MAX {
+            // the level that writes this byte, if one does: 1 to 3, and none for 0 and everything past 3
+            let expected = LatencyLevel::ALL
+                .into_iter()
+                .find(|level| LatencyLevel::as_byte(Some(*level)) == raw);
+            // the byte reads back as that level, or as none
+            assert_eq!(LatencyLevel::from_byte(raw), expected, "byte {raw}");
+        }
     }
 
     /// Each kind of request takes Q63's default, and a named level always wins

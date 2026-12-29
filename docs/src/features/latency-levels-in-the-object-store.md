@@ -36,7 +36,8 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
 
 - A request's head is `[id u64][kind u8][flags u8][level u8][reserved 5 B]`. The level byte is
   `LatencyLevel::as_byte`, as a forward's preamble carries it ([F174](latency-levels-in-the-shard.md)). Zero means
-  none.
+  none, and so does a byte past the three levels, as a later build might write
+  ([Resolved #509](../appendix/resolved/level-byte-past-the-three-levels.md)).
 - [`ChunkRequest::encode_body_at`](code:shoal-proto/src/shared/protocol/peer/chunk.rs::ChunkRequest::encode_body_at) and
   `encode_parts_at` write the byte, and [`level_of`](code:shoal-proto/src/shared/protocol/peer/chunk.rs::level_of)
   reads it from a head. `ChunkRequest` itself is unchanged, and a Background or Scrub flag still makes a request Bulk
@@ -237,7 +238,7 @@ object step (`m40-objects`). Three choices were made with the user on 2026-12-26
 | `a_scrub_takes_the_floor_only_once_recovery_is_done` | `shoal/tests/device_store.rs` | A scrub takes its floor while a rebuild's piece is in flight on its slice, or never once it is done |
 | `rebuild_waits_for_the_slices_idle_time` (S10, rewritten) | `shoal/tests/device_store.rs` | A rebuild's piece is held back while a foreground request is in flight, is not counted at its floor, or moves past its ceiling |
 | `scrub_waits_for_the_slices_idle_time` (S11, rewritten) | `shoal/tests/device_store.rs` | A scrub is held back while a foreground request is in flight, served beside a rebuild's piece, or two at once |
-| `a_lane_requests_level_rides_its_head_and_none_encodes_as_before` | `shoal-proto/src/shared/protocol/peer/chunk.rs` | A request with no level is not written as before levels, a level does not read back from its head, or a decoder reads the byte or the reserved bytes |
+| `a_lane_requests_level_rides_its_head_and_none_encodes_as_before` | `shoal-proto/src/shared/protocol/peer/chunk.rs` | A request with no level is not written as before levels, a level does not read back from its head, a byte past the three levels reads as a level ([Resolved #509](../appendix/resolved/level-byte-past-the-three-levels.md)), or a decoder reads the byte or the reserved bytes |
 | `a_floor_piece_takes_its_measured_time_from_the_share` | `shoal-core/src/server/scans.rs` | A floor piece takes other than its last measured time, its overrun is not owed, its debt passes a second's share, or an unused take is not given back |
 | `an_object_read_is_counted_at_its_level_on_its_devices_pace` | `shoal-core/src/server/scans.rs` | An object executor's I/O is not counted at its level in its own slot, Bulk's shuts a gate, or a claim decides over a root's named media |
 | `an_object_executors_critical_and_bulk_queues_carry_their_io_priority` | `shoal-core/src/server/objects/lane/tests.rs` | A job at a level runs outside its level's queue, or the Critical or background queue carries another I/O priority |

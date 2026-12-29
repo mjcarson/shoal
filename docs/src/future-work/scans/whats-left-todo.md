@@ -1216,7 +1216,7 @@ it is all the work left in this plan.
 - **Levels**: [Q67](contract.md#questions-to-answer) and [item 537](../../appendix/known-issues.md#537-naming-standard-on-a-scan-listing-or-aggregate-needs-no-grant-and-escapes-every-bulk-limit) (Standard on a kind whose default is Bulk),
   [item 538](../../appendix/known-issues.md#538-whether-a-connection-may-name-critical-is-judged-by-its-principal-once-at-its-handshake) (Critical judged once, at the handshake), [item 540](../../appendix/known-issues.md#540-below-wire-30-a-grant-naming-critical-beside-another-privilege-drops-it-in-silence) (a held-out `critical` dropped in silence),
   [item 541](../../appendix/known-issues.md#541-a-root-whose-device-the-probe-cannot-read-is-gated-as-solid-state-with-no-ceiling) (a root of unknown media gated as solid state), [item 547](../../appendix/known-issues.md#547-a-critical-write-on-a-standalone-node-is-answered-after-every-message-its-loop-had-queued) (a standalone Critical write answered last)
-  and [item 509](../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none) (a byte past the three levels read as a level).
+  and [item 509](../../appendix/resolved/level-byte-past-the-three-levels.md) (a byte past the three levels ~~read as a level~~ read as none, fixed 2026-12-29).
 
 ```reef
 focus = "scans-finish"

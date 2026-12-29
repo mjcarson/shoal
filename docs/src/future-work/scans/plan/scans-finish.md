@@ -154,13 +154,15 @@ nodes:
       - unit: "A grant of `read` and `critical` at wire 29 is refused, or its reply names `critical` as held out"
   - id: "I509"
     title: "Item 509: LatencyLevel::from_byte reads a byte past the three levels as a level, where its doc says none"
-    docs: ["../../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none"]
+    status: done
+    docs: ["../../../appendix/resolved/level-byte-past-the-three-levels.md"]
     description:
       why: "LatencyLevel::from_byte reads a byte through the frame header's two level bits, so 5 reads as Critical and 6 as Standard, where its doc promises none for any byte past the three levels."
       what: "Every byte above 3 reads as none, as the doc says, so a later build's new level values are served at a request's default."
-      details: "Filed 2026-12-26 by m40-objects (F179), whose object lane head test first asserted the doc's contract for a byte of 9 and failed: left Some(Critical), right None. It costs nothing today: every build writes as_byte, 0 to 3, and the bytes it reads (a forward's preamble, an object lane request's head) come between nodes, judged where the request came in. Fix direction: return none for a byte above 0b11, with a unit test over every byte. Its page is known-issues.md's item 509, in m40-objects' commit."
+      details: "Filed 2026-12-26 by m40-objects (F179), whose object lane head test first asserted the doc's contract for a byte of 9 and failed: left Some(Critical), right None. It costs nothing today: every build writes as_byte, 0 to 3, and the bytes it reads (a forward's preamble, an object lane request's head) come between nodes, judged where the request came in. Fix direction: return none for a byte above 0b11, with a unit test over every byte. Its page was known-issues.md's item 509, in m40-objects' commit. Fixed 2026-12-29 (Resolved #509, docs/src/appendix/resolved/level-byte-past-the-three-levels.md) as filed: from_byte returns none for any byte above 0b11 before it reads the bits through of_flags, still a const fn, its doc unchanged; no byte a build writes changes, so no wire version moves. The unit test over all 256 bytes failed on the unfixed tree at byte 5 (left Some(Critical), right None) and passes since, and the object lane head test asserts again that a level byte of 9 reads as none, as F179 first wrote it. shoal-proto's lib suite 525 passed and 3 ignored, and cargo check --workspace --all-targets is clean; decided with the user: no workspace run, the one new test counted from its diff."
     acceptance:
-      - unit: "A byte of every value above 3 reads as none through LatencyLevel::from_byte, by a unit test over all 256"
+      - unit: { text: "A byte of every value above 3 reads as none through LatencyLevel::from_byte, by a unit test over all 256", test: "shoal-proto/src/shared/levels.rs::tests::every_byte_past_the_three_levels_reads_as_none" }
+        status: met
 ---
 # Before the merge
 
