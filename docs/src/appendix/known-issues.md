@@ -1164,6 +1164,8 @@ the member, `63c77ca2`. [Resolved #549](resolved/device-gate-by-drive.md)'s run 
 2026-12-28 and added none. [Resolved #494](resolved/handback-waits-for-apply.md)'s held europa's alone, 19:02:39 to
 19:50:29 the same day: at 19:32:45 titan, the control leader, logged the grace elapsed again
 (`elapsed_ms=1800448`), and `status` after lists a fourth blocked `Expiry` plan for the member, `dadb5395`.
+base-merge's run held europa's alone again, 04:01:47 to 04:55:53 on 2026-12-30: at 04:31:52 titan, the control leader,
+logged the grace elapsed (`elapsed_ms=1800113`), and `status` after lists a fifth, `4be4e165`.
 
 **Fix direction:** never open or expire a grace for a member already `Removing`. `SetHealth` should keep the grace it
 had, as it does on `Up`, and `accrue_graces` and `apply_grace_elapsed` should pass over a removing member. A fixture
