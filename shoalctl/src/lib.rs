@@ -57,18 +57,25 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod deletes;
+pub mod downloads;
 pub mod guard;
+pub mod images;
 pub mod keymap;
 pub mod log;
+mod same;
 pub mod settings;
+mod source;
 pub mod tasks;
+pub mod transfers;
+pub mod uploads;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;
 
 use std::sync::Arc;
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 use rkyv::Archive;
@@ -78,6 +85,7 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use images::Images;
 use log::{Log, LogLines};
 use settings::Settings;
 
@@ -109,6 +117,51 @@ pub enum AppEvent<S: QuerySupport> {
         rows: Result<Vec<Vec<String>>, String>,
         /// Whether the scan has ended
         done: bool,
+    },
+    /// Objects of a bucket a tab browses, or why its listing ended
+    BucketPage {
+        /// The tab
+        tab_id: Uuid,
+        /// The listing's own flag, which tells its pages from those of whatever the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// The objects read since the last of these, or the refusal that ended the listing
+        objects: Result<Vec<shoal::client::ListedObject>, String>,
+        /// How far the listing has got
+        state: components::ListingState,
+    },
+    /// What was read of an object a tab previews, or why nothing was
+    Previewed {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from a read no longer waited for
+        sent: Uuid,
+        /// What was read of the object so far, or the refusal of its read
+        outcome: Result<components::Previewed, String>,
+    },
+    /// The image of an object a tab previews, or why it could not be drawn
+    Drawn {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from a drawing no longer waited for
+        sent: Uuid,
+        /// The image, scaled to the pane it is for
+        outcome: Result<images::Drawn, String>,
+    },
+    /// The files of a path to be uploaded were found, or why they could not be
+    Gathered {
+        /// The tab
+        tab_id: Uuid,
+        /// What they were asked for under, which tells them from those no longer waited for
+        sent: Uuid,
+        /// The files, or why there are none to send
+        outcome: Result<uploads::Gathered, String>,
+    },
+    /// A download or an upload ended, whichever tab it was started from
+    Transferred {
+        /// The transfer
+        id: Uuid,
+        /// Why it could not go on, if it could not
+        outcome: Result<(), String>,
     },
     /// What came of the update an edited row was sent
     EditOutcome {
@@ -180,17 +233,19 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `shoal` - The Shoal client to use for queries
 /// * `settings` - The user's settings
 /// * `log` - The lines the log tab shows
+/// * `images` - How images are drawn in the terminal
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The application exited normally
+/// * `Ok(paths)` - The application exited normally, leaving these objects written in part by an upload
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
 async fn run_app<S>(
     terminal: &mut DefaultTerminal,
     shoal: Arc<Shoal<S>>,
     settings: Settings,
     log: LogLines,
-) -> std::io::Result<()>
+    images: Images,
+) -> std::io::Result<Vec<String>>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -212,10 +267,10 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings).logged(log);
+    let mut app = App::with_settings(shoal, settings).logged(log).drawing(images);
     // start handling events in shoalctl
     app.start(terminal).await?;
-    Ok(())
+    Ok(app.transfers.left_in_part())
 }
 
 /// Run the shoalctl TUI application
@@ -295,24 +350,31 @@ where
 {
     // setup eyre so it can help us have nice errors
     color_eyre::install()?;
-    // start capturing and handling mouse clicks
-    execute!(stdout(), EnableMouseCapture)?;
     // initialize the terminal
     let mut terminal = ratatui::init();
     // that restores the terminal on any thread's panic, so keep it to the UI's own
     tasks::guard_terminal();
+    // ask the terminal what it draws before anything else reads what it sends, the mouse's moves among it
+    let images = Images::detect();
+    // start capturing and handling mouse clicks, and have what is pasted arrive whole rather than as keys
+    let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
-    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines())).await;
+    let result = match captured {
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images)).await,
+        Err(error) => Err(error),
+    };
     // restore the terminal to its original state
     ratatui::restore();
-    // stop capturing and handling mouse clicks
-    execute!(stdout(), DisableMouseCapture)?;
+    // stop capturing and handling mouse clicks and what is pasted
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     // report whatever panicked while the terminal was not there to report it on
     for report in tasks::released() {
         eprintln!("{report}");
     }
     // handle any errors here instead of returning it so it can be converted
     // to a nice eyre error
-    result?;
+    for path in result? {
+        eprintln!("{path} was being uploaded, and is left half written");
+    }
     Ok(())
 }

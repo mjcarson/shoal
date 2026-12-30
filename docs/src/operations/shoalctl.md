@@ -97,8 +97,9 @@ pub async fn run<S>(shoal: Arc<Shoal<S>>) -> color_eyre::Result<()>
 
 `shoalctl/src/lib.rs`
 
-`run` installs `color_eyre`, enables mouse capture, initialises the terminal, runs the app, and
-restores the terminal on the way out. The restore happens before the error
+`run` installs `color_eyre`, initialises the terminal, asks it [which images it draws](#images), enables mouse capture, runs
+the app, and restores the terminal on the way out. The question comes before anything else reads the terminal's input, since
+its answers arrive there. The restore happens before the error
 is propagated, so a failure does not leave the terminal in raw mode.
 
 The `where` clause is 20 lines of rkyv bounds, repeated verbatim on
@@ -151,6 +152,11 @@ pub enum AppEvent<S: QuerySupport> {
     Tick,
     QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
     ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
+    BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
+    Previewed { tab_id: Uuid, sent: Uuid, outcome: Result<Previewed, String> },
+    Drawn { tab_id: Uuid, sent: Uuid, outcome: Result<images::Drawn, String> },
+    Gathered { tab_id: Uuid, sent: Uuid, outcome: Result<uploads::Gathered, String> },
+    Transferred { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -166,7 +172,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running), or while [the log](#the-log) is on screen, whose lines come with no event. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects) or a [delete of objects](#deleting-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -243,7 +249,8 @@ background is seen:
 ```
 
 **`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
-completion menu takes the first `Ctrl-c` to close. It never quits, and does nothing in a tab that runs nothing.
+completion menu takes the first `Ctrl-c` to close. It never quits, and ~~does nothing in a tab that runs nothing~~ in a tab that
+runs nothing it cancels the latest [download](#downloading-objects), or does nothing if there is none.
 
 - **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
   the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
@@ -253,6 +260,9 @@ completion menu takes the first `Ctrl-c` to close. It never quits, and does noth
   of the query before are said to be stale, and a cancelled aggregate shows no total.
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
+- **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
+  [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
+  ([Previewing an object](#previewing-an-object)).
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
   already entered is sent even if its tab is closed, and until it answers `Enter` is refused. The same goes for
@@ -306,7 +316,8 @@ this session is read-only, so the operation was not sent: `read_only` is set in 
 What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's operations and, since
 [F188](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
 edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
-deletes](#inserting-and-deleting-rows), whose form does not open in one either. Every operation that is previewed is refused, `backup` and
+deletes](#inserting-and-deleting-rows), whose form does not open in one either, and the [upload](#uploading-objects) and
+[delete](#deleting-objects) of a bucket's objects. Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
@@ -325,9 +336,12 @@ the only file that names a key.
 - in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
+- while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
+- while the files of an upload are previewed: `upload_preview`, then `normal`;
+- while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `cluster_tab` where it shows a cluster, then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -351,7 +365,7 @@ Outside the query box:
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
 | `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
-| `q` | `Ctrl-q` | Quit |
+| `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
 | `Space q` | `Space q` | Focus the query box |
 | `Space w` | `Space w` | Clear the query box |
 | `Space t` | `Space t` | Open a new tab |
@@ -379,6 +393,8 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection |
+
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects).
 
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
@@ -759,8 +775,9 @@ and any view scrolls to its last line however long it is ([item 480](../appendix
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
-([F156](../features/shard-aggregates.md)). `LIST Posters` lists a bucket's live objects the same way, a page at a
-time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
+([F156](../features/shard-aggregates.md)). ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
+time~~ `LIST Posters` [browses a bucket](#browsing-a-bucket) as a tree since 2026-12-23, and `LIST Posters LIMIT 100` lists its live objects the
+same way as a scan, a page at a time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
 UNDER sensor = 7 FROM day = 100` reads a declared order's placement value in its order the same way, 200 entries a
 page, or whole rows with `ROWS` ([F169](../features/shql-ordered-scan.md)).
 
@@ -896,7 +913,7 @@ alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026
 
 ### The grid
 
-An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a `LIST`'s, are cells under a
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a limited `LIST`'s, are cells under a
 cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
 answer with no rows in it, is still scrolled by its lines.
 
@@ -924,6 +941,285 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### Browsing a bucket
+
+Since 2026-12-23 a `LIST` with no `LIMIT` opens its bucket as a tree of its objects' paths, split on `/`, in place of
+rows ([`Browser`](code:shoalctl/src/components/tab/browser.rs::Browser)). A `LIST` with a `LIMIT` is still rows, paged as the cursor moves.
+
+```text
+Posters/genre-3/shelf-1/  100 objects, 106.7 KiB
+name                    objects      size ▼  modified (UTC)       created (UTC)        content type
+film-05713.png                      2.0 KiB  2026-12-23 03:02:36  2026-12-23 03:02:36  image/png
+film-01413.png                      2.0 KiB  2026-12-23 03:02:35  2026-12-23 03:02:35  image/png
+genre-3/shelf-1/film-05713.png
+```
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `j` / `k` / `Down` / `Up` | `Down` / `Up` | Move to the next or previous entry |
+| `Enter` / `l` / `Right` | `Enter` / `Right` | Open the directory under the cursor, or [preview the object](#previewing-an-object) |
+| `h` / `Left` / `Backspace` | `Left` / `Backspace` | Go up to the directory this is in, the cursor back on the one left |
+| `s` | `Space s` | Sort by the next column |
+| `S` | `Space r` | Reverse the sort |
+| `m` | `Space m` | Read more of a paused listing |
+| `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane, or swap [an image](#images) for its metadata and back |
+| `f` | `Space f` | Read 64 KiB further into it |
+| `Esc` | `Esc` | Close it, or with none open clear the downloads, uploads and deletes that ended |
+| `x` | `Space x` | Mark what is under the cursor to [download](#downloading-objects) or [delete](#deleting-objects), or unmark it, and move down |
+| `X` | `Space X` | Drop every mark |
+| `D` | `Ctrl-d` | Download what is marked, or else what is under the cursor |
+| `U` | `Ctrl-u` | [Upload](#uploading-objects) a file or a directory to the directory shown |
+| `d` | `Delete` | Preview [deleting](#deleting-objects) what is marked, or else what is under the cursor |
+
+- **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
+  and their bytes. The last is the whole path under the cursor.
+- **A directory counts everything under it**, and its modified time is the latest of theirs. It has no created time or
+  type, so sorted by either, directories are by name. Directories come before objects whichever way the sort goes.
+- **It says `incomplete` until it is not.** A listing has no order or prefix, so the whole bucket is read to know what one
+  directory holds. The tree can be walked meanwhile, its counts being of what has been read. A listing cancelled or
+  refused part way keeps its tree and still says so.
+- **It pauses each 1,000,000 objects** ([`BUCKET_PAUSE`](code:shoalctl/src/components/tab/browser.rs::BUCKET_PAUSE)), since every object read is held in memory, until the key it
+  names reads the next million.
+- **The cursor stays on its entry** as more are read before it, and as the sort changes.
+- **A directory whose last object is [deleted](#deleting-objects) leaves the tree**, and comes back if another lands in it.
+- **Every path is itself.** `a//b`, `/a`, `a/` and `a` are four objects: an empty name is drawn `(no name)`, and the last line
+  has the path as it is.
+
+A million made-up objects took 87 MiB in 1,000 directories and 53 MiB in one. Taking in 10,000 more held up the UI for
+4 ms at most in the first and 100 ms in the second, whose million entries are all on show and sorted again each time
+(jove, 2026-12-23, one run of a throwaway test at `opt-level` 1, with no node).
+
+`cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories, and
+~~three~~ five in `samples/` to preview, two of them images. Its node has a device, so a file of any length can be uploaded.
+
+### Previewing an object
+
+Since 2026-12-23 opening an object in the tree shows what `stat` answers of it and its first 64 KiB
+([`Preview`](code:shoalctl/src/components/tab/preview.rs::Preview)), beside the tree, or under it where the results are less than 100 columns wide:
+
+```text
+┌samples/film.json───────────────────────────────────────┐
+│size           93 B (93 bytes)                          │
+│created        2026-12-23 03:27:20 UTC                  │
+│modified       2026-12-23 03:27:20 UTC                  │
+│crc64/nvme     2326b2e1d5d37aa4                         │
+│etag           01a2a0f06b398cc312aa2fa2f1031ecd-1       │
+│content type   application/json                         │
+│encoding       identity                                 │
+│cache control  max-age=3600                             │
+│metadata       source = tmdb                            │
+│metadata       reviewed = 2026-12-23                    │
+│tag            genre = crime                            │
+│                                                        │
+│{                                                       │
+│  "title": "Heat",                                      │
+│  "year": 1995,                                         │
+│  "score": 7.90,                                        │
+│  "cast": [                                             │
+│    "Al Pacino",                                        │
+│    "Robert De Niro"                                    │
+│  ],                                                    │
+│  "sequel": null                                        │
+│}                                                       │
+│JSON, all of it                                         │
+└────────────────────────────────────────────────────────┘
+```
+
+- **Nothing is read but by a key.** Opening an object that is not [an image](#images) asks for its `stat` and one range of 64 KiB at most
+  ([`PREVIEW_BOUND`](code:shoalctl/src/components/tab/preview.rs::PREVIEW_BOUND)), whatever its size, and the key the last line names reads as much again from where that ended. Moving the
+  cursor reads nothing: the object stays until another is opened or it is closed. Opened again, it is read again.
+- **Its bytes say what they are, and its content type only what to try.** Bytes that are not UTF-8, or hold a control
+  character no text has, are hex: 16 a row with their offsets and characters, or 8 in a narrow pane. Text is JSON if it
+  parses as JSON and either its content type says JSON or it begins with `{` or `[`. A JSON or a character the bound
+  cuts is still told as what it is.
+- **JSON is laid out a value a line and coloured**, its numbers, repeated keys and order as they were stored. Other text is
+  drawn as it is, uncoloured. Control characters are drawn as pictures (`␛`), so an object can't drive the terminal.
+- **What is shown is of one version.** An object that changed since it was opened is read again from its start when it is
+  read further, and the last line says so.
+- **A refusal is shown by its name in the object's place**, such as `NotFound`, and the tree stays usable. Reading takes the
+  `read` grant on the bucket, and listing it `scan`.
+- **`Ctrl-c` stops the read**, and closing the object does too.
+
+### Downloading objects
+
+Since 2026-12-23 `D` (`Ctrl-d` in the plain preset) over a bucket's tree downloads objects to files
+([`Transfers::download`](code:shoalctl/src/downloads.rs::Transfers::download)). It asks where to, under the tree, and what is running or has ended is listed there after:
+
+```text
+┌Download 102 objects, 111.4 KiB, to───────────────────────────────────────────────┐
+│./picked                                                                          │
+│a file there is skipped if it is the same and refused if not, ctrl-r replaces it  │
+│enter downloads, esc closes                                                       │
+└──────────────────────────────────────────────────────────────────────────────────┘
+┌Transfers (ctrl-c cancels the latest)─────────────────────────────────────────────┐
+│⠇ ./all  2634 of 10000 objects, 2.7 MiB of 10.4 MiB, 3.4 MiB/s, 2.0s left         │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+While the path is typed, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Download |
+| `Ctrl-r` | Replace files that differ, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and download nothing |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+- **What is marked is downloaded, or else what is under the cursor.** A mark is on an object or a directory, and stays as you go
+  to other directories. The tree's first line says how many objects are marked and their bytes, one under a marked
+  directory counted once. Starting the download drops the marks.
+- **One object goes to the path itself**, or into it where it is a directory or ends in `/`. A directory's objects go under the
+  path by what follows the directory's own, and marked ones by what follows the deepest directory that holds them all.
+- **Only the path's last directory is made if it is missing**, so a path mistyped higher up is told. `~/` is your home.
+- ~~**A tree still being read downloads what was read of it**, and the prompt says so.~~ **A directory is downloaded whole, though
+  the tree was not read whole** (since 2026-12-23). The bucket is listed again for it, a page at a time as the files are written
+  ([`source`](code:shoalctl/src/source.rs::source)), and the panel counts the objects `found so far`. The prompt says so. An
+  object marked by itself needs no listing.
+- **A file that is there and the same is skipped**: its length, then its CRC-64/NVME, are the object's. So a download run
+  again ~~reads~~ writes only what is missing. A node knows no checksum of an object too long for its row (16 KiB unless its pool
+  says otherwise), so one of those is read to compare it. A file that differs is refused, unless `Ctrl-r` said to replace it.
+- **A file is under its own name only once it is whole and ~~its checksum is~~ its bytes are the object's**, each range held to its
+  checksum and to one version of the object, and all of it to the object's checksum where its node knows that
+  ([Resolved #560](../appendix/resolved/an-object-with-no-checksum.md)). Until then it is a
+  `.shoalctl-*.part` beside it. A cancel, a failure and quitting remove that, and leave the files already done.
+- **An object that changes while it is read is read again**, three times at most. One whose bytes do not match is refused.
+- **Nothing is written outside the path.** An object whose path has an empty part, a `.` or a `..` is refused by name
+  (`a//b`, `/a`, `a/`, `../a`), and so is one that would go through a link under the path. The rest are downloaded.
+- **One that is refused does not stop the others.** The first few are named under the download, and each is in
+  [the log](#the-log). A full disk ends the whole download.
+- **An object is never held whole.** It is read at most 4 MiB at a time ([`RANGE`](code:shoalctl/src/downloads.rs::RANGE)), and 8 objects at once
+  ([`AT_ONCE`](code:shoalctl/src/downloads.rs::AT_ONCE)), over all downloads together.
+- **A download outlives its tab and its query.** The status bar counts those running, in every tab. Quitting ends them.
+- **It is a read**, so a [session that may not write](#a-session-that-may-not-write) can do it, with the `read` grant on the bucket.
+
+A thousand posters, 1.0 MiB in all, took 0.3 s, and 0.1 s to be found there already (jove, 2026-12-23, one run by hand, the node
+and the UI in one debug build).
+
+### Uploading objects
+
+Since 2026-12-23 `U` (`Ctrl-u` in the plain preset) over a bucket's tree uploads a file or a directory to the directory shown
+([`Transfers::upload`](code:shoalctl/src/uploads.rs::Transfers::upload)). It asks for the path, then previews what it found, and sends that on the next `Enter`:
+
+```text
+┌Upload (1 to 2 of 2)──────────────────────────────────────────────────────────────┐
+│--- preview: enter uploads, esc forgets ---                                       │
+│2 files, 29 B, to Posters/                                                        │
+│2 in the tree already: replaced if they differ, ctrl-r refuses them               │
+│if another writer puts to one of these paths too, both land and the later is kept │
+│                                                                                  │
+│      16 B  there already  stills/deep/two.json                                   │
+│      13 B  there already  stills/one.txt                                         │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Preview the files, and then upload them |
+| `Ctrl-r` | Replace objects that differ, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and upload nothing |
+
+**A file dropped on the terminal uploads too.** A terminal pastes a dropped file's path, and a paste over the tree previews
+it: one path or several, quoted or escaped as a shell would, or as `file://` URLs. If one of them names nothing, none is
+uploaded. A paste where text is typed, such as the query box, is typed there with its line breaks as spaces, and never runs anything.
+
+- **A directory keeps its name and its paths** under the directory shown. Links in it, and what is no file, are left out and counted.
+- **A path too long for a bucket refuses the whole upload** before anything is sent, and so does a name that is not UTF-8.
+- **What is sent is what was previewed.** A file whose length or time changed since is refused.
+- **An object that is there and the same is skipped, and one that differs is refused** unless `Ctrl-r` said to replace it. The
+  preview marks those the tree has read, and each path is asked for again just before it is sent. An object too long for its row is read to compare it.
+- **A file of up to 16 MiB is put whole. A larger one is put as its first 16 MiB and appended as much at a time**
+  ([`CHUNK`](code:shoalctl/src/uploads.rs::CHUNK)), each answered before the next is read, so one chunk of a file is held. 8 files are sent at once
+  ([`AT_ONCE`](code:shoalctl/src/uploads.rs::AT_ONCE)), over all uploads together.
+- **The content type is guessed from the name**, and is `application/octet-stream` where it says nothing.
+- **A cancel, a failure and quitting delete an object written in part.** What was being sent may still land, so it is waited for
+  first. Objects already whole stay. An object that could not be deleted is named, in the panel or once the UI has exited.
+- **Another writer's object is never deleted.** If one is put at the path part way, the upload of that file stops and says so. One
+  chunk may have been appended to the other's object by then, since an append names only a path, and the upload says that too.
+- **One that is refused does not stop the others.** A bucket that takes no write ends the whole upload.
+- **An upload outlives its tab**, and what lands is in every tree that shows the bucket, with no listing read again.
+- **It is a write**, so a [session that may not write](#a-session-that-may-not-write) refuses it before a path is typed. It takes the bucket's `write`
+  and `read` grants.
+
+A gigabyte took 2.3 s, and the UI's process held 18 MB more at its most (jove, 2026-12-23, one run of a test, the node in a process of its own on
+the same disk, both debug builds).
+
+### Deleting objects
+
+Since 2026-12-23 `d` (`Delete` in the plain preset) over a bucket's tree deletes what is marked, or else what is under the cursor
+([`Transfers::delete`](code:shoalctl/src/deletes.rs::Transfers::delete)). It previews every path with its bytes, and deletes them on
+the next `Enter`:
+
+```text
+┌Delete (1 to 3 of 3)──────────────────────────────────────────────────────────────┐
+│--- preview: enter deletes, esc forgets ---                                       │
+│3 objects, 9 B, of Posters/in/                                                    │
+│whatever is at a path by then is deleted, and nothing brings it back              │
+│                                                                                  │
+│       3 B  in/a                                                                  │
+│       3 B  in/b                                                                  │
+│       3 B  in/c                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Delete them |
+| `Esc` / `Ctrl-c` | Close it, and delete nothing |
+| `j` / `k` / `Down` / `Up` | Scroll over the paths (`Down` / `Up` in the plain preset) |
+
+- **A delete names a path and not an object.** One that another writer put there since the bucket was listed is deleted too. It is
+  not looked at first, which would take twice the round trips and still leave a gap.
+- **A directory is deleted whole, though the tree was not read whole.** The preview has the paths read so far, and says in yellow
+  that everything under the directory goes. The bucket is then listed again for the rest, a page at a time, so objects the
+  preview never named are deleted, and so are any put there meanwhile that the listing comes to.
+- **An object that is gone already is no failure.** It is counted `gone already`, apart from those deleted.
+- **The trees let go of each as it is answered**, with no listing read again, and of a directory with its last object. An object
+  that was open beside the tree is closed.
+- **64 are deleted at once** ([`AT_ONCE`](code:shoalctl/src/deletes.rs::AT_ONCE)), over all deletes together.
+- **`Ctrl-c` begins no more, and waits for those that were sent.** What was deleted by then stays deleted. Quitting ends a delete
+  without waiting, so those that were sent may still be deleted.
+- **One that is refused does not stop the others**, and stays in the tree. A bucket that takes no write ends the whole delete, and
+  so does a listing that is refused.
+- **`freed` is what the deleted objects held.** Their node gives back an object's space later, as it reclaims it.
+- **It is a write**, so a [session that may not write](#a-session-that-may-not-write) refuses it before it is previewed. It takes
+  the bucket's `write` grant, and `scan` where the bucket has to be listed for the rest.
+
+4,381 posters, 4.6 MiB in all, took 0.6 s (jove, 2026-12-23, one run by hand, the node and the UI in one debug build).
+
+### Images
+
+Since 2026-12-23 a PNG or a JPEG is drawn in the object's pane, scaled to fit it and never enlarged. It has the whole pane:
+`J` swaps it for what `stat` says of it, and `K` swaps back. The last line says what it is, such as
+`PNG, 640 by 360 pixels, 5.9 KiB, J shows what is said of it`. What is an image is told by its first bytes, never by its
+content type.
+
+**It is drawn in what the terminal can be trusted with** ([`Images::detect`](code:shoalctl/src/images.rs::Images::detect)). Some terminals
+say they have a protocol they cannot draw, so the terminal is asked its name too:
+
+| Terminal | Drawn with |
+| --- | --- |
+| anything inside zellij | half blocks |
+| kitty, Ghostty | kitty's protocol |
+| WezTerm, iTerm2 | iTerm2's |
+| Konsole | half blocks |
+| any other, or one that gives no name | sixel if it says it has it, else half blocks |
+
+Half blocks are two pixels a character, coarse, and need only 24-bit colour.
+
+- **An image is read whole**, since a part of one can't be drawn: its first 64 KiB, then the rest with no key pressed.
+- **One larger than 16 MiB ([`IMAGE_BOUND`](code:shoalctl/src/images.rs::IMAGE_BOUND)) or of more than 128 million pixels
+  ([`PIXEL_BOUND`](code:shoalctl/src/images.rs::PIXEL_BOUND)) is refused by name**, on the last line, over the hex of its first
+  64 KiB. The rest of it is never read, and none of it is decoded.
+- **One that can't be decoded is shown as hex**, and the last line says why.
+- **It is decoded off the UI's thread, one at a time**, since the largest takes 512 MB for a moment. A resize decodes it again:
+  only its stored bytes and what was drawn are kept.
+- **A terminal that does not answer delays the start by 2 s**, and gets half blocks. An answer that comes later still is thrown
+  away, never taken as keys.
+- **In sixel and iTerm2's protocol an image is hidden while a menu or the list of keys is open**, since the terminal would keep
+  their text over it.
+
+Drawn on 2026-12-23 in kitty, foot (sixel), WezTerm, and kitty inside zellij, each judged by screenshots.
 
 ## Known rough edges
 
@@ -965,7 +1261,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1000,10 +1296,23 @@ rows.
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
-  ([F156](../features/shard-aggregates.md)). `LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md), its paging not driven by hand, and neither is completed. An
+  ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
+  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
+  driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
+  objects. No `SCAN` or `LIST` is completed. An object is [previewed](#previewing-an-object) since the same day: one stored
+  compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
+  wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
+- [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
+  before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
+  times are not kept with its file.
+- [An upload](#uploading-objects) of more than 16 MiB can be read half written until it ends. Replacing with one destroys the old object
+  at its first chunk, so a cancel or a failure then leaves nothing at the path. A shoalctl that is killed, or quit twice, leaves
+  what it had written. Two uploads racing to one path are not kept apart, there being no conditional put. Nothing but the content type is set.
+- [Images](#images) are PNG and JPEG alone. iTerm2 and Windows Terminal are untried. Inside tmux, asking the terminal what it
+  draws turns `allow-passthrough` on for the pane, and it stays on after. Keys typed while the terminal is being asked, at most
+  4 s, are lost.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
 - ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
   ([above](#what-a-tab-is-running)).

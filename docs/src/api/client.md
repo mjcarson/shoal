@@ -578,7 +578,14 @@ extends with zeros (`truncate`). An object past its pool's inline threshold is k
 a read of one is answered in ranges of at most 4 MiB: `get`, `read_range` and `ObjectFile` ask for
 one after another, pinning the object's id and content version, and start the read again, at most
 eight times, if either changes under them. `ObjectFile` is tokio's `AsyncWrite` too: what is written
-is buffered to a mebibyte and flushed as a `write_at`.
+is buffered to a mebibyte and flushed as a `write_at`. It can be held on a spawned task since
+[Resolved #558](../appendix/resolved/an-open-object-on-a-task.md). Until
+[Resolved #559](../appendix/resolved/a-stale-range-of-an-open-object.md) a read through it longer than 1 MiB could repeat a range
+in place of the next. It checks no whole-object checksum. ~~A caller that reads to the end can hold
+what it read to `info().checksum`, as shoalctl's downloads do.~~ `info().checksum` is a `stat`'s, which has one only for an
+object kept in its row and is 0 for any other ([Resolved #560](../appendix/resolved/an-object-with-no-checksum.md)). A caller that
+must have one version of an object reads it with `read_range`, whose bytes are held to their own checksum, and compares each
+answer's `object` and `content_version` with the first's.
 
 ## Scans
 

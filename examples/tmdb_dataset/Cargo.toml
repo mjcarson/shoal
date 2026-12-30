@@ -64,5 +64,7 @@ serde_json = "1"
 crossterm = "0.29.0"
 ratatui = "0.30.0"
 tempfile = "3"
+# the images its bucket's samples have, which the UI draws
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # another edits a row keyed by a time, which the dataset's own tables have none of
 shoal = { version = "0.1.0", path = "../../shoal", features = ["chrono"] }

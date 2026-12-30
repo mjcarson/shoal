@@ -13,7 +13,7 @@ const FRAME: Duration = Duration::from_millis(100);
 /// # Arguments
 ///
 /// * `ran` - How long the work has run
-pub(super) fn spinner(ran: Duration) -> char {
+pub(crate) fn spinner(ran: Duration) -> char {
     // the remainder is under the number of frames, which fits any width
     #[allow(clippy::cast_possible_truncation)]
     let at = (ran.as_millis() / FRAME.as_millis() % FRAMES.len() as u128) as usize;
@@ -25,7 +25,7 @@ pub(super) fn spinner(ran: Duration) -> char {
 /// # Arguments
 ///
 /// * `ran` - The time
-pub(super) fn time(ran: Duration) -> String {
+pub(crate) fn time(ran: Duration) -> String {
     // whole tenths, so a time just under a minute is never rounded up to sixty seconds
     let tenths = ran.as_millis() / 100;
     let seconds = tenths / 10;

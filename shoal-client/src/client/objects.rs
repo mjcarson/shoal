@@ -864,8 +864,8 @@ fn judge(done: (ObjectAnswer, Vec<u8>)) -> Result<(ObjectAnswer, Vec<u8>), Error
     Ok((answer, bytes))
 }
 
-/// A read of an object's range in flight, for an open file
-type Pending<'a> = Pin<Box<dyn Future<Output = Result<(ObjectInfo, Vec<u8>), Errors>> + 'a>>;
+/// A read of an object's range in flight, for an open file, which moves between threads with it (item 558)
+type Pending<'a> = Pin<Box<dyn Future<Output = Result<(ObjectInfo, Vec<u8>), Errors>> + Send + 'a>>;
 
 /// An object opened as a file: it reads from where it is, and seeks without sending anything
 pub struct ObjectFile<'a, S: QuerySupport> {
@@ -891,8 +891,8 @@ pub struct ObjectFile<'a, S: QuerySupport> {
     flushing: Option<Flushing<'a>>,
 }
 
-/// A write of an open file's bytes in flight
-type Flushing<'a> = Pin<Box<dyn Future<Output = Result<ObjectInfo, Errors>> + 'a>>;
+/// A write of an open file's bytes in flight, which moves between threads with it (item 558)
+type Flushing<'a> = Pin<Box<dyn Future<Output = Result<ObjectInfo, Errors>> + Send + 'a>>;
 
 /// How many times a read of a range longer than one answer starts again when its object changed
 /// between two of its answers
@@ -915,7 +915,13 @@ impl<S: QuerySupport> ObjectFile<'_, S> {
     }
 }
 
-impl<S: QuerySupport> tokio::io::AsyncRead for ObjectFile<'_, S> {
+impl<S> tokio::io::AsyncRead for ObjectFile<'_, S>
+where
+    S: QuerySupport + Send + Sync,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+{
     /// Read from the position: what was read ahead, else the next range
     ///
     /// # Arguments
@@ -951,6 +957,9 @@ impl<S: QuerySupport> tokio::io::AsyncRead for ObjectFile<'_, S> {
                 this.pending = Some(Box::pin(async move {
                     objects.read_range(&path, at, len, None).await
                 }));
+                // what was read ahead is of an earlier range: left here it would be handed out as this one's the
+                // next time this is polled before the answer is in (item 559)
+                this.ahead.clear();
                 this.ahead_at = at;
             }
             let pending = this.pending.as_mut().expect("a read in flight");
@@ -1013,7 +1022,13 @@ impl<S: QuerySupport> tokio::io::AsyncSeek for ObjectFile<'_, S> {
     }
 }
 
-impl<'a, S: QuerySupport> ObjectFile<'a, S> {
+impl<'a, S> ObjectFile<'a, S>
+where
+    S: QuerySupport + Send + Sync,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+{
     /// Drive the write in flight, and start one of what is written behind if asked to
     ///
     /// # Arguments
@@ -1052,7 +1067,13 @@ impl<'a, S: QuerySupport> ObjectFile<'a, S> {
     }
 }
 
-impl<S: QuerySupport> tokio::io::AsyncWrite for ObjectFile<'_, S> {
+impl<S> tokio::io::AsyncWrite for ObjectFile<'_, S>
+where
+    S: QuerySupport + Send + Sync,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+{
     /// Write at the position: behind, and sent as a write in place a megabyte at a time
     ///
     /// # Arguments

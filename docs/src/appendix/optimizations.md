@@ -8054,3 +8054,14 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 | **Blocks** | Nothing |
 | **Tradeoff** | Any budget gives up some of the inserts' 1.50 times: a log write waits for a poll up to the budget's length |
 | **Benchmark** | `i547-ab-host.sh` on a Zen1 lab host as Resolved #547 ran it, `macro/get_resident` and `macro/insert_unsorted`, sixteen rounds a side, the p99 paired by round |
+### O260. An object on a device has no checksum to `stat`, so telling whether it is a file's reads it whole
+
+| | |
+| --- | --- |
+| **Rank** | **optional**. Found by shoalctl's uploads (2026-12-23) with [Resolved #560](resolved/an-object-with-no-checksum.md). Nothing is built for it, and nothing waits on it |
+| **Impact** | **By reading the source.** A `stat` answers the CRC-64/NVME of an object in its row and 0 for any other, so a download or an upload run again reads every larger object that is already there, up to its first difference, to skip it |
+| **Difficulty** | Moderate. Every unit has a checksum and Shoal combines two by their lengths, so an entry could keep the whole object's as it is put and appended to. A write in place changes the middle, and would drop it or need it folded again from the units'. It is a field of the row, so a wire of its own |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Eight bytes an entry, and a combine an append |
+| **Benchmark** | None yet: an upload of a directory of large files, run twice, the second's bytes read |

@@ -5,11 +5,24 @@
 //! drawn from the same map, so it cannot list a key that does something else.
 //!
 //! A [`Preset`] binds every action, and a user's own [`KeysConfig`] is laid over it.
+//!
+//! **An answer the terminal gave too late is never a key press.** It arrives as keys, and [`Late`] takes it out of them.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{Duration, Instant};
+
+/// How long after a key of a late answer another is still taken to be of it
+const LATE_GAP: Duration = Duration::from_secs(1);
+
+/// The most keys one late answer is taken to have
+const LATE_KEYS: usize = 256;
+
+/// What each answer that reaches the UI as key presses starts with, the first of them held with alt: kitty's, the name's
+/// and the background colour's
+const LATE_STARTS: [&str; 3] = ["_G", "P>|", "]11;"];
 
 /// Generate [`Action`] from one list, so an action cannot be without a name or a description
 macro_rules! actions {
@@ -89,6 +102,24 @@ actions! {
     PreviewInsert, "preview_insert", "Preview the row's insert";
     ToggleReplace, "toggle_replace", "Replace a row that has the key, or refuse to";
     CloseForm, "close_form", "Drop the row being filled in";
+    OpenDirectory, "open_directory", "Open the directory, or preview the object";
+    LeaveDirectory, "leave_directory", "Go up to the directory this is in";
+    NextSort, "next_sort", "Sort by the next column";
+    ReverseSort, "reverse_sort", "Reverse the sort";
+    ReadMore, "read_more", "Read more of a paused listing";
+    PreviewDown, "preview_down", "Scroll the object down";
+    PreviewUp, "preview_up", "Scroll the object up";
+    ReadFurther, "read_further", "Read further into the object";
+    ClosePreview, "close_preview", "Close the object, or clear the transfers that ended";
+    ToggleMark, "toggle_mark", "Mark the entry, then the next";
+    DropMarks, "drop_marks", "Drop every mark";
+    Download, "download", "Download what is marked, or the entry";
+    StartDownload, "start_download", "Start the download";
+    CloseDownload, "close_download", "Put the download's path away";
+    Upload, "upload", "Upload a file or a directory here";
+    StartUpload, "start_upload", "Preview the upload";
+    CloseUpload, "close_upload", "Put the upload's path away";
+    DeleteObjects, "delete_objects", "Preview deleting what is marked, or the entry";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -136,12 +167,22 @@ pub enum Context {
     CellEdit,
     /// A row to insert is being filled in
     Form,
+    /// The path a download goes to is being typed
+    Download,
+    /// The path of what is to be uploaded is being typed
+    Upload,
+    /// The files about to be uploaded are previewed
+    UploadPreview,
+    /// The objects about to be deleted are previewed
+    DeletePreview,
     /// The edits staged on an answer's rows, their deletes or a filled in row's insert are previewed
     EditPreview,
     /// Insert mode, outside the query box
     Insert,
     /// The tab shows an answer's rows
     Grid,
+    /// The tab shows a bucket's tree
+    Bucket,
     /// The tab shows a cluster
     ClusterTab,
     /// The schema's sidebar is focused. There is no sidebar yet, so this is never active
@@ -159,9 +200,14 @@ impl Context {
         Context::QueryBox,
         Context::CellEdit,
         Context::Form,
+        Context::Download,
+        Context::Upload,
+        Context::UploadPreview,
+        Context::DeletePreview,
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
+        Context::Bucket,
         Context::ClusterTab,
         Context::Sidebar,
         Context::Normal,
@@ -176,9 +222,14 @@ impl Context {
             Context::QueryBox => "query_box",
             Context::CellEdit => "cell_edit",
             Context::Form => "form",
+            Context::Download => "download",
+            Context::Upload => "upload",
+            Context::UploadPreview => "upload_preview",
+            Context::DeletePreview => "delete_preview",
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
+            Context::Bucket => "bucket",
             Context::ClusterTab => "cluster_tab",
             Context::Sidebar => "sidebar",
             Context::Normal => "normal",
@@ -198,10 +249,16 @@ impl Context {
     }
 
     /// Whether a character pressed here is typed, into the query, a cell or a form, unless it is bound
-    fn types(self) -> bool {
+    pub(crate) fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit | Context::Form
+            Context::Completion
+                | Context::Preview
+                | Context::QueryBox
+                | Context::CellEdit
+                | Context::Form
+                | Context::Download
+                | Context::Upload
         )
     }
 }
@@ -470,11 +527,35 @@ const SHARED: &[PresetBinding] = &[
     (Context::Form, Action::CursorRight, &["right"]),
     (Context::Form, Action::CursorStart, &["home"]),
     (Context::Form, Action::CursorEnd, &["end"]),
+    (Context::Download, Action::StartDownload, &["enter"]),
+    (Context::Download, Action::CloseDownload, &["esc", "ctrl-c"]),
+    (Context::Download, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Download, Action::DeleteBefore, &["backspace"]),
+    (Context::Download, Action::DeleteAt, &["delete"]),
+    (Context::Download, Action::CursorLeft, &["left"]),
+    (Context::Download, Action::CursorRight, &["right"]),
+    (Context::Download, Action::CursorStart, &["home"]),
+    (Context::Download, Action::CursorEnd, &["end"]),
+    (Context::Upload, Action::StartUpload, &["enter"]),
+    (Context::Upload, Action::CloseUpload, &["esc", "ctrl-c"]),
+    (Context::Upload, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Upload, Action::DeleteBefore, &["backspace"]),
+    (Context::Upload, Action::DeleteAt, &["delete"]),
+    (Context::Upload, Action::CursorLeft, &["left"]),
+    (Context::Upload, Action::CursorRight, &["right"]),
+    (Context::Upload, Action::CursorStart, &["home"]),
+    (Context::Upload, Action::CursorEnd, &["end"]),
+    (Context::UploadPreview, Action::SendPreviewed, &["enter"]),
+    (Context::UploadPreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
+    (Context::UploadPreview, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::DeletePreview, Action::SendPreviewed, &["enter"]),
+    (Context::DeletePreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
     (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
+    (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
     (Context::Normal, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::FocusQuery, &["space q"]),
@@ -506,6 +587,21 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["w"]),
     (Context::Grid, Action::CopyRow, &["O"]),
     (Context::Grid, Action::DeleteRows, &["d"]),
+    (Context::Bucket, Action::MoveDown, &["j", "down"]),
+    (Context::Bucket, Action::MoveUp, &["k", "up"]),
+    (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
+    (Context::Bucket, Action::LeaveDirectory, &["h", "left", "backspace"]),
+    (Context::Bucket, Action::NextSort, &["s"]),
+    (Context::Bucket, Action::ReverseSort, &["S"]),
+    (Context::Bucket, Action::ReadMore, &["m"]),
+    (Context::Bucket, Action::PreviewDown, &["J", "pagedown"]),
+    (Context::Bucket, Action::PreviewUp, &["K", "pageup"]),
+    (Context::Bucket, Action::ReadFurther, &["f"]),
+    (Context::Bucket, Action::ToggleMark, &["x"]),
+    (Context::Bucket, Action::DropMarks, &["X"]),
+    (Context::Bucket, Action::Download, &["D"]),
+    (Context::Bucket, Action::Upload, &["U"]),
+    (Context::Bucket, Action::DeleteObjects, &["d"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -537,6 +633,21 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
     (Context::Grid, Action::CopyRow, &["ctrl-d"]),
     (Context::Grid, Action::DeleteRows, &["delete"]),
+    (Context::Bucket, Action::MoveDown, &["down"]),
+    (Context::Bucket, Action::MoveUp, &["up"]),
+    (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),
+    (Context::Bucket, Action::LeaveDirectory, &["left", "backspace"]),
+    (Context::Bucket, Action::NextSort, &["space s"]),
+    (Context::Bucket, Action::ReverseSort, &["space r"]),
+    (Context::Bucket, Action::ReadMore, &["space m"]),
+    (Context::Bucket, Action::PreviewDown, &["pagedown"]),
+    (Context::Bucket, Action::PreviewUp, &["pageup"]),
+    (Context::Bucket, Action::ReadFurther, &["space f"]),
+    (Context::Bucket, Action::ToggleMark, &["space x"]),
+    (Context::Bucket, Action::DropMarks, &["space X"]),
+    (Context::Bucket, Action::Download, &["ctrl-d"]),
+    (Context::Bucket, Action::Upload, &["ctrl-u"]),
+    (Context::Bucket, Action::DeleteObjects, &["delete"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
@@ -811,6 +922,7 @@ impl Keymap {
                 let into = match context {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
+                    Context::Download | Context::Upload => "path",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
@@ -902,7 +1014,7 @@ impl Keymap {
         match (resolved, chord.types()) {
             (Some(resolved), _) => resolved,
             // a character nothing took is typed, but never one that failed to finish a sequence
-            (None, Some(c)) if !waiting && contexts.iter().any(|context| matches!(context, Context::QueryBox | Context::CellEdit | Context::Form)) => {
+            (None, Some(c)) if !waiting && contexts.iter().any(|context| context.types()) => {
                 Resolved::Typed(c)
             }
             (None, _) => Resolved::Unbound,
@@ -962,5 +1074,134 @@ impl Keymap {
             }
         }
         found
+    }
+}
+
+/// Takes the answers a terminal gave too late out of the keys the UI is sent
+///
+/// The UI's events have no word for these answers, so each arrives as alt and a character, the rest of it typed, then alt
+/// and a backslash or control and `g`. One is known by its first two to four keys, so a key that may begin one is held until
+/// the next says whether it does.
+#[derive(Debug, Default)]
+pub(crate) struct Late {
+    /// The keys that may be the start of an answer
+    held: Vec<KeyEvent>,
+    /// How many keys of an answer were taken and when the last was, while one is arriving
+    taking: Option<(usize, Instant)>,
+}
+
+impl Late {
+    /// Take a key, handing back those that were pressed
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key
+    /// * `now` - When it arrived
+    pub(crate) fn pass(&mut self, key: KeyEvent, now: Instant) -> Vec<KeyEvent> {
+        if let Some((taken, last)) = self.taking.take()
+            && taken < LATE_KEYS
+            && now.duration_since(last) < LATE_GAP
+        {
+            // it goes on until its end
+            let ends = (key.code == KeyCode::Char('\\') && key.modifiers.contains(KeyModifiers::ALT))
+                || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL));
+            if !ends {
+                self.taking = Some((taken + 1, now));
+            }
+            return Vec::new();
+        }
+        self.held.push(key);
+        match self.starts() {
+            // all of a start: this is an answer
+            Some(true) => {
+                self.held.clear();
+                self.taking = Some((0, now));
+                Vec::new()
+            }
+            Some(false) => Vec::new(),
+            // what was held was pressed, though this key may begin an answer of its own
+            None => {
+                let last = self.held.split_off(self.held.len() - 1);
+                let mut pressed = std::mem::replace(&mut self.held, last);
+                if self.starts().is_none() {
+                    pressed.append(&mut self.held);
+                }
+                pressed
+            }
+        }
+    }
+
+    /// Whether the keys held are all of an answer's start, or some of it, if they are either
+    fn starts(&self) -> Option<bool> {
+        let alt = self.held.first()?.modifiers.contains(KeyModifiers::ALT);
+        let typed: Option<String> = self.held.iter().map(|key| key.code.as_char()).collect();
+        let typed = typed.filter(|_| alt)?;
+        let start = LATE_STARTS.iter().find(|start| start.starts_with(&typed))?;
+        Some(start.len() == typed.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key presses a terminal's answer arrives as
+    ///
+    /// # Arguments
+    ///
+    /// * `answer` - The answer, `ESC` and a character being alt and that character, and `BEL` control and `g`
+    fn keys(answer: &str) -> Vec<KeyEvent> {
+        let mut keys = Vec::new();
+        let mut held = KeyModifiers::NONE;
+        for c in answer.chars() {
+            match c {
+                '\x1b' => held = KeyModifiers::ALT,
+                '\x07' => keys.push(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+                c => {
+                    let shift = if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+                    keys.push(KeyEvent::new(KeyCode::Char(c), held | shift));
+                    held = KeyModifiers::NONE;
+                }
+            }
+        }
+        keys
+    }
+
+    /// What is left of some keys, all of which arrive at once
+    ///
+    /// # Arguments
+    ///
+    /// * `late` - What takes the answers out
+    /// * `sent` - The keys
+    fn passed(late: &mut Late, sent: &[KeyEvent]) -> Vec<KeyEvent> {
+        let now = Instant::now();
+        sent.iter().flat_map(|key| late.pass(*key, now)).collect()
+    }
+
+    /// Each answer is taken whole and nothing around it is, a key that only might have begun one among that
+    #[test]
+    fn a_late_answer_is_taken_out_of_the_keys() {
+        let answers = ["\x1b_Gi=31;OK\x1b\\", "\x1bP>|kitty(0.45.0)\x1b\\", "\x1b]11;rgb:1e1e/1e1e/2e2e\x07"];
+        for answer in answers.into_iter().chain([&*answers.concat()]) {
+            let mut late = Late::default();
+            assert_eq!(passed(&mut late, &keys(answer)), [], "{answer:?}");
+            let typed = keys("j\x1b_x\x1b\\]11;P>|");
+            assert_eq!(passed(&mut late, &typed), typed);
+            // one in the middle of what is typed leaves the rest
+            let around = [keys("q\x1bP"), keys(answer), keys("z")].concat();
+            assert_eq!(passed(&mut late, &around), keys("q\x1bPz"), "{answer:?}");
+        }
+    }
+
+    /// An answer that never ends takes no key pressed a while after it, nor more than so many
+    #[test]
+    fn an_answer_cut_short_gives_the_keys_back() {
+        let (mut late, now) = (Late::default(), Instant::now());
+        let j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        keys("\x1b_Gi=3").into_iter().for_each(|key| assert_eq!(late.pass(key, now), []));
+        assert_eq!(late.pass(j, now + LATE_GAP), [j]);
+        keys("\x1b_G").into_iter().for_each(|key| assert_eq!(late.pass(key, now), []));
+        let left = passed(&mut late, &[j; LATE_KEYS + 5]);
+        assert_eq!(left, [j; 5]);
     }
 }

@@ -51,7 +51,15 @@ impl StatusBar {
     /// * `mode` - The current application mode
     /// * `latency` - The active tab's latency level, if it names one
     ///   ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
-    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, latency: Option<LatencyLevel>) {
+    /// * `transfers` - What to say of the downloads, uploads and deletes that are running, if any is
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        mode: Mode,
+        latency: Option<LatencyLevel>,
+        transfers: Option<String>,
+    ) {
         // determine the mode text and color
         let (mode_text, mode_color) = match mode {
             Mode::Normal => ("NORMAL", Color::Blue),
@@ -82,6 +90,10 @@ impl StatusBar {
             spans.push(Span::raw(" READ-ONLY"));
         }
         spans.push(level_span);
+        // the transfers go on in every tab, so they are said in every tab
+        if let Some(transfers) = transfers {
+            spans.push(Span::styled(format!("  {transfers}"), Style::default().fg(Color::Cyan)));
+        }
         let status_line = Line::from(spans);
         // build the paragraph widget
         let status = Paragraph::new(status_line).block(

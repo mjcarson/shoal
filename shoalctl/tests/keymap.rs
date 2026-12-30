@@ -305,6 +305,10 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::CellEdit, Char('n'), control, Action::SetNull),
         (Context::EditPreview, Enter, none, Action::SendPreviewed),
         (Context::EditPreview, Esc, none, Action::ForgetPreview),
+        // a bucket's delete, previewed before it is sent
+        (Context::Bucket, Char('d'), none, Action::DeleteObjects),
+        (Context::DeletePreview, Enter, none, Action::SendPreviewed),
+        (Context::DeletePreview, Esc, none, Action::ForgetPreview),
         (Context::Grid, Char('i'), none, Action::EditCell),
         (Context::Grid, Enter, none, Action::EditCell),
         (Context::Grid, Char('u'), none, Action::UndoEdit),

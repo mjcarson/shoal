@@ -11,7 +11,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::client::{Errors, SendOptions, Shoal};
+use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
+use shoal::shared::identity::BucketId;
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedWrite, TypeValidator, WriteField};
@@ -27,34 +28,52 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::guard::{self, Access, Step, WriteKind};
+use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::tasks;
+use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
+mod browser;
 mod completion;
 mod content;
 mod deletes;
+mod download;
 mod edits;
 mod error;
 mod form;
 mod grid;
 mod log_view;
+mod preview;
 mod query_bar;
 mod round;
 mod running;
+mod typed;
+mod delete_objects;
+mod upload;
 mod value;
 
+pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
+pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
+pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use log_view::LogView;
+pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use typed::TypedText;
+pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
+pub(crate) use browser::{counted, cut_start};
+pub(crate) use preview::refusal;
+pub(crate) use running::{spinner, time as time_taken};
+pub(crate) use typed::path_typed;
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +293,89 @@ async fn run_list<S>(
         }
     };
     show_pages(running, &view, send).await;
+}
+
+/// How long a listing being browsed gathers objects for between two posts of them to its tree
+///
+/// A node answers a page of a thousand objects, and the tree is ordered and drawn again at each post. So a long listing is
+/// drawn as often as a tab's running time is, however fast its pages come.
+const BROWSE_POST: Duration = Duration::from_millis(100);
+
+/// Read a bucket for the tab browsing it, posting what was read as it comes, until its listing ends, is stopped, or has
+/// read as many objects as are read before the view is waited for to ask for more
+///
+/// # Arguments
+///
+/// * `shoal` - The client to list through
+/// * `tab_id` - The tab whose tree the objects go in
+/// * `bucket` - The bucket
+/// * `pause` - How many objects to read before each wait
+/// * `view` - The tab's view of it: whether it is still wanted, and how many posts are
+/// * `app_tx` - Where the objects go
+async fn run_browse<S>(
+    shoal: Arc<Shoal<S>>,
+    tab_id: Uuid,
+    bucket: BucketId,
+    pause: u64,
+    view: ScanView,
+    app_tx: AsyncSender<AppEvent<S>>,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // what was read sent to the app, false once nobody takes it
+    let send = |objects: Result<Vec<ListedObject>, String>, state: ListingState| {
+        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
+        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, state }).await.is_ok() }
+    };
+    let mut running = match shoal.objects(bucket).list().start().await {
+        Ok(running) => running,
+        Err(error) => {
+            send(Err(format!("{error:?}")), ListingState::Stopped).await;
+            return;
+        }
+    };
+    let mut gathered = Vec::new();
+    let (mut served, mut unpaused) = (0u64, 0u64);
+    let mut posted: Option<Instant> = None;
+    loop {
+        match running.next_page().await {
+            None => {
+                send(Ok(gathered), ListingState::Done).await;
+                return;
+            }
+            Some(Err(error)) => {
+                // what was read before the refusal is shown under it, and nothing read leaves up what was shown before
+                if gathered.is_empty() || send(Ok(gathered), ListingState::Reading).await {
+                    send(Err(format!("{error:?}")), ListingState::Stopped).await;
+                }
+                return;
+            }
+            Some(Ok(objects)) => {
+                unpaused += objects.len() as u64;
+                gathered.extend(objects);
+            }
+        }
+        // the first objects are posted at once, and later ones once enough time has gone by
+        let paused = unpaused >= pause;
+        let due = posted.is_none_or(|posted| posted.elapsed() >= BROWSE_POST);
+        if !paused && (gathered.is_empty() || !due) {
+            continue;
+        }
+        let state = if paused { ListingState::Paused } else { ListingState::Reading };
+        if !send(Ok(std::mem::take(&mut gathered)), state).await {
+            return;
+        }
+        served += 1;
+        posted = Some(Instant::now());
+        if !paused {
+            continue;
+        }
+        // wait until the view asks for more; a stopped listing is dropped here with its task
+        unpaused = 0;
+        while view.wanted.load(std::sync::atomic::Ordering::SeqCst) < served {
+            tokio::time::sleep(SCAN_VIEW_POLL).await;
+        }
+    }
 }
 
 /// The entries or rows a page of an ordered SCAN shows at once (F169)
@@ -667,6 +769,15 @@ where
     }
 }
 
+/// What a scan's or a listing's first page will be shown in, once it comes
+#[derive(Debug, Clone)]
+enum Opening {
+    /// Rows, in a grid
+    Grid(Grid),
+    /// A bucket's objects, in a tree of their paths
+    Bucket(Browser),
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -684,8 +795,12 @@ pub struct Tab<S: QuerySupport> {
     pub label: String,
     /// The rows to display, which are drawn in place of `content` while there are any
     pub grid: Option<Grid>,
-    /// The grid of a scan that has yet to answer, shown once its first page comes
-    opening: Option<Grid>,
+    /// The bucket being browsed, which is never shown beside rows
+    pub browser: Option<Browser>,
+    /// How many objects of a bucket are read before a key is waited for to read as many more
+    pub bucket_pause: u64,
+    /// What a scan or a listing that has yet to answer is shown in, once its first page comes
+    opening: Option<Opening>,
     /// Whether what this tab runs has yet to answer, `content` saying what that is
     waiting: bool,
     /// What this tab was running when it was cancelled and how long it had, until it runs something else
@@ -737,6 +852,7 @@ impl<S: QuerySupport> Tab<S> {
         let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table);
         grid.push(rows);
         self.grid = Some(grid);
+        self.browser = None;
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
@@ -753,6 +869,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `text` - The text
     pub fn show_text(&mut self, text: String) {
         self.grid = None;
+        self.browser = None;
         self.opening = None;
         self.waiting = false;
         self.writing = None;
@@ -788,6 +905,212 @@ impl<S: QuerySupport> Tab<S> {
         self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name));
     }
 
+    /// Start browsing a bucket as a tree of its objects' paths
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The listing, as SHQL bound it, which names no limit
+    pub fn open_bucket(&mut self, list: &shoal::shared::queries::ShqlList) {
+        self.wait(format!("listing {}...", list.bucket_name));
+        self.opening = Some(Opening::Bucket(Browser::new(list.bucket, list.bucket_name)));
+    }
+
+    /// Add what was read of a bucket to its tree, or show the refusal that ended its listing over the tree so far
+    ///
+    /// # Arguments
+    ///
+    /// * `objects` - The objects, or the refusal that ended the listing
+    /// * `state` - How far the listing has got
+    pub fn show_bucket_page(&mut self, objects: Result<Vec<ListedObject>, String>, state: ListingState) {
+        let objects = match objects {
+            Ok(objects) => objects,
+            Err(error) => {
+                self.show_failure(&error);
+                return;
+            }
+        };
+        // the first objects put their tree in place of whatever was shown before
+        if let Some(Opening::Bucket(opened)) = self.opening.take() {
+            self.browser = Some(opened);
+            self.grid = None;
+        }
+        self.waiting = false;
+        self.scan.pages += 1;
+        self.scan.done = state == ListingState::Done;
+        // a listing that reads on by itself is still waited for, from when it was asked
+        if state != ListingState::Reading {
+            self.scan.since = None;
+        }
+        self.error = None;
+        if let Some(browser) = &mut self.browser {
+            browser.add(objects);
+            browser.state = state;
+        }
+    }
+
+    /// Have a paused listing read on
+    pub fn read_more(&mut self) {
+        let Some(browser) = self.browser.as_mut().filter(|browser| browser.state == ListingState::Paused) else {
+            return;
+        };
+        browser.state = ListingState::Reading;
+        self.scan.more();
+    }
+
+    /// Open what the cursor is on in a bucket's tree: show a directory's entries, or read an object to preview it
+    ///
+    /// An object opened again is read again.
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    /// * `keys` - The keys the object's last line names
+    pub fn open_entry(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, keys: PreviewKeys)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        if let Some(Chosen::Object { path, .. }) = browser.under_cursor() {
+            // whatever was still being read of another ends as this takes its place
+            browser.preview = Some(Preview::new(path, keys));
+            self.read_object(shoal, app_tx);
+        } else {
+            browser.act(Action::OpenDirectory);
+        }
+    }
+
+    /// Read on from what was read of the object that is open, if there is more of it
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    pub fn read_further(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let preview = self.browser.as_ref().and_then(|browser| browser.preview.as_ref());
+        if preview.is_some_and(Preview::has_further) {
+            self.read_object(shoal, app_tx);
+        }
+    }
+
+    /// Start reading the object that is open, from its start or from where what is held of it ends
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    fn read_object(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let bucket = browser.bucket();
+        let Some(preview) = &mut browser.preview else {
+            return;
+        };
+        // told from the read before it, whose answer may already be on its way
+        let (tab_id, sent, app_tx) = (self.id, Uuid::new_v4(), app_tx.clone());
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Previewed { tab_id, sent, outcome }).await;
+        };
+        let reading = preview::read(shoal.clone(), bucket, preview.path().to_owned(), preview.held());
+        let answered = post.clone();
+        let task = tasks::spawn(async move { answered(reading.await).await }, move |said| post(Err(said)));
+        preview.wait(sent, task);
+    }
+
+    /// Show what a read of an object came to, if it is still the one that is open, and read the rest of an image
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What the read was asked for under
+    /// * `outcome` - What was read, or why nothing was
+    /// * `shoal` - The client to read the rest through
+    /// * `app_tx` - Where the rest goes
+    pub fn settle_preview(
+        &mut self,
+        sent: Uuid,
+        outcome: Result<Previewed, String>,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        if let Some(preview) = self.preview_mut() {
+            preview.settle(sent, outcome);
+            if preview.wants_rest() {
+                self.read_object(shoal, app_tx);
+            }
+        }
+    }
+
+    /// The object that is open, if one is
+    pub(crate) fn preview_mut(&mut self) -> Option<&mut Preview> {
+        self.browser.as_mut()?.preview.as_mut()
+    }
+
+    /// Start drawing the image that is open for the pane the last frame had for it, unless it is drawn already
+    ///
+    /// # Arguments
+    ///
+    /// * `images` - How images are drawn in this terminal
+    /// * `app_tx` - Where the image goes
+    pub(crate) fn draw_image(&mut self, images: &Images, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let tab_id = self.id;
+        let Some(preview) = self.preview_mut() else {
+            return;
+        };
+        let Some((kind, bytes, pane)) = preview.to_draw() else {
+            return;
+        };
+        let (sent, app_tx) = (Uuid::new_v4(), app_tx.clone());
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Drawn { tab_id, sent, outcome }).await;
+        };
+        let (drawing, answered) = (images.clone().draw(kind, bytes, pane), post.clone());
+        let task = tasks::spawn(async move { answered(drawing.await).await }, move |said| post(Err(said)));
+        preview.wait_drawn(sent, pane, task);
+    }
+
+    /// Show what the drawing of an image came to, if it is still the one waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What the drawing was asked for under
+    /// * `outcome` - The image, or why it could not be drawn
+    pub(crate) fn settle_drawn(&mut self, sent: Uuid, outcome: Result<Drawn, String>) {
+        if let Some(preview) = self.preview_mut() {
+            preview.settle_drawn(sent, outcome);
+        }
+    }
+
     /// Start showing an ordered scan's entries or rows
     /// ([F169](../../../docs/src/features/shql-ordered-scan.md))
     ///
@@ -807,7 +1130,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `waiting` - What to say until the first comes
     fn open(&mut self, grid: Grid, waiting: String) {
         self.wait(waiting);
-        self.opening = Some(grid.capped());
+        self.opening = Some(Opening::Grid(grid.capped()));
     }
 
     /// Start waiting for an answer, the rows before it left up until it comes
@@ -832,6 +1155,10 @@ impl<S: QuerySupport> Tab<S> {
         self.scan.stop();
         self.opening = None;
         self.writing = None;
+        // a tree that was still being read never will be
+        if let Some(browser) = self.browser.as_mut().filter(|browser| browser.state != ListingState::Done) {
+            browser.state = ListingState::Stopped;
+        }
         // what was being waited for is no answer to leave up
         if std::mem::take(&mut self.waiting) {
             self.content.clear();
@@ -843,14 +1170,16 @@ impl<S: QuerySupport> Tab<S> {
     /// Nothing is done to a tab that runs nothing. A write is not stopped by this, on its node or anywhere: a
     /// tab waiting for one only stops waiting, and says that it may still be applied. A cluster tab's operation
     /// is a write too, and is left as it is. Edits and deletes being sent are stopped waiting for before a scan is
-    /// cancelled, and a row being filled in before either.
-    pub fn cancel(&mut self) {
+    /// cancelled, and a row being filled in before either. An object being read is stopped before its bucket's listing.
+    ///
+    /// Returns whether there was anything to stop.
+    pub fn cancel(&mut self) -> bool {
         // a row being filled in has the keys, so it is what is given up on: its preview, its insert, or itself
         if let Some(form) = &mut self.form {
             if self.rows_preview.take().is_none() && !form.stop_waiting() {
                 self.close_form();
             }
-            return;
+            return true;
         }
         // each edit nobody waits for any more is kept, saying so, and so is each row that may yet be deleted
         if let Some(grid) = &mut self.grid {
@@ -858,16 +1187,21 @@ impl<S: QuerySupport> Tab<S> {
             if updates || grid.deletes.stop_waiting() {
                 let what = if updates { "updates" } else { "deletes" };
                 grid.say(format!("stopped waiting: the {what} may still be applied"), true);
-                return;
+                return true;
             }
         }
+        // an object being read was asked for after the listing it is in, so it is given up on first
+        if self.stop_preview() {
+            return true;
+        }
         if !self.waiting && !self.scan.running() {
-            return;
+            return false;
         }
         // how long it was waited for, which a scan waiting for its reader was not
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
         let what = match self.waiting {
             true => self.content.trim_end_matches('.').to_owned(),
+            false if self.browser.is_some() => "the listing".to_owned(),
             false => "the scan".to_owned(),
         };
         let said = match self.writing {
@@ -876,10 +1210,220 @@ impl<S: QuerySupport> Tab<S> {
         };
         self.halt();
         // a tab with no rows says it where they would be
-        if self.grid.is_none() {
+        if self.grid.is_none() && self.browser.is_none() {
             self.content.clone_from(&said);
         }
         self.cancelled = Some(said);
+        true
+    }
+
+    /// Stop the read of the object that is open, returning whether one was being read
+    ///
+    /// Nothing is stopped while the tab waits for another query, which was asked for after it.
+    pub fn stop_preview(&mut self) -> bool {
+        !self.waiting && self.preview_mut().is_some_and(Preview::stop)
+    }
+
+    /// The path of a download being typed over this tab's tree, if one is
+    pub(crate) fn prompt_mut(&mut self) -> Option<&mut DownloadPrompt> {
+        self.browser.as_mut()?.prompt.as_mut()
+    }
+
+    /// Whether the path of a download is being typed
+    #[must_use]
+    pub fn prompting(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.prompt.is_some())
+    }
+
+    /// The path of an upload being typed over this tab's tree, if one is
+    pub(crate) fn upload_prompt_mut(&mut self) -> Option<&mut UploadPrompt> {
+        self.browser.as_mut()?.upload_prompt.as_mut()
+    }
+
+    /// Whether the path of an upload is being typed, or its files looked for
+    #[must_use]
+    pub fn uploading_from(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.upload_prompt.is_some())
+    }
+
+    /// Whether the files of an upload are previewed, for the next `Enter` to send
+    #[must_use]
+    pub fn previewing_upload(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.upload_preview.is_some())
+    }
+
+    /// Ask what is to be uploaded into the directory shown, if the session may write
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `typed` - The path to start from
+    /// * `keys` - The keys the prompt and the preview name
+    pub fn ask_upload(&mut self, access: &Access, typed: String, keys: UploadKeys) {
+        let Some(browser) = &mut self.browser else { return };
+        // a path typed for nothing is refused before it is typed
+        match access.check(WriteKind::Upload) {
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+            Ok(()) => {
+                let target = format!("{}/{}", browser.name(), browser.directory());
+                browser.upload_prompt = Some(UploadPrompt::new(target, typed, keys));
+            }
+        }
+    }
+
+    /// Look for the files of the path that was typed, on a task of its own since the disk is waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where what was found goes
+    pub fn gather_upload(&mut self, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else { return };
+        let (bucket, under, tab_id) = (browser.bucket(), browser.directory(), self.id);
+        let Some((line, replace, sent, stop)) = browser.upload_prompt.as_mut().and_then(UploadPrompt::gather) else {
+            return;
+        };
+        let app_tx = app_tx.clone();
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Gathered { tab_id, sent, outcome }).await;
+        };
+        let answered = post.clone();
+        let look = async move {
+            let look = move || uploads::gather(&line, bucket, &under, replace, &stop);
+            // a panic of it is this task's own, which says so
+            let found = tokio::task::spawn_blocking(look).await.expect("looking for the files panicked");
+            answered(found).await;
+        };
+        tasks::spawn(look, move |said| post(Err(said)));
+    }
+
+    /// Preview the files that were found, or say under their path why there are none to send
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `sent` - What they were asked for under
+    /// * `outcome` - The files, or why there are none
+    pub fn settle_gathered(&mut self, access: &Access, sent: Uuid, outcome: Result<Gathered, String>) {
+        let Some(browser) = &mut self.browser else { return };
+        // those of a path that has changed since, or was put away, are nobody's
+        let Some(prompt) = &mut browser.upload_prompt else { return };
+        if !prompt.gathered(sent) {
+            return;
+        }
+        let gathered = match outcome {
+            Ok(gathered) => gathered,
+            Err(why) => return prompt.refuse(why),
+        };
+        let (target, keys) = (prompt.target().to_owned(), prompt.keys().clone());
+        browser.upload_prompt = None;
+        let there = browser.there(&gathered.upload);
+        let incomplete = browser.state != ListingState::Done;
+        match UploadPreview::new(access, gathered, target, there, incomplete, keys) {
+            Ok(preview) => browser.upload_preview = Some(preview),
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Enter the files that are previewed, handing them back to be sent with where they go
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub(crate) fn enter_upload(&mut self, access: &Access) -> Option<(Upload, String)> {
+        let browser = self.browser.as_mut()?;
+        let entered = browser.upload_preview.as_mut()?.enter(access);
+        match entered {
+            Ok(None) => None,
+            Ok(Some(sent)) => {
+                browser.upload_preview = None;
+                Some(sent)
+            }
+            Err(refused) => {
+                browser.upload_preview = None;
+                self.error = Some(QueryError::plain(refused.to_string()));
+                None
+            }
+        }
+    }
+
+    /// Whether objects to be deleted are previewed, for the next `Enter` to send
+    #[must_use]
+    pub fn previewing_delete(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.delete_preview.is_some())
+    }
+
+    /// Preview deleting what is marked in the tree, or what its cursor is on, if the session may write
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `keys` - The keys the preview names
+    pub fn ask_delete(&mut self, access: &Access, keys: DeleteKeys) {
+        let Some(browser) = &mut self.browser else { return };
+        let Some(picked) = browser.picked() else { return };
+        // an object by its own path, and several by the directory that has them all
+        let path = picked.objects.first().map_or("", |object| match picked.one {
+            true => object.path.as_str(),
+            false => &object.path[..picked.base],
+        });
+        let target = format!("{}/{path}", browser.name());
+        match DeletePreview::new(access, picked, target, keys) {
+            Ok(preview) => browser.delete_preview = Some(preview),
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Enter the delete that is previewed, handing it back to be sent with what it is of, its marks dropped
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub(crate) fn enter_delete(&mut self, access: &Access) -> Option<(Picked, String)> {
+        let browser = self.browser.as_mut()?;
+        match browser.delete_preview.as_mut()?.enter(access) {
+            Ok(None) => None,
+            Ok(Some(sent)) => {
+                browser.delete_preview = None;
+                browser.act(Action::DropMarks);
+                Some(sent)
+            }
+            Err(refused) => {
+                browser.delete_preview = None;
+                self.error = Some(QueryError::plain(refused.to_string()));
+                None
+            }
+        }
+    }
+
+    /// Have the objects that differ from the files previewed replaced, or not
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub fn toggle_replace_previewed(&mut self, access: &Access) {
+        let Some(browser) = &mut self.browser else { return };
+        if let Some(Err(refused)) = browser.upload_preview.as_mut().map(|preview| preview.toggle_replace(access)) {
+            browser.upload_preview = None;
+            self.error = Some(QueryError::plain(refused.to_string()));
+        }
+    }
+
+    /// Ask where to download what is marked in the tree, or what its cursor is on
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys the prompt names
+    pub fn ask_target(&mut self, keys: PromptKeys) {
+        if let Some(browser) = &mut self.browser {
+            browser.prompt = browser.picked().map(|picked| DownloadPrompt::new(picked, keys));
+        }
     }
 
     /// How long this tab has waited for the answer, the total or the page it is running for, if it is
@@ -895,7 +1439,7 @@ impl<S: QuerySupport> Tab<S> {
     #[must_use]
     pub fn title(&self) -> String {
         // rows are an earlier query's until a page of this one's is shown
-        let earlier = self.scan.pages == 0 && self.grid.is_some();
+        let earlier = self.scan.pages == 0 && (self.grid.is_some() || self.browser.is_some());
         match (&self.cancelled, self.elapsed()) {
             // an error is about the query in the box, which the rows do not answer
             _ if self.error.is_some() => "Results (stale)".to_owned(),
@@ -904,7 +1448,8 @@ impl<S: QuerySupport> Tab<S> {
             (None, Some(ran)) => {
                 // edits being sent are said where nothing is being read
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
-                let what = self.waiting().or(sending.as_deref()).unwrap_or("reading the next page...");
+                let paging = if self.browser.is_some() { "reading the listing..." } else { "reading the next page..." };
+                let what = self.waiting().or(sending.as_deref()).unwrap_or(paging);
                 format!("Results ({what} {} {})", running::spinner(ran), running::time(ran))
             }
             (None, None) => "Results".to_owned(),
@@ -946,8 +1491,9 @@ impl<S: QuerySupport> Tab<S> {
         match rows {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
-                if let Some(opened) = self.opening.take() {
+                if let Some(Opening::Grid(opened)) = self.opening.take() {
                     self.grid = Some(opened);
+                    self.browser = None;
                 }
                 self.waiting = false;
                 if let Some(grid) = &mut self.grid {
@@ -994,10 +1540,12 @@ impl<S: QuerySupport> Tab<S> {
         self.grid.as_ref().is_some_and(|grid| grid.editor.is_some())
     }
 
-    /// When the writes of its rows being sent were, and what to say of them, if any are
+    /// When the writes of its rows, or the read of an object, being waited for were sent, and what to say of them
     fn sending(&self) -> Option<(Instant, String)> {
         let form = self.form.as_ref().and_then(Form::sending);
-        form.or_else(|| self.grid.as_ref()?.sending())
+        let rows = form.or_else(|| self.grid.as_ref()?.sending());
+        // or an object of its bucket is being read
+        rows.or_else(|| self.browser.as_ref()?.preview.as_ref()?.reading())
     }
 
     /// Say something where it will be seen: under the rows, or under the query where there are none
@@ -1231,12 +1779,20 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
-    /// Do what an action does to the cell being edited, returning whether it does anything to it
+    /// Do what an action does to the cell or the path being edited, returning whether it does anything to it
     ///
     /// # Arguments
     ///
     /// * `action` - The action to do
     fn edit_text(&mut self, action: Action) -> bool {
+        // the path of a download is typed over a tree, which has no cells
+        if let Some(prompt) = self.prompt_mut() {
+            return prompt.edit(action);
+        }
+        // nor has it any where the path of an upload is
+        if let Some(prompt) = self.upload_prompt_mut() {
+            return prompt.edit(action);
+        }
         let Some(grid) = &mut self.grid else { return false };
         let Some(editor) = &mut grid.editor else { return false };
         // whatever was said of the text before is of other text
@@ -1304,6 +1860,8 @@ where
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
+            browser: None,
+            bucket_pause: BUCKET_PAUSE,
             opening: None,
             waiting: false,
             cancelled: None,
@@ -1586,6 +2144,20 @@ where
                     return;
                 }
             };
+            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows
+            if list.limit.is_none() {
+                self.open_bucket(&list);
+                let reading = run_browse::<S>(
+                    shoal.clone(),
+                    self.id,
+                    list.bucket,
+                    self.bucket_pause,
+                    self.scan.clone(),
+                    app_tx.clone(),
+                );
+                self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
+                return;
+            }
             self.open_list(&list);
             let pages = run_list::<S>(
                 shoal.clone(),
@@ -1990,6 +2562,29 @@ where
             move |said| post(QueryResult::Panicked(said)),
         );
         self.scan.task = Some(task);
+    }
+
+    /// What ends this tab's listing of the bucket it browses if the task reading it panics
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where the listing's end goes
+    fn lost_listing(
+        &self,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) -> impl FnOnce(String) -> futures::future::BoxFuture<'static, ()> + Send + 'static
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        move |said| {
+            Box::pin(async move {
+                let state = ListingState::Stopped;
+                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), state }).await;
+            })
+        }
     }
 
     /// What ends this tab's scan if the task reading its pages panics
@@ -2595,6 +3190,10 @@ where
 
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
+        // the last may be closed already, while an upload cleans up before the UI exits
+        if self.tabs.is_empty() {
+            return true;
+        }
         // a cluster tab's poller stops with it, and so does a scan a query tab is showing
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.cluster
@@ -2684,6 +3283,12 @@ where
             Action::ScrollUp => self.scroll(-1, 0),
             Action::ScrollLeft => self.scroll(0, -1),
             Action::ScrollRight => self.scroll(0, 1),
+            // read on where a listing waits to be asked
+            Action::ReadMore => {
+                if let Some(tab) = self.get_active_mut() {
+                    tab.read_more();
+                }
+            }
             // empty the query box
             Action::ClearQuery => self.clear_query(),
             // forget the write or the operation being previewed
@@ -2691,6 +3296,10 @@ where
                 if let Some(tab) = self.get_active_mut() {
                     tab.preview = None;
                     tab.rows_preview = None;
+                    if let Some(browser) = &mut tab.browser {
+                        browser.upload_preview = None;
+                        browser.delete_preview = None;
+                    }
                     if tab.cluster.pending.take().is_some() {
                         tab.redraw_cluster();
                     }
@@ -2699,7 +3308,9 @@ where
             // anything else is of the query, or of the selection if the tab has cells to select
             _ => {
                 return self.get_active_mut().is_some_and(|tab| {
-                    tab.edit(action) || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                    tab.edit(action)
+                        || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                        || tab.browser.as_mut().is_some_and(|browser| browser.act(action))
                 });
             }
         }
@@ -2713,6 +3324,11 @@ where
     /// * `down` - The rows to move down by, or up if negative
     /// * `right` - The columns to move right by, or left if negative
     fn move_cursor(&mut self, down: i64, right: isize) {
+        // a bucket's tree has whole entries and no cells, so it is only moved down and up
+        if let Some(browser) = self.get_active_mut().and_then(|tab| tab.browser.as_mut()) {
+            browser.move_cursor(isize::try_from(down).unwrap_or(isize::MAX));
+            return;
+        }
         // text has no cells to move over
         let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &mut tab.scan))) else {
             return;
@@ -2740,6 +3356,16 @@ where
             tab.preview_scroll = tab.preview_scroll.saturating_add_signed(isize::from(dy));
             return;
         }
+        // and so are the files about to be uploaded
+        if let Some(preview) = tab.browser.as_mut().and_then(|browser| browser.upload_preview.as_mut()) {
+            preview.scroll(isize::from(dy));
+            return;
+        }
+        // or deleted
+        if let Some(preview) = tab.browser.as_mut().and_then(|browser| browser.delete_preview.as_mut()) {
+            preview.scroll(isize::from(dy));
+            return;
+        }
         // and so is a row being filled in, whose fields are moved over
         if let Some(form) = &mut tab.form {
             form.step(isize::from(dy.signum()));
@@ -2759,6 +3385,11 @@ where
             if dy > 0 && at_end {
                 tab.scan.more();
             }
+            return;
+        }
+        // and a bucket's tree moves its own over its entries
+        if let Some(browser) = &mut tab.browser {
+            browser.scroll(isize::from(dy));
             return;
         }
         // count the text's lines however many: a count cut to 16 bits wrapped past 65,535 and sent the

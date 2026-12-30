@@ -918,6 +918,20 @@ target/lab/x5/znver1/release/shoal-spike-checksum --quick --core 8          # pr
 target/lab/x5/znver1/release/shoal-spike-checksum all --core 2 --out titan-znver1.json   # on the host
 target/lab/x5/znver1/release/shoal-spike-checksum report *.json            # the page's summaries
 
+# the X45 spike: an image drawn by ratatui-image in seven terminals, plain, in tmux and zellij and over
+# ssh, a screenshot a stage. NOT a workspace member, for X4's reason. Its record is reef's page
+# future-work/shoalctl/images.md. The matrix needs docker and the host's zellij, builds a 2 GB image
+# the first time, and runs two containers a terminal at two cpus each; judge it by the sheets it draws
+# in target/matrix/<terminal>/sheet.png, never by the protocol it prints
+cd shoal-spike-images && cargo test --release
+cd shoal-spike-images && cargo build --release && target/release/shoal-spike-images gen target/images
+shoal-spike-images/target/release/shoal-spike-images show shoal-spike-images/target/images/photo.png --named   # here, a key a stage
+shoal-spike-images/target/release/shoal-spike-images time shoal-spike-images/target/images/photo.png           # the page's costs
+shoal-spike-images/lab/matrix.sh                                             # the crate's own detection
+ARGS=--named OUT=target/named TERMS="kitty wezterm xterm-ops" WAYS="ssh ssh-tmux zellij-ssh" \
+    shoal-spike-images/lab/matrix.sh                                         # by the terminal's name
+shoal-spike-images/lab/matrix.sh clean                                       # removes the lab's image
+
 # the X2 spike: S5's placement candidates simulated over generated pool maps, from the lab's three
 # hosts to fifty of twenty-four, for fill, movement, feasibility and exceptions. Pure and seeded, so
 # `placement` prints the same tables on every host (75 seconds on europa's 32 threads); `lookups`
@@ -2473,6 +2487,32 @@ cargo test -p tmdb-dataset --test shoalctl_writes
 cargo test -p shoalctl --test edits
 cargo test -p shoalctl --test rows
 cargo test -p tmdb-dataset --test shoalctl_edits
+# a bucket browsed as a tree of its paths (2026-12-23): the tree, its orders and its keys over posted pages; 10,000 objects in
+# 100 directories walked on a standalone node; and the UI opened by hand on such a node, gone with it
+cargo test -p shoalctl --test buckets
+cargo test -p tmdb-dataset --test shoalctl_buckets
+cargo run -p tmdb-dataset --example bucket_browser
+# an object of the tree previewed (2026-12-23): over a stub node that answers object operations and counts what it is asked,
+# and an object of each kind on a standalone node; the example above has the same in `samples/` to open by hand,
+# a JPEG and a PNG among them. How a terminal draws them is judged by a screenshot, in the X45 lab's image
+cargo test -p shoalctl --lib preview
+cargo test -p shoalctl --lib images
+cargo test -p shoalctl --test preview
+cargo test -p tmdb-dataset --test shoalctl_preview
+# objects downloaded to files (2026-12-23): over the same stub node, `shoalctl/tests/stub/mod.rs`, its reads held back to look at
+# one part way; and a genre and the samples from a standalone node, each file what was put. By hand, `D` in the example above
+cargo test -p shoalctl --test downloads
+cargo test -p tmdb-dataset --test shoalctl_downloads
+# files uploaded into a bucket (2026-12-23): over the same stub node, its writes held back to look at one part way or to cancel it;
+# and a gigabyte to a standalone node with a device, in a process of its own so the UI's memory is measured alone (2 GiB of disk
+# under `target/tmp`, removed after). By hand, `U` in the example above, or a file dropped on it
+cargo test -p shoalctl --test uploads
+cargo test -p tmdb-dataset --test shoalctl_uploads
+# objects deleted from a bucket (2026-12-23): over the same stub node, its writes held back to look at one part way or to cancel
+# it; and on a standalone node a genre downloaded, then deleted, from a tree paused part way. By hand, `d` in the example above
+cargo test -p shoalctl --test deletes
+cargo test -p shoalctl --lib browser
+cargo test -p tmdb-dataset --test shoalctl_deletes
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

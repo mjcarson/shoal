@@ -129,8 +129,8 @@ SHOAL_CHILD_LOG=$PWD/target/child-logs cargo test -p shoal --test cluster_fixtur
   - Never build on europa while its unit runs.
   - Never point a run at the tmdb cluster's roots or devices.
 - **Spikes.** `shoal-spike`, `-rows`, `-small`, `-scan` and `-bytes` are workspace members, thrown away like every
-  spike's code. `shoal-spike-erasure` and `-checksum` are workspaces of their own, so their candidates stay out of
-  the lockfile. A lab branch (`target/lab/<x>/wt`) is never merged.
+  spike's code. `shoal-spike-erasure`, `-checksum` and `-images` are workspaces of their own, so their candidates
+  stay out of the lockfile. A lab branch (`target/lab/<x>/wt`) is never merged.
 - **Deploy from a schema's project** (F63): `shoaladm new -o inventory.yml`, `shoaladm deploy`, `shoaladm status`,
   `shoalctl`. `shoaladm config default-inventory <file>` sets the inventory a command reads when given none.
 - **The bench schema's pair** is `shoal-node` and `shoal-benchctl`, built `--release -p shoal-bench --bin ...` with

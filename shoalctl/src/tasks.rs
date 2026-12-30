@@ -8,7 +8,7 @@
 //! puts the terminal back on a panic in *any* thread, which would leave the UI drawing on a terminal that
 //! is no longer its own. [`guard_terminal`] keeps that hook for the UI's own task.
 
-use crossterm::event::DisableMouseCapture;
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
 use crossterm::execute;
 use futures::FutureExt;
 use std::any::Any;
@@ -108,9 +108,9 @@ pub fn guard_terminal() {
             }
             return;
         }
-        // the hook in place restores all but the mouse, which only this crate captured
+        // the hook in place restores all but the mouse and what is pasted, which only this crate captured
         if GUARDED.swap(false, Ordering::SeqCst) {
-            let _ = execute!(stdout(), DisableMouseCapture);
+            let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
         }
         restoring(info);
     }));

@@ -1,0 +1,31 @@
+[package]
+name = "shoal-spike-images"
+version = "0.1.0"
+edition = "2024"
+description = "The X45 spike: an image drawn in a terminal by each graphics protocol, detected, watched and timed."
+license = "MIT"
+publish = false
+
+# Not a library, not a benchmark and not a workspace member. This is the one-off measurement X45 owes
+# the shoalctl plan: which crate and which protocols shoalctl draws an image with, on which terminals,
+# inside tmux and zellij and over ssh. Its record is reef's page `future-work/shoalctl/images.md`.
+#
+# The empty [workspace] below makes this crate its own workspace, with its own Cargo.lock, so that no
+# candidate reaches the workspace's lockfile before `ctl-image-preview` adds the chosen one.
+[workspace]
+
+[dependencies]
+clap = { version = "4.2", features = ["derive"] }
+color-eyre = "0.6.3"
+crossterm = "0.29.0"
+# png and jpeg alone: the defaults bring a decoder for every format the crate knows
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ratatui = "0.30.0"
+# its default features link libchafa, a C library an operator would have to install
+ratatui-image = { version = "=12.0.0", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+# asking the terminal its name, which the image crate never does
+rustix = { version = "1", features = ["event", "stdio"] }
