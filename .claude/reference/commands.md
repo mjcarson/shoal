@@ -12,7 +12,7 @@ Paths are from the repository's root. Add a new command here under its area, nev
 5. Object reads, lanes, WAL modes and sockets (F96 to F113)
 6. Conditional writes, cancels, connections, storage faults, the WAL and the control plane
 7. Spikes: Q1/Q13, X4, X5, X2, X21 and M27's order index
-8. Spikes: X6, X7, X10, M12's buckets, X3 and X8
+8. Spikes: X6, X7, X10, M12's buckets, X3, X8 and X24
 9. Scans spikes and lab runs: X16 to X19, M23's exit and its items, X44, O156, X20 and O161
 10. Spikes: the object load (X9's successor) and X11 to X15
 11. Deploying, the TMDB example and shoaladm bench
@@ -1043,7 +1043,7 @@ python3 -I shoal-spike-scan/results/i434-report.py --records shoal-spike-scan/re
 
 ```
 
-## 8. Spikes: X6, X7, X10, M12's buckets, X3 and X8
+## 8. Spikes: X6, X7, X10, M12's buckets, X3, X8 and X24
 
 ```bash
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
@@ -1160,6 +1160,20 @@ sh shoal-spike-small/results/x8-lab.sh                                          
 IN_PLACE_SYNC=batch LEGS=lab DEPTHS=32 OUT=shoal-spike-small/results/supplement sh shoal-spike-small/results/x8-lab.sh
 sh shoal-spike-small/results/x8-lab.sh teardown                                     # every cluster and holder down
 target/lab/x8/znver1/release/x8 report shoal-spike-small/results/x8.json           # intervals and verdicts
+
+# the X24 spike's holder (x24-holder, 2026-12-30): one glommio executor a host that journals W17/W19 lane
+# records with X8's ring journal and group commit, answers each write-through (FUA, once its journal
+# syncs) or write-back (at once), syncs every write answered before a Flush, applies in the background
+# into lane chunks by block label (--in-place-sync each|batch, as X8's supplement) and serves reads,
+# stats and X8's sync-floor probe. Its own workspace crate, shoal-spike-lane, on port 13500: the
+# product's mutual kTLS with --cert, --key and --ca, plain TCP without. It refuses a --dir that holds
+# anything, so it never wipes one. The writer (x24-writer) and the lab run (x24-run) are still to come;
+# the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
+CARGO_TARGET_DIR=target/lab/x24/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo build --release -p shoal-spike-lane --bins --examples
+reef test -p shoal-spike-lane                                    # 22 tests, every holder in process under target/
+target/lab/x24/znver1/release/x24-holder --listen 127.0.0.1:13500 --dir /optane/x24-holder-<date> \
+    --ring-bytes 67108864 --io-memory 16777216               # add --in-place-sync batch, or --cert --key --ca
+target/lab/x24/znver1/release/examples/holder_check --addr 127.0.0.1:13500   # a write, flush and read back
 
 ```
 
