@@ -1,0 +1,1017 @@
+//! The frames between a writer and a holder: Shoal's eight byte header, and a fixed body a kind
+//!
+//! Nothing here is the product's wire. The header has Shoal's layout, as X8's frames did
+//! (`shoal-spike-small/src/wire.rs`), so a frame costs what a Shoal frame would: a version, a kind,
+//! sixteen bits of flags and a 32-bit length counting every byte after it. A lane carries one
+//! request at a time and its answer, so a frame needs no id. The kinds are what
+//! [W17](../../docs/src/future-work/volumes/writer-lane.md) asks of a holder:
+//!
+//! - `Write`: a lane record, a [`WriteHead`] and the blocks' new values, answered `Written` once
+//!   journalled, or once synced when the head is marked [`FUA`];
+//! - `Flush`: the journal synced, answered `Flushed`;
+//! - `Read`: blocks of one stripe ([`ReadHead`]), answered `ReadOut`: each block's label, then
+//!   each block's bytes;
+//! - `Stats` and `Probe`: the holder's counters ([`HolderStats`]), and its device's sync floor;
+//! - `Error`: a request refused, with why.
+//!
+//! Every head is fixed little endian, never an archive, and every count is capped before anything
+//! is sized by it: a frame's length by [`MAX_FRAME`], a write's or a read's blocks by the stripe, a
+//! probe's count by [`MAX_PROBES`].
+
+use std::fmt;
+
+/// The version byte every frame carries, far past any version Shoal's wire has had (39 today)
+pub const VERSION: u8 = 0xA4;
+
+/// The length of a header
+pub const HEADER_LEN: usize = 8;
+
+/// A block: the unit a lane writes, labels and checksums, and the filesystems' block
+pub const BLOCK: u64 = 4096;
+
+/// The blocks of a stripe, at W16's preferred geometry of 1 MiB stripes of 4 KiB units
+pub const BLOCKS: u32 = 256;
+
+/// The bytes of a stripe
+pub const STRIPE_BYTES: u64 = BLOCK * BLOCKS as u64;
+
+/// The largest body either side accepts: one stripe and a block, which is a whole stripe's write and
+/// its head, or a whole stripe's read and its labels
+pub const MAX_FRAME: u32 = (STRIPE_BYTES + BLOCK) as u32;
+
+/// The largest body of a request other than a write
+pub const MAX_REQUEST: u32 = 64;
+
+/// The port every holder listens on, past X6's 13400
+pub const PORT: u16 = 13_500;
+
+/// The most overwrites and syncs one probe takes
+pub const MAX_PROBES: u32 = 10_000;
+
+/// A write's flag: answer only once the journal's sync covers it, write-through for this write
+pub const FUA: u32 = 1;
+
+/// Every flag a write's head may carry
+const KNOWN_FLAGS: u32 = FUA;
+
+/// What a frame is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// A lane record to journal
+    Write = 1,
+    /// A write is journalled, or synced when it was marked FUA
+    Written = 2,
+    /// The journal asked to be synced
+    Flush = 3,
+    /// Every write journalled before the flush is durable
+    Flushed = 4,
+    /// Blocks of one stripe asked for
+    Read = 5,
+    /// Their labels and their bytes
+    ReadOut = 6,
+    /// The holder's counters asked for
+    Stats = 7,
+    /// The holder's counters
+    StatsOut = 8,
+    /// The device's sync floor asked for
+    Probe = 9,
+    /// The device's sync floor
+    ProbeOut = 10,
+    /// A request refused, with why
+    Error = 11,
+}
+
+impl Kind {
+    /// The kind a byte names
+    ///
+    /// # Arguments
+    ///
+    /// * `byte` - The byte
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<Kind> {
+        // every kind the spike speaks, and nothing else
+        Some(match byte {
+            1 => Kind::Write,
+            2 => Kind::Written,
+            3 => Kind::Flush,
+            4 => Kind::Flushed,
+            5 => Kind::Read,
+            6 => Kind::ReadOut,
+            7 => Kind::Stats,
+            8 => Kind::StatsOut,
+            9 => Kind::Probe,
+            10 => Kind::ProbeOut,
+            11 => Kind::Error,
+            _ => return None,
+        })
+    }
+}
+
+/// A frame's header
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    /// What the frame is
+    pub kind: Kind,
+    /// How many bytes follow the header
+    pub len: u32,
+}
+
+impl Header {
+    /// A header
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - What the frame is
+    /// * `len` - How many bytes follow
+    #[must_use]
+    pub fn new(kind: Kind, len: usize) -> Self {
+        Header {
+            kind,
+            len: u32::try_from(len).expect("a frame fits a u32"),
+        }
+    }
+
+    /// The header as the eight bytes that go on the wire
+    #[must_use]
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        // version, kind, no flags, and the length, little endian as Shoal's are
+        let len = self.len.to_le_bytes();
+        [VERSION, self.kind as u8, 0, 0, len[0], len[1], len[2], len[3]]
+    }
+
+    /// Read a header, refusing a version, a kind or a length the spike does not speak
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The eight bytes
+    ///
+    /// # Errors
+    ///
+    /// When the version, the kind or the length is one no frame has.
+    pub fn decode(bytes: &[u8; HEADER_LEN]) -> Result<Header, String> {
+        // the version first, since nothing else means anything under another one
+        if bytes[0] != VERSION {
+            return Err(format!("version {:#x}", bytes[0]));
+        }
+        let kind = Kind::from_byte(bytes[1]).ok_or_else(|| format!("kind {}", bytes[1]))?;
+        let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        // a length is an allocation, so it is bounded before anything uses it
+        if len > MAX_FRAME {
+            return Err(format!("length {len} is past {MAX_FRAME}"));
+        }
+        Ok(Header { kind, len })
+    }
+}
+
+/// A block's label: the writer number and its write number, compared writer first
+///
+/// `(0, 0)` is a block never written. Within one writer number the higher write number wins, and
+/// across writer numbers the higher writer, which the derived order gives since `writer` is the
+/// first field ([W17](../../docs/src/future-work/volumes/writer-lane.md#overlapping-writes)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Label {
+    /// The writer number, raised at every attach and takeover
+    pub writer: u64,
+    /// The write number, counted from one under each writer number
+    pub write: u64,
+}
+
+impl Label {
+    /// A block never written
+    pub const NONE: Label = Label { writer: 0, write: 0 };
+
+    /// A label's length on the wire and in a chunk's entry
+    pub const LEN: usize = 16;
+
+    /// A label
+    ///
+    /// # Arguments
+    ///
+    /// * `writer` - The writer number
+    /// * `write` - The write number
+    #[must_use]
+    pub fn new(writer: u64, write: u64) -> Self {
+        Label { writer, write }
+    }
+
+    /// Whether this is a block never written
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        *self == Label::NONE
+    }
+
+    /// The label as its bytes: the writer number, then the write number
+    #[must_use]
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        // two little endian words, writer first as the order compares them
+        out[..8].copy_from_slice(&self.writer.to_le_bytes());
+        out[8..].copy_from_slice(&self.write.to_le_bytes());
+        out
+    }
+
+    /// A label from its bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The sixteen bytes
+    #[must_use]
+    pub fn decode(bytes: &[u8; Self::LEN]) -> Self {
+        // the writer number, then the write number
+        Label {
+            writer: u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")),
+            write: u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes")),
+        }
+    }
+}
+
+impl fmt::Display for Label {
+    /// The label as W17 writes it: `7.1042`
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.writer, self.write)
+    }
+}
+
+/// A little endian reader over a body, which fails rather than panics on a short one
+struct Cursor<'a> {
+    /// The body
+    bytes: &'a [u8],
+    /// Where the next field starts
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// A reader at the start of a body
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The body
+    fn new(bytes: &'a [u8]) -> Self {
+        Cursor { bytes, at: 0 }
+    }
+
+    /// The next `N` bytes
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let end = self.at + N;
+        let field = self
+            .bytes
+            .get(self.at..end)
+            .ok_or_else(|| format!("a body of {} bytes is short", self.bytes.len()))?;
+        self.at = end;
+        Ok(field.try_into().expect("the slice is N long"))
+    }
+
+    /// The next u32
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take::<4>()?))
+    }
+
+    /// The next u64
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take::<8>()?))
+    }
+
+    /// The next label
+    fn label(&mut self) -> Result<Label, String> {
+        Ok(Label::decode(&self.take::<{ Label::LEN }>()?))
+    }
+}
+
+/// Refuse a run of blocks that is empty or runs past its stripe
+///
+/// # Arguments
+///
+/// * `first` - The run's first block in its stripe
+/// * `blocks` - How many blocks it has
+fn check_run(first: u32, blocks: u32) -> Result<(), String> {
+    // a count is capped by the stripe before anything is sized by it
+    if blocks == 0 || blocks > BLOCKS || first >= BLOCKS || first + blocks > BLOCKS {
+        return Err(format!("{blocks} blocks from block {first} are not within a stripe of {BLOCKS}"));
+    }
+    Ok(())
+}
+
+/// What a lane record names before its blocks: W17's write, fixed little endian, 64 bytes
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0..8 | volume |
+/// | 8..16 | stripe |
+/// | 16..20 | first block in the stripe |
+/// | 20..24 | blocks |
+/// | 24..40 | label: writer number, write number |
+/// | 40..48 | placement epoch the writer last read |
+/// | 48..52 | the stripe's allocation count |
+/// | 52..56 | flags ([`FUA`]) |
+/// | 56..64 | reserved for X26's bars, zero |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteHead {
+    /// The volume
+    pub volume: u64,
+    /// The stripe in the volume
+    pub stripe: u64,
+    /// The first block the write covers, in its stripe
+    pub first: u32,
+    /// How many blocks it covers
+    pub blocks: u32,
+    /// The label every block it carries takes
+    pub label: Label,
+    /// The placement epoch the writer last read, carried and not checked
+    pub epoch: u64,
+    /// The stripe's allocation count, carried and not checked
+    pub allocation: u32,
+    /// Its flags
+    pub flags: u32,
+    /// Bytes kept for X26's bars
+    pub reserved: [u8; 8],
+}
+
+impl WriteHead {
+    /// The head's length on the wire
+    pub const LEN: usize = 64;
+
+    /// A write-back head with no epoch, allocation count or reserved bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    /// * `stripe` - The stripe in it
+    /// * `first` - The first block in the stripe
+    /// * `blocks` - How many blocks
+    /// * `label` - The label they take
+    #[must_use]
+    pub fn new(volume: u64, stripe: u64, first: u32, blocks: u32, label: Label) -> Self {
+        WriteHead {
+            volume,
+            stripe,
+            first,
+            blocks,
+            label,
+            epoch: 0,
+            allocation: 0,
+            flags: 0,
+            reserved: [0; 8],
+        }
+    }
+
+    /// Whether the write is answered only once synced
+    #[must_use]
+    pub fn fua(&self) -> bool {
+        self.flags & FUA != 0
+    }
+
+    /// The bytes of blocks behind the head
+    #[must_use]
+    pub fn payload_len(&self) -> usize {
+        self.blocks as usize * BLOCK as usize
+    }
+
+    /// Whether the write covers a block of its stripe
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block in the stripe
+    #[must_use]
+    pub fn covers(&self, block: u32) -> bool {
+        block >= self.first && block < self.first + self.blocks
+    }
+
+    /// The head as its bytes
+    #[must_use]
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        // the stripe's identity, the run, the label, then what is carried unchecked
+        out[0..8].copy_from_slice(&self.volume.to_le_bytes());
+        out[8..16].copy_from_slice(&self.stripe.to_le_bytes());
+        out[16..20].copy_from_slice(&self.first.to_le_bytes());
+        out[20..24].copy_from_slice(&self.blocks.to_le_bytes());
+        out[24..40].copy_from_slice(&self.label.encode());
+        out[40..48].copy_from_slice(&self.epoch.to_le_bytes());
+        out[48..52].copy_from_slice(&self.allocation.to_le_bytes());
+        out[52..56].copy_from_slice(&self.flags.to_le_bytes());
+        out[56..64].copy_from_slice(&self.reserved);
+        out
+    }
+
+    /// A head from its bytes, refusing one that cannot be right
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The head's bytes
+    ///
+    /// # Errors
+    ///
+    /// When the head is short, its blocks are empty or run past the stripe, it carries a flag the
+    /// spike does not speak, or its label is `(0, 0)`, which means a block never written.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = Cursor::new(bytes);
+        let head = WriteHead {
+            volume: cursor.u64()?,
+            stripe: cursor.u64()?,
+            first: cursor.u32()?,
+            blocks: cursor.u32()?,
+            label: cursor.label()?,
+            epoch: cursor.u64()?,
+            allocation: cursor.u32()?,
+            flags: cursor.u32()?,
+            reserved: cursor.take::<8>()?,
+        };
+        // the run is within one stripe, capped before the payload is sized by it
+        check_run(head.first, head.blocks)?;
+        if head.flags & !KNOWN_FLAGS != 0 {
+            return Err(format!("flags {:#x} are not all known", head.flags));
+        }
+        if head.label.is_none() {
+            return Err("a write's label is never 0.0, which is a block never written".to_string());
+        }
+        Ok(head)
+    }
+
+    /// Refuse a frame whose length is not this head and its blocks
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - The frame's body length
+    ///
+    /// # Errors
+    ///
+    /// When the length does not match the blocks the head names.
+    pub fn check_body(&self, len: u32) -> Result<(), String> {
+        // the head and exactly the blocks it names, nothing before or after
+        let expected = Self::LEN + self.payload_len();
+        if len as usize != expected {
+            return Err(format!("a write frame of {len} bytes names {} blocks, {expected} bytes", self.blocks));
+        }
+        Ok(())
+    }
+}
+
+/// What a read names: blocks of one stripe, fixed little endian, 32 bytes
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0..8 | volume |
+/// | 8..16 | stripe |
+/// | 16..20 | first block in the stripe |
+/// | 20..24 | blocks |
+/// | 24..28 | the allocation count the reader expects, carried and not checked |
+/// | 28..32 | reserved, zero |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHead {
+    /// The volume
+    pub volume: u64,
+    /// The stripe in the volume
+    pub stripe: u64,
+    /// The first block, in its stripe
+    pub first: u32,
+    /// How many blocks
+    pub blocks: u32,
+    /// The allocation count the reader expects
+    pub allocation: u32,
+}
+
+impl ReadHead {
+    /// The head's length on the wire
+    pub const LEN: usize = 32;
+
+    /// A read of blocks of one stripe at allocation count zero
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    /// * `stripe` - The stripe in it
+    /// * `first` - The first block in the stripe
+    /// * `blocks` - How many blocks
+    #[must_use]
+    pub fn new(volume: u64, stripe: u64, first: u32, blocks: u32) -> Self {
+        ReadHead {
+            volume,
+            stripe,
+            first,
+            blocks,
+            allocation: 0,
+        }
+    }
+
+    /// The head as its bytes
+    #[must_use]
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        // the stripe's identity, the run, and the count the reader expects
+        out[0..8].copy_from_slice(&self.volume.to_le_bytes());
+        out[8..16].copy_from_slice(&self.stripe.to_le_bytes());
+        out[16..20].copy_from_slice(&self.first.to_le_bytes());
+        out[20..24].copy_from_slice(&self.blocks.to_le_bytes());
+        out[24..28].copy_from_slice(&self.allocation.to_le_bytes());
+        out
+    }
+
+    /// A head from its bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The head's bytes
+    ///
+    /// # Errors
+    ///
+    /// When the head is short or its blocks are empty or run past the stripe.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = Cursor::new(bytes);
+        let head = ReadHead {
+            volume: cursor.u64()?,
+            stripe: cursor.u64()?,
+            first: cursor.u32()?,
+            blocks: cursor.u32()?,
+            allocation: cursor.u32()?,
+        };
+        let _reserved = cursor.u32()?;
+        // the run is within one stripe, capped before the answer is sized by it
+        check_run(head.first, head.blocks)?;
+        Ok(head)
+    }
+}
+
+/// A request a writer sends a holder other than a write, whose blocks are read apart
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// Sync the journal
+    Flush,
+    /// Read blocks of one stripe
+    Read(ReadHead),
+    /// The holder's counters
+    Stats,
+    /// The device's sync floor, from this many 4 KiB overwrites each synced
+    Probe {
+        /// How many
+        count: u32,
+    },
+}
+
+impl Request {
+    /// The request as one whole frame
+    #[must_use]
+    pub fn frame(&self) -> Vec<u8> {
+        match self {
+            Request::Flush => frame(Kind::Flush, &[]),
+            Request::Read(head) => frame(Kind::Read, &head.encode()),
+            Request::Stats => frame(Kind::Stats, &[]),
+            Request::Probe { count } => frame(Kind::Probe, &count.to_le_bytes()),
+        }
+    }
+
+    /// A request from its kind and body
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The frame's kind
+    /// * `body` - Its body
+    ///
+    /// # Errors
+    ///
+    /// When the kind is not a request, the body is short or too long, or a count is past its cap.
+    pub fn decode(kind: Kind, body: &[u8]) -> Result<Self, String> {
+        // a request's body is small, so a longer one is refused whole
+        if body.len() > MAX_REQUEST as usize {
+            return Err(format!("a {kind:?} body of {} bytes is past {MAX_REQUEST}", body.len()));
+        }
+        let mut cursor = Cursor::new(body);
+        match kind {
+            Kind::Flush => Ok(Request::Flush),
+            Kind::Read => Ok(Request::Read(ReadHead::decode(body)?)),
+            Kind::Stats => Ok(Request::Stats),
+            Kind::Probe => {
+                let count = cursor.u32()?;
+                // a probe's count sizes its samples, so it is capped first
+                if count > MAX_PROBES {
+                    return Err(format!("a probe of {count} is past {MAX_PROBES}"));
+                }
+                Ok(Request::Probe { count })
+            }
+            other => Err(format!("{other:?} is not a request")),
+        }
+    }
+}
+
+/// A write as one whole frame: its head, then its blocks
+///
+/// # Arguments
+///
+/// * `head` - The write's head
+/// * `payload` - Its blocks, exactly as many bytes as the head names
+#[must_use]
+pub fn write_frame(head: &WriteHead, payload: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(payload.len(), head.payload_len(), "the payload is the blocks the head names");
+    let mut out = Vec::with_capacity(HEADER_LEN + WriteHead::LEN + payload.len());
+    // the header, the head, then the blocks
+    out.extend_from_slice(&Header::new(Kind::Write, WriteHead::LEN + payload.len()).encode());
+    out.extend_from_slice(&head.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A write as one whole frame, its blocks made into the frame from its stripe and its label
+///
+/// The blocks are what [`crate::bytes::fill_blocks`] makes, so a reader can check any block it
+/// reads back from its label alone, and every copy of a fan-out sends the same frame.
+///
+/// # Arguments
+///
+/// * `head` - The write's head
+#[must_use]
+pub fn made_write_frame(head: &WriteHead) -> Vec<u8> {
+    let len = head.payload_len();
+    let mut out = Vec::with_capacity(HEADER_LEN + WriteHead::LEN + len);
+    // the header and the head, then the blocks made in place behind them
+    out.extend_from_slice(&Header::new(Kind::Write, WriteHead::LEN + len).encode());
+    out.extend_from_slice(&head.encode());
+    let start = out.len();
+    out.resize(start + len, 0);
+    crate::bytes::fill_blocks(head.volume, head.stripe, head.label, head.first, &mut out[start..]);
+    out
+}
+
+/// A read's answer as one whole frame: every block's label, then every block's bytes
+///
+/// # Arguments
+///
+/// * `labels` - Each block's label, in order
+/// * `blocks` - Each block's bytes, in the same order, a block each
+#[must_use]
+pub fn read_out_frame(labels: &[Label], blocks: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(blocks.len(), labels.len() * BLOCK as usize, "a block a label");
+    let len = labels.len() * Label::LEN + blocks.len();
+    let mut out = Vec::with_capacity(HEADER_LEN + len);
+    // the header, the labels, then the blocks
+    out.extend_from_slice(&Header::new(Kind::ReadOut, len).encode());
+    for label in labels {
+        out.extend_from_slice(&label.encode());
+    }
+    out.extend_from_slice(blocks);
+    out
+}
+
+/// A read's answer from its body: each block's label and bytes
+///
+/// # Arguments
+///
+/// * `body` - The answer's body
+/// * `blocks` - How many blocks the read asked for
+///
+/// # Errors
+///
+/// When the count is past a stripe or the body is not a label and a block for each.
+pub fn decode_read_out(body: &[u8], blocks: u32) -> Result<Vec<(Label, Vec<u8>)>, String> {
+    // the count the reader asked for, capped, sizes what the body must be
+    if blocks > BLOCKS {
+        return Err(format!("{blocks} blocks are past a stripe of {BLOCKS}"));
+    }
+    let count = blocks as usize;
+    let expected = count * (Label::LEN + BLOCK as usize);
+    if body.len() != expected {
+        return Err(format!("a read of {blocks} blocks answered {} bytes, not {expected}", body.len()));
+    }
+    // the labels first, then the blocks behind them in the same order
+    let (labels, bytes) = body.split_at(count * Label::LEN);
+    Ok(labels
+        .chunks_exact(Label::LEN)
+        .zip(bytes.chunks_exact(BLOCK as usize))
+        .map(|(label, block)| (Label::decode(label.try_into().expect("sixteen bytes")), block.to_vec()))
+        .collect())
+}
+
+/// The holder's counters as one struct, its fields' order its wire order
+macro_rules! holder_stats {
+    ($( $(#[$doc:meta])* $field:ident, )*) => {
+        /// What a holder has done since it started, and what it holds now
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub struct HolderStats {
+            $( $(#[$doc])* pub $field: u64, )*
+        }
+
+        impl HolderStats {
+            /// Every counter's name, in wire order
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($field)),*];
+
+            /// The counters in wire order
+            #[must_use]
+            pub fn fields(&self) -> Vec<u64> {
+                vec![$(self.$field),*]
+            }
+
+            /// The counters from their values in wire order
+            ///
+            /// # Arguments
+            ///
+            /// * `fields` - Every counter's value, in wire order
+            fn from_fields(fields: &[u64]) -> Self {
+                let mut values = fields.iter().copied();
+                HolderStats {
+                    $( $field: values.next().unwrap_or(0), )*
+                }
+            }
+        }
+    };
+}
+
+holder_stats! {
+    /// Writes journalled and answered
+    writes,
+    /// Of them, those marked FUA, answered only once the journal's sync covered them
+    fua_writes,
+    /// Bytes written to the journal, record blocks included
+    journal_bytes,
+    /// Syncs of the journal, for FUA writes and flushes together
+    journal_syncs,
+    /// FUA writes and flushes those syncs covered, together
+    journal_synced,
+    /// Flushes answered
+    flushes,
+    /// Records applied into their chunks and made durable there
+    records_applied,
+    /// Rounds the applier ran, each every record ready
+    apply_rounds,
+    /// Unit writes into chunks: a block each time one is laid
+    blocks_laid,
+    /// Blocks of applied records not laid, since the chunk or the round held a higher label
+    blocks_skipped,
+    /// Bytes written in place in chunks, units and entry blocks
+    chunk_bytes,
+    /// Chunks made whole at their stripe's first apply
+    chunks_made,
+    /// Syncs of a chunk by itself, one a chunk an apply round touched, under `each`
+    chunk_syncs,
+    /// Shared flushes covering every chunk an apply round touched, under `batch`
+    in_place_syncs,
+    /// Reads answered
+    reads,
+    /// Blocks answered from a record not yet applied, in memory
+    read_memory,
+    /// Blocks answered from their chunk
+    read_chunk,
+    /// Blocks answered as zeros, never written
+    read_zeros,
+    /// Reads the device was asked for, a run of blocks each
+    device_reads,
+    /// Blocks resolved again since the unit read failed its entry's checksum, a race with an apply
+    read_retries,
+    /// Writes that waited for the journal's tail to free room
+    ring_waits,
+    /// The most journal bytes records not yet applied have held at once
+    ring_high_water,
+    /// The journal's length
+    ring_bytes,
+    /// Records journalled and not yet applied and synced
+    pending_now,
+    /// The cpu time the holder's executor thread has used, in nanoseconds
+    exec_cpu_ns,
+    /// Whether kTLS holds the lane this was asked on: one or zero
+    ktls,
+    /// Whether applies share one flush: one or zero
+    batched,
+}
+
+impl HolderStats {
+    /// The counters as their bytes
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.fields().iter().flat_map(|field| field.to_le_bytes()).collect()
+    }
+
+    /// The counters from their bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The bytes
+    ///
+    /// # Errors
+    ///
+    /// When the body is not a word for every counter.
+    pub fn decode(body: &[u8]) -> Result<Self, String> {
+        // exactly a word a counter, so a holder of another build is told apart
+        if body.len() != Self::NAMES.len() * 8 {
+            return Err(format!("{} bytes of counters, not {}", body.len(), Self::NAMES.len() * 8));
+        }
+        let fields: Vec<u64> = body
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")))
+            .collect();
+        Ok(Self::from_fields(&fields))
+    }
+
+    /// What a holder did between two reads of its counters; what it holds now is the later's
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The earlier read
+    #[must_use]
+    pub fn since(&self, before: &HolderStats) -> HolderStats {
+        // every counter's difference, then the gauges as the later read has them
+        let fields: Vec<u64> = self
+            .fields()
+            .iter()
+            .zip(before.fields())
+            .map(|(after, before)| after.saturating_sub(before))
+            .collect();
+        HolderStats {
+            ring_high_water: self.ring_high_water,
+            ring_bytes: self.ring_bytes,
+            pending_now: self.pending_now,
+            ktls: self.ktls,
+            batched: self.batched,
+            ..Self::from_fields(&fields)
+        }
+    }
+}
+
+/// The device's sync floor as a probe found it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProbeOut {
+    /// The median overwrite and sync, in nanoseconds
+    pub p50_ns: u64,
+    /// The slowest, in nanoseconds
+    pub max_ns: u64,
+}
+
+impl ProbeOut {
+    /// The probe as its bytes
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.p50_ns.to_le_bytes().to_vec();
+        out.extend_from_slice(&self.max_ns.to_le_bytes());
+        out
+    }
+
+    /// The probe from its bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The bytes
+    ///
+    /// # Errors
+    ///
+    /// When the body is short.
+    pub fn decode(body: &[u8]) -> Result<Self, String> {
+        let mut cursor = Cursor::new(body);
+        Ok(ProbeOut {
+            p50_ns: cursor.u64()?,
+            max_ns: cursor.u64()?,
+        })
+    }
+}
+
+/// A whole frame as one buffer
+///
+/// # Arguments
+///
+/// * `kind` - What it is
+/// * `body` - Its body
+#[must_use]
+pub fn frame(kind: Kind, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+    out.extend_from_slice(&Header::new(kind, body.len()).encode());
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame's header and body, split
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole frame
+    fn split(bytes: &[u8]) -> (Header, &[u8]) {
+        let header = Header::decode(bytes[..HEADER_LEN].try_into().expect("eight")).expect("a header");
+        assert_eq!(header.len as usize, bytes.len() - HEADER_LEN, "the length counts every byte after it");
+        (header, &bytes[HEADER_LEN..])
+    }
+
+    /// Every request, write and answer comes back as it was sent
+    #[test]
+    fn frames_round_trip() {
+        // the requests that are not writes
+        for request in [
+            Request::Flush,
+            Request::Read(ReadHead {
+                volume: 3,
+                stripe: 1 << 40,
+                first: 17,
+                blocks: 239,
+                allocation: 9,
+            }),
+            Request::Stats,
+            Request::Probe { count: 5 },
+        ] {
+            let bytes = request.frame();
+            let (header, body) = split(&bytes);
+            assert_eq!(Request::decode(header.kind, body), Ok(request));
+        }
+        // a write, its head and its blocks
+        let head = WriteHead {
+            volume: 2,
+            stripe: 77,
+            first: 250,
+            blocks: 6,
+            label: Label::new(7, 1042),
+            epoch: 9,
+            allocation: 3,
+            flags: FUA,
+            reserved: [1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let bytes = made_write_frame(&head);
+        let (header, body) = split(&bytes);
+        assert_eq!(header.kind, Kind::Write);
+        let decoded = WriteHead::decode(&body[..WriteHead::LEN]).expect("a head");
+        assert_eq!(decoded, head);
+        assert!(decoded.fua());
+        assert_eq!(decoded.check_body(header.len), Ok(()));
+        let mut expected = vec![0u8; head.payload_len()];
+        crate::bytes::fill_blocks(2, 77, head.label, 250, &mut expected);
+        assert_eq!(&body[WriteHead::LEN..], expected.as_slice());
+        assert_eq!(write_frame(&head, &expected), bytes, "made in place or copied, the same frame");
+        // a read's answer
+        let labels = [Label::new(7, 1), Label::NONE, Label::new(8, 2)];
+        let mut blocks = vec![0u8; 3 * BLOCK as usize];
+        blocks[..BLOCK as usize].fill(1);
+        blocks[2 * BLOCK as usize..].fill(3);
+        let bytes = read_out_frame(&labels, &blocks);
+        let (header, body) = split(&bytes);
+        assert_eq!(header.kind, Kind::ReadOut);
+        let out = decode_read_out(body, 3).expect("an answer");
+        assert_eq!(out.iter().map(|(label, _)| *label).collect::<Vec<_>>(), labels);
+        assert!(out[0].1.iter().all(|byte| *byte == 1) && out[1].1.iter().all(|byte| *byte == 0));
+        assert!(out[2].1.iter().all(|byte| *byte == 3));
+        // the counters, every one in its place
+        let fields: Vec<u64> = (1..=HolderStats::NAMES.len() as u64).collect();
+        let stats = HolderStats::from_fields(&fields);
+        assert_eq!(stats.writes, 1);
+        assert_eq!(stats.batched, HolderStats::NAMES.len() as u64);
+        assert_eq!(HolderStats::decode(&stats.encode()), Ok(stats));
+        let probe = ProbeOut { p50_ns: 81_000, max_ns: 99_000 };
+        assert_eq!(ProbeOut::decode(&probe.encode()), Ok(probe));
+    }
+
+    /// A short body, a length that does not match the blocks, blocks past the stripe, a cap too
+    /// large, or a version, kind or flag the spike does not speak, is refused before anything is
+    /// sized by it
+    #[test]
+    fn bad_frames_are_refused() {
+        // a header past the bound, of another version, or of no kind
+        let mut header = Header::new(Kind::Stats, 0).encode();
+        header[4..8].copy_from_slice(&(MAX_FRAME + 1).to_le_bytes());
+        assert!(Header::decode(&header).is_err());
+        let mut header = Header::new(Kind::Stats, 0).encode();
+        header[0] = 39;
+        assert!(Header::decode(&header).is_err());
+        let mut header = Header::new(Kind::Stats, 0).encode();
+        header[1] = 99;
+        assert!(Header::decode(&header).is_err());
+        // short bodies
+        let head = WriteHead::new(1, 2, 0, 4, Label::new(7, 1));
+        assert!(WriteHead::decode(&head.encode()[..WriteHead::LEN - 1]).is_err());
+        assert!(Request::decode(Kind::Read, &[0u8; ReadHead::LEN - 1]).is_err());
+        assert!(Request::decode(Kind::Probe, &[0u8; 3]).is_err());
+        // a length that does not match the blocks
+        assert!(head.check_body((WriteHead::LEN + 4 * BLOCK as usize) as u32).is_ok());
+        assert!(head.check_body((WriteHead::LEN + 3 * BLOCK as usize) as u32).is_err());
+        assert!(head.check_body((WriteHead::LEN + 4 * BLOCK as usize + 1) as u32).is_err());
+        assert!(decode_read_out(&vec![0u8; 2 * (Label::LEN + BLOCK as usize)], 3).is_err());
+        // blocks past the stripe, or none
+        for (first, blocks) in [(0, 0), (0, BLOCKS + 1), (BLOCKS, 1), (250, 7), (u32::MAX, 2)] {
+            let head = WriteHead::new(1, 2, first, blocks, Label::new(7, 1));
+            assert!(WriteHead::decode(&head.encode()).is_err(), "{blocks} from {first}");
+            let read = ReadHead::new(1, 2, first, blocks);
+            assert!(ReadHead::decode(&read.encode()).is_err(), "{blocks} from {first}");
+        }
+        assert!(WriteHead::decode(&WriteHead::new(1, 2, 0, BLOCKS, Label::new(7, 1)).encode()).is_ok());
+        // a cap too large
+        assert!(Request::decode(Kind::Probe, &(MAX_PROBES + 1).to_le_bytes()).is_err());
+        assert!(Request::decode(Kind::Probe, &MAX_PROBES.to_le_bytes()).is_ok());
+        assert!(decode_read_out(&[], BLOCKS + 1).is_err());
+        assert!(Request::decode(Kind::Flush, &[0u8; MAX_REQUEST as usize + 1]).is_err());
+        // a flag no one speaks, and the label of a block never written
+        let flagged = WriteHead { flags: 2, ..head };
+        assert!(WriteHead::decode(&flagged.encode()).is_err());
+        let unlabelled = WriteHead { label: Label::NONE, ..head };
+        assert!(WriteHead::decode(&unlabelled.encode()).is_err());
+        // answers are not requests
+        assert!(Request::decode(Kind::Written, &[]).is_err());
+        assert!(Request::decode(Kind::Write, &[]).is_err());
+        assert!(HolderStats::decode(&[0u8; 8]).is_err());
+    }
+
+    /// Labels order writer number first, then write number, and `(0, 0)` is below every write
+    #[test]
+    fn labels_order_writer_first() {
+        assert!(Label::new(7, 2) > Label::new(7, 1));
+        assert!(Label::new(8, 1) > Label::new(7, 1_000_000));
+        assert!(Label::new(0, 1) > Label::NONE);
+        assert!(Label::NONE.is_none() && !Label::new(0, 1).is_none());
+        assert_eq!(Label::new(7, 1042).to_string(), "7.1042");
+        let label = Label::new(u64::MAX - 1, 3);
+        assert_eq!(Label::decode(&label.encode()), label);
+    }
+}

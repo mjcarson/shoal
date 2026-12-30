@@ -5943,6 +5943,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "shoal-spike-lane"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "color-eyre",
+ "futures",
+ "glommio",
+ "libc",
+ "mimalloc",
+ "rcgen",
+ "rustls",
+ "shoal",
+ "tokio",
+]
+
+[[package]]
 name = "shoal-spike-rows"
 version = "0.1.0"
 dependencies = [

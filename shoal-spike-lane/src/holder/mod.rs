@@ -1,0 +1,807 @@
+//! The holder: a lane journal and lane chunks on one glommio executor, on one host
+//!
+//! What [W17](../../../docs/src/future-work/volumes/writer-lane.md) and
+//! [W19](../../../docs/src/future-work/volumes/lane-chunks.md) ask of a slice, built only as far as
+//! X24 needs to time a lane write:
+//!
+//! - a **write** reads its head, then its blocks straight into one buffer for direct I/O behind the
+//!   record's block, takes room in the journal (waiting for the tail if the log is full), writes the
+//!   record in one write, and waits for the committer's next sync only if it is marked FUA. The
+//!   record is then pending: readable from memory, handed to the applier, and answered `Written`;
+//! - a **flush** waits for the committer's next sync, which covers every write whose journal write
+//!   completed before it, so every write answered before the flush was sent;
+//! - the **applier** ([`apply`]) lays records into their chunks by label in the background, syncs,
+//!   and only then releases their journal room and drops them from memory;
+//! - a **read** takes, for each block, the highest label among the pending records and the chunk's
+//!   entry: from memory, from the chunk's unit (verified against the entry's checksum), or zeros with
+//!   label `(0, 0)` and no device read;
+//! - **stats** and **probe** are X8's: the counters, and the device's sync floor.
+//!
+//! A lane is a connection of its own, the product's mutual kTLS when certificates are given and plain
+//! TCP when they are not, Nagle off either way, and carries one request at a time, as X8's do; the
+//! holder's concurrency is its lanes'. The executor may be pinned to one cpu, and its I/O goes
+//! through its own ring, as a slice's executor's would. No `RefCell` borrow is held across an await.
+
+pub mod apply;
+pub mod chunk;
+pub mod io;
+pub mod journal;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use color_eyre::eyre::{bail, eyre};
+use futures::channel::mpsc;
+use futures::future::join_all;
+use futures::{AsyncReadExt, AsyncWriteExt};
+use glommio::io::DmaFile;
+use glommio::net::{TcpListener, TcpStream};
+use glommio::{CpuSet, ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
+use rustls::ServerConfig;
+use shoal::shared::tls::{peer_server_config, PeerTlsOptions};
+
+use crate::wire::{
+    self, Header, HolderStats, Kind, Label, ProbeOut, ReadHead, Request, WriteHead, BLOCK, HEADER_LEN, MAX_REQUEST,
+    STRIPE_BYTES,
+};
+use apply::Record;
+use chunk::{Chunk, ChunkHeader, Entry};
+use journal::{Committer, Ring};
+
+/// The shortest journal a holder runs with: the longest record, a whole stripe's write and its block
+pub const MIN_RING: u64 = BLOCK + STRIPE_BYTES;
+
+/// The file a probe overwrites, apart from everything measured
+const PROBE_BYTES: u64 = 1 << 20;
+
+/// How many times a read resolves a block whose unit failed its entry's checksum before refusing
+const READ_TRIES: usize = 4;
+
+/// How an apply round is made durable once its blocks are written in place
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InPlaceSync {
+    /// Every chunk the round wrote syncs by itself, as S6 has an apply
+    Each,
+    /// One flush covering every chunk the round wrote, X8's supplement
+    ///
+    /// The committer syncs a small file of its own: on XFS and ext4 an `fdatasync` flushes the
+    /// device's cache even with nothing of its own to write
+    /// ([X6](../../../docs/src/object-storage/device-store-ssd.md#what-the-probes-found)), so one
+    /// flush covers every direct write into a chunk made whole that completed before it.
+    Batch,
+}
+
+impl InPlaceSync {
+    /// The way a name means
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - `each` or `batch`
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "each" => Some(InPlaceSync::Each),
+            "batch" => Some(InPlaceSync::Batch),
+            _ => None,
+        }
+    }
+
+    /// The way's name
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            InPlaceSync::Each => "each",
+            InPlaceSync::Batch => "batch",
+        }
+    }
+}
+
+/// How a holder is run
+#[derive(Debug, Clone)]
+pub struct HolderConf {
+    /// Where it listens; port zero takes any free port, which [`spawn`] answers with
+    pub listen: SocketAddr,
+    /// The directory its journal and chunks go in, on the device it measures; absent or empty
+    pub dir: PathBuf,
+    /// The cpu its executor is pinned to, or none to leave it unbound
+    pub cpu: Option<usize>,
+    /// The length of the journal, at least [`MIN_RING`] and whole blocks
+    pub ring_bytes: u64,
+    /// The memory its executor's ring registers for I/O buffers
+    pub io_memory: usize,
+    /// How an apply round is made durable
+    pub in_place: InPlaceSync,
+    /// Its certificate and key and the authority its lanes' peers are signed by, or none for plain
+    /// TCP
+    pub tls: Option<PeerTlsOptions>,
+}
+
+/// What the holder counts as it goes, beside what its ring and committers count
+#[derive(Default)]
+struct Counters {
+    /// Writes journalled and answered
+    writes: Cell<u64>,
+    /// Writes marked FUA
+    fua_writes: Cell<u64>,
+    /// Bytes written to the journal
+    journal_bytes: Cell<u64>,
+    /// Flushes answered
+    flushes: Cell<u64>,
+    /// Records applied and synced
+    records_applied: Cell<u64>,
+    /// Apply rounds
+    apply_rounds: Cell<u64>,
+    /// Blocks laid into chunks
+    blocks_laid: Cell<u64>,
+    /// Blocks applied records carried and did not lay
+    blocks_skipped: Cell<u64>,
+    /// Bytes written in place in chunks
+    chunk_bytes: Cell<u64>,
+    /// Chunks made whole
+    chunks_made: Cell<u64>,
+    /// Syncs of a chunk by itself
+    chunk_syncs: Cell<u64>,
+    /// Reads answered
+    reads: Cell<u64>,
+    /// Blocks answered from memory
+    read_memory: Cell<u64>,
+    /// Blocks answered from a chunk
+    read_chunk: Cell<u64>,
+    /// Blocks answered as zeros
+    read_zeros: Cell<u64>,
+    /// Device reads, a run each
+    device_reads: Cell<u64>,
+    /// Blocks resolved again after a checksum failed
+    read_retries: Cell<u64>,
+}
+
+/// Add to a counter
+///
+/// # Arguments
+///
+/// * `counter` - The counter
+/// * `by` - How much
+fn bump(counter: &Cell<u64>, by: u64) {
+    counter.set(counter.get() + by);
+}
+
+/// Why a write was not answered `Written`
+enum Fault {
+    /// The frame cannot be right or could not be journalled: answered with why, then the lane ends
+    Refused(String),
+    /// The lane failed under it: nothing can be answered
+    Lane(std::io::Error),
+}
+
+/// Everything one holder's executor holds
+struct Holder {
+    /// The journal's log of offsets
+    ring: Ring,
+    /// The journal
+    journal: Rc<DmaFile>,
+    /// What syncs the journal, for FUA writes and flushes
+    committer: Rc<Committer>,
+    /// Where the chunks are
+    chunks_dir: PathBuf,
+    /// Every chunk made, by volume and stripe
+    chunks: RefCell<HashMap<(u64, u64), Rc<Chunk>>>,
+    /// Records journalled and not yet applied and synced, by volume and stripe
+    pending: RefCell<HashMap<(u64, u64), Vec<Rc<Record>>>>,
+    /// How many records are pending
+    pending_now: Cell<u64>,
+    /// Where journalled records go to be applied
+    applier: mpsc::UnboundedSender<Rc<Record>>,
+    /// What covers an apply round with one flush, under `batch`
+    in_place: Option<Rc<Committer>>,
+    /// A file a probe overwrites
+    probe: Rc<DmaFile>,
+    /// What it has done
+    counters: Counters,
+}
+
+/// Start a holder on an executor of its own, answering once it listens
+///
+/// # Arguments
+///
+/// * `conf` - How to run it
+///
+/// # Errors
+///
+/// When its directory holds anything, its journal is too short, its executor cannot be built, or it
+/// fails before it listens.
+pub fn spawn(conf: HolderConf) -> color_eyre::Result<(SocketAddr, ExecutorJoinHandle<color_eyre::Result<()>>)> {
+    // nothing is ever wiped: a directory that holds anything is refused before any thread starts
+    claim_dir(&conf.dir)?;
+    if conf.ring_bytes < MIN_RING || conf.ring_bytes % BLOCK != 0 {
+        bail!("a journal of {} bytes is not whole blocks of at least {MIN_RING}", conf.ring_bytes);
+    }
+    // the executor, and its blocking thread on the same cpu when it is pinned
+    let mut builder = LocalExecutorBuilder::new(conf.cpu.map_or(Placement::Unbound, Placement::Fixed))
+        .name("x24-holder")
+        .io_memory(conf.io_memory)
+        .ring_depth(256);
+    if let Some(cpu) = conf.cpu {
+        let online = CpuSet::online().map_err(|error| eyre!("the host's cpus: {error}"))?;
+        builder = builder.blocking_thread_pool_placement(PoolPlacement::Custom(vec![
+            online.filter(|location| location.cpu == cpu)
+        ]));
+    }
+    let (ready, listening) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+    let handle = builder
+        .spawn(move || async move { serve_all(conf, ready).await })
+        .map_err(|error| eyre!("the holder's executor: {error}"))?;
+    // the address it bound, or why it could not
+    match listening.recv() {
+        Ok(Ok(addr)) => Ok((addr, handle)),
+        Ok(Err(error)) => Err(eyre!("the holder did not start: {error}")),
+        Err(_) => match handle.join() {
+            Ok(Err(error)) => Err(error.wrap_err("the holder ended before it listened")),
+            Ok(Ok(())) => Err(eyre!("the holder ended before it listened")),
+            Err(error) => Err(eyre!("the holder's executor ended before it listened: {error}")),
+        },
+    }
+}
+
+/// Run a holder until its process ends
+///
+/// # Arguments
+///
+/// * `conf` - How to run it
+///
+/// # Errors
+///
+/// When it cannot start or its executor ends with an error.
+pub fn run(conf: HolderConf) -> color_eyre::Result<()> {
+    // what it was asked to be, said once it listens
+    let said = format!(
+        "a {} byte journal in {}, {} applies, {}, cpu {}",
+        conf.ring_bytes,
+        conf.dir.display(),
+        conf.in_place.name(),
+        if conf.tls.is_some() { "kTLS lanes" } else { "plain TCP lanes" },
+        conf.cpu.map_or_else(|| "unbound".to_string(), |cpu| cpu.to_string()),
+    );
+    let started = Instant::now();
+    let (addr, handle) = spawn(conf)?;
+    eprintln!("x24-holder: listening on {addr} after {:?}: {said}", started.elapsed());
+    handle
+        .join()
+        .map_err(|error| eyre!("the holder's executor ended: {error}"))?
+}
+
+/// Take a directory that is absent or empty, refusing one that holds anything
+///
+/// # Arguments
+///
+/// * `dir` - The directory
+///
+/// # Errors
+///
+/// When the directory holds anything, is not a directory, or cannot be made.
+fn claim_dir(dir: &Path) -> color_eyre::Result<()> {
+    // an existing directory must be empty; an absent one is made
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                bail!(
+                    "{} holds something: a holder takes only an absent or empty directory, so it never wipes one",
+                    dir.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Err(error) => return Err(eyre!("reading {}: {error}", dir.display())),
+    }
+    std::fs::create_dir(dir.join("chunks"))?;
+    Ok(())
+}
+
+/// Prepare the holder's files and listener, say where it listens, then accept lanes for as long as
+/// the process lives
+///
+/// # Arguments
+///
+/// * `conf` - How the holder is run
+/// * `ready` - Where the bound address, or why there is none, is sent
+///
+/// # Errors
+///
+/// When a file cannot be made, the TLS configs cannot be built or the listener cannot bind.
+async fn serve_all(conf: HolderConf, ready: std::sync::mpsc::Sender<Result<SocketAddr, String>>) -> color_eyre::Result<()> {
+    // every file written ahead and the listener bound before anyone is told it listens
+    let (holder, listener, tls) = match prepare(&conf).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = ready.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    let addr = listener.local_addr().map_err(|error| eyre!("the listener's address: {error}"))?;
+    let _ = ready.send(Ok(addr));
+    accept_loop(holder, listener, tls).await;
+    Ok(())
+}
+
+/// Write the journal and the probe's file ahead, start the committers and the applier, and bind
+///
+/// # Arguments
+///
+/// * `conf` - How the holder is run
+///
+/// # Errors
+///
+/// When a file cannot be made, the TLS config cannot be built or the listener cannot bind.
+async fn prepare(conf: &HolderConf) -> color_eyre::Result<(Rc<Holder>, TcpListener, Option<Arc<ServerConfig>>)> {
+    // the lanes' TLS: this holder's leaf, and peers that chain to the authority
+    let tls = match &conf.tls {
+        Some(options) => Some(peer_server_config(options).map_err(|error| eyre!("the holder's tls: {error}"))?),
+        None => None,
+    };
+    // the journal and the probe's file written ahead, so their overwrites commit no metadata
+    let journal = Rc::new(io::open(&conf.dir.join("journal"), true).await?);
+    io::zero_fill(&journal, conf.ring_bytes).await;
+    let probe = Rc::new(io::open(&conf.dir.join("probe"), true).await?);
+    io::zero_fill(&probe, PROBE_BYTES).await;
+    // the file a batched apply's flush syncs, which holds nothing anyone reads
+    let in_place = match conf.in_place {
+        InPlaceSync::Each => None,
+        InPlaceSync::Batch => {
+            let flush = Rc::new(io::open(&conf.dir.join("flush"), true).await?);
+            io::zero_fill(&flush, BLOCK).await;
+            Some(Committer::start(flush))
+        }
+    };
+    // the holder, and its applier on a task of its own
+    let (applier, records) = mpsc::unbounded();
+    let holder = Rc::new(Holder {
+        ring: Ring::new(conf.ring_bytes),
+        committer: Committer::start(journal.clone()),
+        journal,
+        chunks_dir: conf.dir.join("chunks"),
+        chunks: RefCell::new(HashMap::new()),
+        pending: RefCell::new(HashMap::new()),
+        pending_now: Cell::new(0),
+        applier,
+        in_place,
+        probe,
+        counters: Counters::default(),
+    });
+    glommio::spawn_local(apply::run(holder.clone(), records)).detach();
+    let listener = TcpListener::bind(conf.listen).map_err(|error| eyre!("binding {}: {error}", conf.listen))?;
+    Ok((holder, listener, tls))
+}
+
+/// Accept lanes for as long as the listener is open, each served on a task of its own
+///
+/// # Arguments
+///
+/// * `holder` - The holder
+/// * `listener` - The listener
+/// * `tls` - What the holder proves itself with and checks its peers against, or none for plain TCP
+async fn accept_loop(holder: Rc<Holder>, listener: TcpListener, tls: Option<Arc<ServerConfig>>) {
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("x24-holder: accept failed: {error}");
+                continue;
+            }
+        };
+        let holder = holder.clone();
+        let tls = tls.clone();
+        glommio::spawn_local(async move {
+            // Nagle off before any handshake, as Shoal sets it, then the handshake and kTLS if asked
+            let _ = io::set_nodelay(stream.as_raw_fd());
+            let session = match &tls {
+                Some(config) => match shoal::server::tls::accept(&mut stream, config).await {
+                    Ok(session) => Some(session),
+                    Err(error) => {
+                        eprintln!("x24-holder: a TLS handshake failed: {error}");
+                        return;
+                    }
+                },
+                None => None,
+            };
+            if let Err(error) = serve(&holder, &mut stream).await {
+                if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                    eprintln!("x24-holder: a lane ended: {error}");
+                }
+            }
+            // the session outlives the socket's last byte
+            drop(session);
+        })
+        .detach();
+    }
+}
+
+/// Serve one lane: a request, its answer, and the next, until the peer closes it
+///
+/// # Arguments
+///
+/// * `holder` - The holder
+/// * `stream` - The lane
+///
+/// # Errors
+///
+/// When the lane fails, or sends a frame that cannot be right, which is answered with why first.
+async fn serve(holder: &Rc<Holder>, stream: &mut TcpStream) -> std::io::Result<()> {
+    loop {
+        // the next header, which a closed lane ends at
+        let mut bytes = [0u8; HEADER_LEN];
+        stream.read_exact(&mut bytes).await?;
+        let header = match Header::decode(&bytes) {
+            Ok(header) => header,
+            Err(error) => return refuse(stream, error).await,
+        };
+        // a write's blocks go straight to a buffer for direct I/O; anything else is read whole
+        let answer = if header.kind == Kind::Write {
+            match holder.write(stream, header.len).await {
+                Ok(answer) => answer,
+                Err(Fault::Refused(why)) => return refuse(stream, why).await,
+                Err(Fault::Lane(error)) => return Err(error),
+            }
+        } else {
+            // a request's body is small, and bounded before it is read
+            if header.len > MAX_REQUEST {
+                return refuse(stream, format!("a {:?} body of {} bytes", header.kind, header.len)).await;
+            }
+            let mut body = vec![0u8; header.len as usize];
+            stream.read_exact(&mut body).await?;
+            match Request::decode(header.kind, &body) {
+                Ok(request) => holder.answer(request, stream.as_raw_fd()).await,
+                Err(error) => wire::frame(Kind::Error, error.as_bytes()),
+            }
+        };
+        stream.write_all(&answer).await?;
+    }
+}
+
+/// Answer a frame that cannot be right with why, then end its lane
+///
+/// # Arguments
+///
+/// * `stream` - The lane
+/// * `why` - Why it was refused
+///
+/// # Errors
+///
+/// Always, naming why, so the lane ends.
+async fn refuse(stream: &mut TcpStream, why: String) -> std::io::Result<()> {
+    // the answer is a courtesy; the lane ends either way, since what follows cannot be framed
+    let _ = stream.write_all(&wire::frame(Kind::Error, why.as_bytes())).await;
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+}
+
+impl Holder {
+    /// Journal a write and answer it: once written, or once synced when it is marked FUA
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - The lane, at the write's head
+    /// * `len` - The frame's body length
+    ///
+    /// # Errors
+    ///
+    /// When the head cannot be right or the journal write fails, refused with why, or when the lane
+    /// fails under it.
+    async fn write(&self, stream: &mut TcpStream, len: u32) -> Result<Vec<u8>, Fault> {
+        // the head, refused whole if it cannot be right
+        if (len as usize) < WriteHead::LEN {
+            return Err(Fault::Refused(format!("a write frame of {len} bytes is shorter than its head")));
+        }
+        let mut bytes = [0u8; WriteHead::LEN];
+        stream.read_exact(&mut bytes).await.map_err(Fault::Lane)?;
+        let head = WriteHead::decode(&bytes).map_err(Fault::Refused)?;
+        head.check_body(len).map_err(Fault::Refused)?;
+        // the record's block and its blocks in one buffer for direct I/O, the blocks read straight in
+        let record_len = BLOCK as usize + head.payload_len();
+        let mut buffer = glommio::allocate_dma_buffer(record_len);
+        stream
+            .read_exact(&mut buffer.as_bytes_mut()[BLOCK as usize..])
+            .await
+            .map_err(Fault::Lane)?;
+        // its place in the journal, once the tail has left room, then its block naming it there
+        let slot = self.ring.take(record_len as u64).await;
+        journal::record_block(&head, slot.start, &mut buffer.as_bytes_mut()[..BLOCK as usize]);
+        let buffer = Rc::new(buffer);
+        // one journal write, and the committer's next sync only for a write marked FUA
+        if let Err(error) = self.journal.write_rc_at(buffer.clone(), slot.at).await {
+            self.ring.release(slot.start);
+            return Err(Fault::Refused(format!("the journal write failed: {error}")));
+        }
+        if head.fua() {
+            self.committer.durable().await;
+            bump(&self.counters.fua_writes, 1);
+        }
+        // pending: readable from memory at once, and handed to the applier
+        let record = Rc::new(Record { head, slot, buffer });
+        self.index(record.clone());
+        self.applier.unbounded_send(record).expect("the applier listens");
+        bump(&self.counters.writes, 1);
+        bump(&self.counters.journal_bytes, record_len as u64);
+        Ok(wire::frame(Kind::Written, &[]))
+    }
+
+    /// Answer a request that is not a write
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The request
+    /// * `fd` - The lane's socket, which a stats answer says the TLS of
+    async fn answer(&self, request: Request, fd: RawFd) -> Vec<u8> {
+        match request {
+            Request::Flush => {
+                // the committer's next sync begins after every answered write's journal write ended
+                self.committer.durable().await;
+                bump(&self.counters.flushes, 1);
+                wire::frame(Kind::Flushed, &[])
+            }
+            Request::Read(head) => self.read(head).await,
+            Request::Stats => wire::frame(Kind::StatsOut, &self.stats(fd).encode()),
+            Request::Probe { count } => wire::frame(Kind::ProbeOut, &self.probe(count).await.encode()),
+        }
+    }
+
+    /// Keep a journalled record readable until its apply is synced
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record
+    fn index(&self, record: Rc<Record>) {
+        // by its stripe, beside every other pending record of it
+        let key = (record.head.volume, record.head.stripe);
+        self.pending.borrow_mut().entry(key).or_default().push(record);
+        bump(&self.pending_now, 1);
+    }
+
+    /// Drop a record from memory once its apply is synced
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record
+    fn unindex(&self, record: &Record) {
+        // by its place in the log, which no other record shares
+        let key = (record.head.volume, record.head.stripe);
+        let mut pending = self.pending.borrow_mut();
+        if let Some(records) = pending.get_mut(&key) {
+            records.retain(|held| held.slot.start != record.slot.start);
+            if records.is_empty() {
+                pending.remove(&key);
+            }
+        }
+        self.pending_now.set(self.pending_now.get().saturating_sub(1));
+    }
+
+    /// The chunk of a stripe, made whole first if this is its first apply
+    ///
+    /// Only the applier calls this, one round at a time, so a chunk is made once.
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    /// * `stripe` - The stripe in it
+    /// * `allocation` - The allocation count its first write carried
+    async fn chunk_or_make(&self, volume: u64, stripe: u64, allocation: u32) -> Rc<Chunk> {
+        // a chunk already made, with the borrow dropped before anything awaits
+        let known = self.chunks.borrow().get(&(volume, stripe)).cloned();
+        if let Some(chunk) = known {
+            return chunk;
+        }
+        let header = ChunkHeader {
+            volume,
+            stripe,
+            allocation,
+        };
+        let chunk = Rc::new(Chunk::make(&self.chunks_dir, header).await.expect("a chunk is made whole"));
+        self.chunks.borrow_mut().insert((volume, stripe), chunk.clone());
+        bump(&self.counters.chunks_made, 1);
+        chunk
+    }
+
+    /// Answer a read: each block from the highest label among the pending records and its chunk
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - What the read names
+    async fn read(&self, head: ReadHead) -> Vec<u8> {
+        let key = (head.volume, head.stripe);
+        let count = head.blocks as usize;
+        let mut labels = vec![Label::NONE; count];
+        let mut bytes = vec![0u8; count * BLOCK as usize];
+        // every block to resolve, then those whose unit failed its checksum again
+        let mut todo: Vec<u32> = (head.first..head.first + head.blocks).collect();
+        for _ in 0..READ_TRIES {
+            let (chunk, disk) = self.resolve(key, head.first, &todo, &mut labels, &mut bytes);
+            todo = match chunk {
+                Some(chunk) if !disk.is_empty() => self.read_units(&chunk, head.first, &disk, &mut labels, &mut bytes).await,
+                _ => Vec::new(),
+            };
+            if todo.is_empty() {
+                break;
+            }
+            bump(&self.counters.read_retries, todo.len() as u64);
+        }
+        if !todo.is_empty() {
+            let why = format!("{} blocks of {key:?} failed their checksums {READ_TRIES} times", todo.len());
+            return wire::frame(Kind::Error, why.as_bytes());
+        }
+        bump(&self.counters.reads, 1);
+        wire::read_out_frame(&labels, &bytes)
+    }
+
+    /// Resolve blocks from memory or as zeros where that is the highest label, and say which need
+    /// their chunk's unit
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The volume and stripe
+    /// * `first` - The read's first block
+    /// * `todo` - The blocks to resolve, in rising order
+    /// * `labels` - The read's labels, by block from its first
+    /// * `bytes` - The read's bytes, by block from its first
+    fn resolve(
+        &self,
+        key: (u64, u64),
+        first: u32,
+        todo: &[u32],
+        labels: &mut [Label],
+        bytes: &mut [u8],
+    ) -> (Option<Rc<Chunk>>, Vec<(u32, Entry)>) {
+        // the chunk and the pending records as they are now, no borrow kept past this step
+        let chunk = self.chunks.borrow().get(&key).cloned();
+        let pending = self.pending.borrow();
+        let records = pending.get(&key);
+        let mut disk = Vec::new();
+        for &block in todo {
+            let index = (block - first) as usize;
+            let span = index * BLOCK as usize..(index + 1) * BLOCK as usize;
+            let newest = records.and_then(|records| {
+                records
+                    .iter()
+                    .filter(|record| record.head.covers(block))
+                    .max_by_key(|record| record.head.label)
+            });
+            let entry = chunk.as_ref().map(|chunk| chunk.entry(block)).unwrap_or_default();
+            match newest {
+                // a record at the entry's label or above is answered from memory, since its apply
+                // may not be synced yet
+                Some(record) if record.head.label >= entry.label => {
+                    labels[index] = record.head.label;
+                    bytes[span].copy_from_slice(record.block(block));
+                    bump(&self.counters.read_memory, 1);
+                }
+                // a block never written is zeros, with no device read
+                _ if entry.label.is_none() => {
+                    labels[index] = Label::NONE;
+                    bytes[span].fill(0);
+                    bump(&self.counters.read_zeros, 1);
+                }
+                // anything else is the chunk's unit
+                _ => disk.push((block, entry)),
+            }
+        }
+        (chunk, disk)
+    }
+
+    /// Read units from a chunk, a device read a run, and keep those that match their entry's
+    /// checksum; answer the blocks to resolve again
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The chunk
+    /// * `first` - The read's first block
+    /// * `disk` - The blocks to read with the entries they were resolved by, in rising order
+    /// * `labels` - The read's labels, by block from its first
+    /// * `bytes` - The read's bytes, by block from its first
+    async fn read_units(
+        &self,
+        chunk: &Rc<Chunk>,
+        first: u32,
+        disk: &[(u32, Entry)],
+        labels: &mut [Label],
+        bytes: &mut [u8],
+    ) -> Vec<u32> {
+        // each run of neighbouring blocks one device read, every read issued together
+        let blocks: Vec<u32> = disk.iter().map(|(block, _)| *block).collect();
+        let runs = apply::runs(&blocks);
+        let reads = join_all(
+            runs.iter()
+                .map(|(start, count)| chunk.file.read_at_aligned(chunk::unit_at(*start), *count as usize * BLOCK as usize)),
+        )
+        .await;
+        bump(&self.counters.device_reads, runs.len() as u64);
+        // each block kept if its unit matches the checksum its entry named, else resolved again
+        let mut again = Vec::new();
+        let mut entries = disk.iter();
+        for ((start, count), read) in runs.iter().zip(reads) {
+            for offset in 0..*count as usize {
+                let (block, entry) = entries.next().expect("a block a run's place");
+                debug_assert_eq!(*block, start + offset as u32);
+                let unit = read
+                    .as_ref()
+                    .ok()
+                    .and_then(|read| read.get(offset * BLOCK as usize..(offset + 1) * BLOCK as usize));
+                match unit {
+                    Some(unit) if shoal::shared::checksum::crc64(unit) == entry.crc => {
+                        let index = (block - first) as usize;
+                        labels[index] = entry.label;
+                        bytes[index * BLOCK as usize..(index + 1) * BLOCK as usize].copy_from_slice(unit);
+                        bump(&self.counters.read_chunk, 1);
+                    }
+                    _ => again.push(*block),
+                }
+            }
+        }
+        again
+    }
+
+    /// The holder's counters, as a lane asks for them
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - The lane's socket
+    fn stats(&self, fd: RawFd) -> HolderStats {
+        let counters = &self.counters;
+        HolderStats {
+            writes: counters.writes.get(),
+            fua_writes: counters.fua_writes.get(),
+            journal_bytes: counters.journal_bytes.get(),
+            journal_syncs: self.committer.counts.syncs.get(),
+            journal_synced: self.committer.counts.records.get(),
+            flushes: counters.flushes.get(),
+            records_applied: counters.records_applied.get(),
+            apply_rounds: counters.apply_rounds.get(),
+            blocks_laid: counters.blocks_laid.get(),
+            blocks_skipped: counters.blocks_skipped.get(),
+            chunk_bytes: counters.chunk_bytes.get(),
+            chunks_made: counters.chunks_made.get(),
+            chunk_syncs: counters.chunk_syncs.get(),
+            in_place_syncs: self.in_place.as_ref().map_or(0, |committer| committer.counts.syncs.get()),
+            reads: counters.reads.get(),
+            read_memory: counters.read_memory.get(),
+            read_chunk: counters.read_chunk.get(),
+            read_zeros: counters.read_zeros.get(),
+            device_reads: counters.device_reads.get(),
+            read_retries: counters.read_retries.get(),
+            ring_waits: self.ring.waits(),
+            ring_high_water: self.ring.high_water(),
+            ring_bytes: self.ring.len(),
+            pending_now: self.pending_now.get(),
+            exec_cpu_ns: io::thread_cpu_ns(),
+            ktls: u64::from(io::is_ktls(fd)),
+            batched: u64::from(self.in_place.is_some()),
+        }
+    }
+
+    /// The device's sync floor: a 4 KiB overwrite and its sync, `count` times one after another
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many, capped by the wire
+    async fn probe(&self, count: u32) -> ProbeOut {
+        // one block of zeros, overwritten at successive offsets of a file written ahead
+        let mut block = glommio::allocate_dma_buffer(BLOCK as usize);
+        block.as_bytes_mut().fill(0);
+        let block = Rc::new(block);
+        let mut took = Vec::with_capacity(count.max(1) as usize);
+        for index in 0..u64::from(count.max(1)) {
+            let started = Instant::now();
+            let at = (index * BLOCK) % PROBE_BYTES;
+            if self.probe.write_rc_at(block.clone(), at).await.is_err() || self.probe.fdatasync().await.is_err() {
+                break;
+            }
+            took.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        took.sort_unstable();
+        ProbeOut {
+            p50_ns: took.get(took.len() / 2).copied().unwrap_or(0),
+            max_ns: took.last().copied().unwrap_or(0),
+        }
+    }
+}

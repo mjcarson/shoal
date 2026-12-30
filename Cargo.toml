@@ -28,6 +28,10 @@ members = [
     # the commit; its node program, the holder and the spike's own driver
     # (docs/src/object-storage/small-writes.md)
     "shoal-spike-small",
+    # X24's holder: lane records journalled with X8's journal and committer, answered write-through
+    # or write-back, applied into lane chunks by block label, and read back
+    # (docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways)
+    "shoal-spike-lane",
     # X16, the walk beside the foreground, and the scans rows' before and after: a resident cell, a
     # table three times a node's memory and the TMDB keyword rows, its node program, admin program
     # and dataset writer (docs/src/future-work/scans/walk-beside-the-foreground.md)

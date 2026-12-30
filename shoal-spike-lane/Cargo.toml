@@ -1,0 +1,48 @@
+[package]
+name = "shoal-spike-lane"
+version = "0.1.0"
+edition = "2021"
+description = "Spike X24's holder: lane records journalled, answered write-through or write-back, applied into lane chunks and read back"
+license = "MIT"
+publish = false
+
+# Not a library anyone links and not a benchmark. This is spike X24's holder
+# (`docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways`): one glommio executor a
+# host that journals W17's lane records with X8's journal and committer, answers each write-through
+# (FUA) or write-back, syncs its journal on a FLUSH, applies in the background into W19's lane chunks
+# by block label, and serves reads. x24-writer numbers, fans out and forwards through `lane::Pool`;
+# X26, X27, X28 and X35 drive the same holder, so its record and its socket are fixed-layout and
+# simple. Like every spike's code it is thrown away. It adds no crate to the workspace's lockfile:
+# every dependency below is one the workspace already resolves.
+
+# The holder, its frames, its byte generator and the lanes a writer drives it through
+[lib]
+name = "shoal_spike_lane"
+path = "src/lib.rs"
+
+# The holder: a lane journal and lane chunks on one glommio executor, one a host
+[[bin]]
+name = "x24-holder"
+path = "src/bin/holder.rs"
+
+[dependencies]
+# the product's TLS handshakes over glommio and tokio, kTLS, and the checksum a chunk's entry keeps
+shoal = { version = "0.1.0", path = "../shoal" }
+# the holder's runtime, the one every node runs
+glommio = { workspace = true }
+# the lanes' runtime, the client's
+tokio = { workspace = true }
+# the allocator every Shoal server program in this workspace runs with
+mimalloc = { workspace = true }
+# the holder's channels and the lanes' halves, and its direct I/O flags
+futures = "0.3"
+libc = "0.2"
+# the lanes are the product's mutual TLS when certificates are given; the configs are rustls's
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "logging"] }
+# the versions every other crate in this workspace asks for, so the lockfile does not grow
+clap = { version = "4.2", features = ["derive"] }
+color-eyre = "0.6.3"
+
+[dev-dependencies]
+# an authority and two leaves minted a test, for the lanes' mutual TLS
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
