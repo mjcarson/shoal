@@ -9,8 +9,10 @@ publish = false
 # This crate is the executable form of the protocol contract in docs/src/distributed/protocol.md
 # (P1-P6), delivered by M0 (F36). It links no runtime, no storage engine and no shoal crate: a
 # schedule replays identically on any machine, and `cargo test -p shoal-model` runs while the
-# engine does not compile. Both dependencies are already in the workspace lockfile; keep it that
-# way, and keep `cargo tree -p shoal-model` free of glommio and tokio.
+# engine does not compile. The stripe model (X1) and the volume model (X23) beside it are held to
+# the same rule, and `tests/volume_model.rs` reads this file to hold it. Both dependencies are
+# already in the workspace lockfile; keep it that way, and keep `cargo tree -p shoal-model` free
+# of glommio and tokio.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

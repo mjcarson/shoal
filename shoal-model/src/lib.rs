@@ -29,6 +29,14 @@
 //! generator and the identifiers of an operation and a node, and saves its schedules under
 //! `schedules/stripe/`, where the tablet model's loader never looks.
 //!
+//! A third model lives in [`volume`]: the volumes' writer lane (X23), where one attached writer
+//! orders every write of a volume and no write commits, with its volume rows and the stripe
+//! table's groups as atomic objects, slices that journal and apply by label, writers with their
+//! bars, marks and tracts, and the placement groups' rebuild and move. It shares only the seeded
+//! generator and the identifiers of an operation and a node, and will save its schedules under
+//! `schedules/volume/`; its oracles, P27 to P34 of `docs/src/future-work/volumes/contract.md`,
+//! are still to come.
+//!
 //! [`bytes`] is the byte ledger S16 asks the fixture for (M11): a test records every range of an
 //! object it writes, with a checksum of each granule and the outcome it was told, and every read
 //! with the bytes it was answered, and the ledger judges each read against the writes under the

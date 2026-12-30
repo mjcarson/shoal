@@ -117,6 +117,12 @@ cargo run -p shoal-model --release --example stripe_search -- small --seeds 2000
 cargo run -p shoal-model --release --example stripe_search -- empty --seeds 2000
 cargo run -p shoal-model --release --example stripe_search -- report x1-*.json
 cargo run -p shoal-model --release --example stripe_search -- report target/lab/x1/runs/europa.json x1.json
+# and the volume model beside them (X23, x23-actors, 2026-12-30): the writer lane's actors in src/volume/, a
+# generator and a builder. A seed replays to the same history, every coverage count fires across 16 seeds a
+# configuration, and the crate depends on serde and serde_json alone; its oracles, saved schedules
+# (schedules/volume/) and search are x23-oracles', x23-schedules' and x23-search's
+cargo test -p shoal-model --test volume_model
+cargo test -p shoal-model --lib volume::
 
 ```
 

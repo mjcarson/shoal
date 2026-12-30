@@ -387,6 +387,11 @@ go through `shoal`.**
   a message) is `#[serde(default, skip_serializing_if = ...)]` at today's behaviour, and the
   generator draws nothing new for an old configuration, so every saved file and every block digest
   in X1's records stays the same - `stripe_search report` against `target/lab/x1/runs/` proves it.
+  Since [X23](docs/src/future-work/volumes/model.md) (2026-12-30) a third, `src/volume/`: the volumes'
+  writer lane, its volume rows and the stripe table's groups as atomic objects, slices that journal
+  and apply by label, writers with their bars, marks and tracts, and the rebuild and move drivers,
+  with a generator and a builder; its oracles (P27 to P34), saved schedules (`schedules/volume/`) and
+  search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing
