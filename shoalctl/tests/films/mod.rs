@@ -111,19 +111,23 @@ pub struct Asked {
     pub deletes: Vec<(bool, u64)>,
     /// The options each read carried
     pub reads: Vec<ReadOptions>,
+    /// The hash of the key of each get that carried none
+    pub gets: Vec<u64>,
 }
 
-/// What a stub node took a write as
+/// What a stub node took a bundle with no read options as
 enum Write {
     /// An insert, whether it was held to no row having its key, and its row
     Insert(bool, Film),
     /// A delete, whether it was held to its row, and the hash of its key
     Delete(bool, u64),
+    /// A get with no options, as one of the query box is sent, and the hash of its key
+    Read(u64),
     /// Anything else, which these tests send as an update
     Update,
 }
 
-/// Read what a bundle of one write asks for
+/// Read what a bundle of one query asks for
 ///
 /// # Arguments
 ///
@@ -140,6 +144,7 @@ fn asked_for(bundle: &ArchivedQueries<EditDbClient>) -> Write {
             ArchivedUnsortedWrite::Delete { partition_key, .. } => Write::Delete(true, partition_key.to_native()),
             ArchivedUnsortedWrite::Update(_) => Write::Update,
         },
+        ArchivedUnsortedQuery::Get(get) => Write::Read(get.partition_keys[0].to_native()),
         _ => Write::Update,
     }
 }
@@ -232,6 +237,11 @@ impl Node {
                                 rows.retain(|row| row.get_partition_key() != key);
                                 ResponseAction::Delete(true)
                             }
+                        }
+                        Write::Read(key) => {
+                            asked.gets.push(key);
+                            let row = rows.iter().find(|row| row.get_partition_key() == key).cloned();
+                            ResponseAction::Get(row.map(|row| GetRows::single(7, vec![row])))
                         }
                         Write::Update => {
                             let stale = holds(b"Stale");

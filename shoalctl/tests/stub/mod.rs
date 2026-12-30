@@ -300,13 +300,16 @@ async fn settle(
         ObjectOpKind::Read => node.holds_from.is_some_and(|from| op.offset >= from),
         kind => kind.writes() && node.holds_writes.is_some_and(|after| node.written >= after),
     };
-    while held(&node.lock().unwrap()) {
+    let answer = loop {
+        // it is done under the lock it was let through under, so no two go on one's leave
+        {
+            let mut node = node.lock().unwrap();
+            if !held(&node) {
+                node.writing -= usize::from(op.kind.writes());
+                break node.answer(&op, &body);
+            }
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let answer = {
-        let mut node = node.lock().unwrap();
-        node.writing -= usize::from(op.kind.writes());
-        node.answer(&op, &body)
     };
     // a client that is gone has nobody to tell
     let _ = writing.lock().await.write_all(&answer).await;

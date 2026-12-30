@@ -551,6 +551,18 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             }
         }
     });
+    // and what a scan may be grouped by of each table, and the least a row of it takes archived (F191)
+    let group_table_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => ::shoal::shared::groups::GroupTable::default(),
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => ::shoal::shared::groups::GroupTable::of::<#variant_ident>(),
+        }
+    });
     let scan_aggregate_arms = schema.tables.iter().map(|table| {
         let variant_ident = &table.row;
         if table.bucket.is_some() {
@@ -1073,6 +1085,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             ) -> Option<::shoal::shared::aggregates::AggregateKind> {
                 match table {
                     #(#aggregate_kind_arms)*
+                }
+            }
+
+            /// What a scan may be grouped by of a table, and the least a row of it takes archived (F191)
+            fn group_table(table: Self::TableNames) -> ::shoal::shared::groups::GroupTable {
+                match table {
+                    #(#group_table_arms)*
                 }
             }
 

@@ -36798,6 +36798,55 @@ async fn aggregates_are_answered_only_once_their_wire_version_is_activated() -> 
     Ok(())
 }
 
+/// A cluster answers no aggregate by group before its wire version is activated, though it answers one total, and
+/// answers one by group once it is (F191)
+///
+/// One node at a factor of one, twenty notes of four texts written, the version below 33 activated: a count of every
+/// note is answered, and one by group is refused `WireVersion` naming the version it needs. Once 33 is activated the
+/// same client's count by group has every text's notes
+/// ([F191](../../docs/src/features/grouped-aggregates.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_aggregate_refused_below_wire_33() -> Result<(), FixtureError> {
+    use cluster::schema::{NoteAggregate, NoteGroup, NoteScan};
+    use shoal::groups::{GroupKey, Grouped};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::GROUP_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..20u64 {
+        write_note(&addr, key, &format!("note-{}", key % 4)).await.map_err(ok)?;
+    }
+    // the version below, which answers one total
+    let below = GROUP_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let mut counted = client.aggregate(NoteScan::new(), notes_counted()).start().await.map_err(ok)?;
+    assert_eq!(counted.total().await.map_err(ok)?.rows, 20);
+    let grouped = || Grouped::<NoteAggregate, NoteGroup>::new().by(NoteGroup::Text);
+    let refused = match client.aggregate_groups(NoteScan::new(), grouped()).start().await {
+        Ok(mut scan) => scan.total().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+        panic!("a count by group below its wire version was answered {refused:?}");
+    };
+    assert!(msg.contains(&GROUP_WIRE_VERSION.to_string()), "{msg}");
+    // past it the same client's count has every group
+    activate_newest(&mut cluster)?;
+    let mut scan = client.aggregate_groups(NoteScan::new(), grouped()).start().await.map_err(ok)?;
+    let groups = scan.total().await.map_err(ok)?;
+    assert_eq!((groups.len(), groups.rows()), (4, 20));
+    for text in 0..4 {
+        let group = groups.get(&GroupKey::Text(format!("note-{text}"))).expect("the text's notes");
+        assert_eq!(group.rows, 5);
+    }
+    Ok(())
+}
+
 /// A scan whose tablets' set moves to another member part way reads them on from the copies the move
 /// leaves, every note once, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
 ///

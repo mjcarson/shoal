@@ -795,6 +795,41 @@ pub trait ShoalTableSupport:
             .map(crate::shared::aggregates::AggregateFields::kind)
     }
 
+    /// Every field of this table by name, which a scan is grouped by or counts: `{Row}Group`
+    /// ([F191](../../../docs/src/features/grouped-aggregates.md))
+    type Groups: crate::shared::groups::GroupFields;
+
+    /// Every field of this table's rows by position: its name, and what kind of key its values are if a scan can
+    /// be grouped by it (F191)
+    fn group_fields() -> &'static [crate::shared::groups::GroupFieldInfo] {
+        &[]
+    }
+
+    /// The value of the field at a position as a group's key, where it lies archived: none for a position of no
+    /// field, or of one whose values are no keys (F191)
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    /// * `row` - The archived row
+    fn group_key(
+        _position: u16,
+        _row: &<Self as rkyv::Archive>::Archived,
+    ) -> Option<crate::shared::groups::GroupKeyRef<'_>> {
+        None
+    }
+
+    /// Whether a row has a value for the field at a position, which only an empty option has not: none for a
+    /// position of no field (F191)
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    /// * `row` - The archived row
+    fn has_value(_position: u16, _row: &<Self as rkyv::Archive>::Archived) -> Option<bool> {
+        None
+    }
+
     /// Swap every field an update sets with this row's own, so the row holds the update's values and the
     /// update the row's ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
     ///

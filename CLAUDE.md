@@ -530,6 +530,7 @@ standalone node always has it.
 | | | 30 | the `critical` grant (F173) |
 | | | 31 | the `standard` grant (item 537) |
 | | | 32 | a write held to any field of its row (F190) |
+| | | 33 | an aggregate by group (F191) |
 
 ### Wire protocol
 

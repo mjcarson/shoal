@@ -57,6 +57,7 @@ use super::cancel::{Canceller, ScanPlace};
 use super::{cancel_owed, receive_failed, retriable, routing, ClientMsg, Shoal, ShoalConnectionManager, Waiter};
 use shoal_proto::client::Errors;
 use shoal_proto::shared::aggregates::{AggregateKind, AggregateTerm, Aggregates, Partial};
+use shoal_proto::shared::groups::{GroupAsk, GroupFieldInfo, Grouped, Groups};
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
 use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
@@ -69,7 +70,7 @@ use shoal_proto::shared::ordered::OrderedSpec;
 use shoal_proto::shared::protocol::scan::{
     ListingPage, PageExpect, PageKeys, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
-    SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION, SCAN_SHED_WAIT_LEAST,
+    SCAN_DEFAULT_ANSWER_BYTES, SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION, SCAN_SHED_WAIT_LEAST,
 };
 use shoal_proto::shared::protocol::ProtocolError;
 use shoal_proto::shared::identity::{BucketId, NodeId, TableId};
@@ -657,6 +658,28 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
     resumed_cluster: Option<Uuid>,
 }
 
+/// A grouped page's spec: its ask, then its table's own spec where it lies as it would alone
+/// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+///
+/// # Arguments
+///
+/// * `ask` - What it groups by and counts
+/// * `spec` - The table's archived filter
+fn grouped_spec(ask: &GroupAsk, spec: &[u8]) -> Vec<u8> {
+    // the ask is a multiple of sixteen bytes, so what follows it is as aligned as it was
+    [ask.encode().as_slice(), spec].concat()
+}
+
+/// What a grouped page's answer is held to of its table
+/// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+#[derive(Clone, Copy)]
+struct GroupedTable {
+    /// The table's fields, by position
+    fields: &'static [GroupFieldInfo],
+    /// The kind of number the field at a position is, if an aggregate may name it
+    kind_of: fn(u16) -> Option<AggregateKind>,
+}
+
 /// What reads a page's body into the rows a scan hands out
 enum PageReader<T> {
     /// A typed scan's: either body, into the scan's projection
@@ -674,6 +697,14 @@ enum PageReader<T> {
     Aggregate(
         fn(&ScanAnswer, &[AggregateTerm], fn(u16) -> Option<AggregateKind>) -> Result<Vec<T>, Errors>,
         fn(u16) -> Option<AggregateKind>,
+    ),
+    /// A grouped aggregate's: its body, held to what its page asked, to its table's fields and to the kind of
+    /// number each is, by the second and third, into one page's groups
+    /// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+    #[allow(clippy::type_complexity)]
+    Groups(
+        fn(&ScanPage, &ScanAnswer, &AlignedVec, &GroupedTable) -> Result<Vec<T>, Errors>,
+        GroupedTable,
     ),
     /// An ordered page's: its body held to the range its page read, from inclusive and to exclusive, by the
     /// second and third ([F167](../../../../docs/src/features/client-ordered-scan.md))
@@ -706,6 +737,9 @@ impl<T> PageReader<T> {
             PageReader::Aggregate(..) => Err(Errors::Config(
                 "an aggregate's page has no body to read rows from".to_owned(),
             )),
+            PageReader::Groups(..) => Err(Errors::Config(
+                "a grouped page's body is read with what its page asked".to_owned(),
+            )),
             PageReader::Ordered(..) => Err(Errors::Config(
                 "an ordered page's body is read with the range its page read".to_owned(),
             )),
@@ -734,6 +768,40 @@ fn read_partial(
     let partial = Partial::from_answer(answer.rows_out, terms, answer.values.clone(), kind_of)
         .map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
     Ok(vec![partial])
+}
+
+/// Read a grouped page into the groups its answer's body carries, held to what its page asked and to its table's
+/// fields before they are handed on, so no group a node could not have come to is folded
+/// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+///
+/// # Arguments
+///
+/// * `page` - The page that was asked
+/// * `answer` - Its answer, held to its page already
+/// * `body` - Its body
+/// * `table` - What the answer is held to of its table
+///
+/// # Errors
+///
+/// A body that is not what its answer describes, or groups no page of the table could have come to, which ends
+/// the scan by name.
+fn read_grouped(
+    page: &ScanPage,
+    answer: &ScanAnswer,
+    body: &AlignedVec,
+    table: &GroupedTable,
+) -> Result<Vec<Groups>, Errors> {
+    let malformed = |why| Errors::Protocol(ProtocolError::MalformedScan(why));
+    // the ask this client wrote into the page
+    let ask = page
+        .group_ask()
+        .map_err(malformed)?
+        .ok_or_else(|| malformed("a page that asked for no groups was read for them"))?;
+    // every chunk validated, then every group judged
+    let entries = shoal_proto::shared::protocol::scan::read_groups(body, answer.chunks, answer.body_len)?;
+    let groups = Groups::from_answer(answer.rows_out, &ask, &page.terms, entries, table.fields, table.kind_of)
+        .map_err(malformed)?;
+    Ok(vec![groups])
 }
 
 /// Read a listing's page into its entries, refusing all of it unless every chunk is of entries and
@@ -1196,6 +1264,98 @@ impl<S: QuerySupport> Shoal<S> {
         self.aggregate(scan, aggregates).resume_from(token)
     }
 
+    /// Aggregate a table by group: each value of a field a group of its own, with its rows, its sums, leasts and
+    /// greatests, the rows that have a value for a field, and a field's distinct values, exact or estimated, all
+    /// folded where the rows lie ([F191](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// The scan yields one [`Groups`] a page, and [`Scan::total`] folds them all, so a group met on many pages is
+    /// one. A page's groups are bounded by [`ScanBuilder::page`] and the total's are not: grouping by a field
+    /// of as many values as rows, or counting its distinct values exactly, brings every value to this client.
+    /// Asked with no field to group by, every row is one group's.
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - Which rows it keeps, a table's `{Row}Scan` with no projection, limit or partitions
+    /// * `grouped` - The field it groups by, and what it folds of each group
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let groups = client
+    ///     .aggregate_groups(MovieScan::new(), Grouped::new().by(MovieGroup::Status))
+    ///     .start()
+    ///     .await?
+    ///     .total()
+    ///     .await?;
+    /// for (status, group) in groups.largest(Some(10)) {
+    ///     println!("{status}: {} movies", group.rows);
+    /// }
+    /// ```
+    pub fn aggregate_groups<R>(
+        &self,
+        scan: TableScan<R, R>,
+        grouped: Grouped<R::Aggregates, R::Groups>,
+    ) -> ScanBuilder<'_, S, Groups>
+    where
+        R: ShoalTableSupport + ShoalProjection<Row = R>,
+        ScanSpec<R>: RkyvSupport,
+    {
+        let spec = scan.spec();
+        // what a page cannot carry, or no node could group by, is refused at the scan's start, by name
+        let spec = grouped
+            .check()
+            .map_err(str::to_owned)
+            .and_then(|()| grouped.ask().refusal(R::group_fields()).map_or(Ok(()), Err))
+            .and_then(|()| {
+                RkyvSupport::serialize(&spec).map_err(|error| format!("a scan's filter could not be archived: {error}"))
+            })
+            .map(|spec| grouped_spec(grouped.ask(), &spec));
+        self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: TableScan::<R, R>::table().0,
+            table: TableScan::<R, R>::table(),
+            table_name: TableScan::<R, R>::table_name(),
+            plain: false,
+            spec,
+            partitions: scan.partitions,
+            limit: scan.limit,
+            read: PageReader::Groups(
+                read_grouped,
+                GroupedTable {
+                    fields: R::group_fields(),
+                    kind_of: R::aggregate_kind,
+                },
+            ),
+            terms: Some(grouped.terms().to_vec()),
+        })
+    }
+
+    /// Go on with an aggregate by group from a checkpoint another run of it took, its caller keeping the groups of
+    /// the pages before it (F191)
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The checkpoint's bytes
+    /// * `scan` - The same scan the checkpoint was taken from
+    /// * `grouped` - The same field to group by, columns and terms
+    ///
+    /// # Errors
+    ///
+    /// A token that is damaged, of a version this client does not read, or taken from another scan or
+    /// another ask, by name, before any page is sent.
+    pub fn resume_groups<R>(
+        &self,
+        token: &[u8],
+        scan: TableScan<R, R>,
+        grouped: Grouped<R::Aggregates, R::Groups>,
+    ) -> Result<ScanBuilder<'_, S, Groups>, Errors>
+    where
+        R: ShoalTableSupport + ShoalProjection<Row = R>,
+        ScanSpec<R>: RkyvSupport,
+    {
+        self.aggregate_groups(scan, grouped).resume_from(token)
+    }
+
     /// List a bucket by its identity: every live object of it, once each, as its fields and none of
     /// its bytes, in no order across tablets
     /// ([F159](../../../../docs/src/features/client-listing.md))
@@ -1338,6 +1498,12 @@ impl<S: QuerySupport> Shoal<S> {
     pub fn aggregate_shql(&self, scan: ShqlScan) -> ScanBuilder<'_, S, Partial> {
         // a statement of rows is asked by `scan_shql`, refused at the start by name
         let (spec, terms, kind_of) = match scan.aggregate {
+            // and one that groups its rows, or counts a field's, by `groups_shql` (F191)
+            Some(aggregate) if aggregate.group.is_some() => (
+                Err("a SCAN that groups its rows or counts a field hands out groups: ask it with groups_shql".to_owned()),
+                Vec::new(),
+                aggregate.kind_of,
+            ),
             Some(aggregate) => (Ok(scan.spec), aggregate.terms, aggregate.kind_of),
             None => (
                 Err("a SCAN of rows names no aggregate: ask it with scan_shql".to_owned()),
@@ -1372,6 +1538,63 @@ impl<S: QuerySupport> Shoal<S> {
         // a level the statement names before itself, as `AT CRITICAL SCAN COUNT(*) ..` (F173)
         let (latency, scan) = leveled_statement(query, S::parse_scan)?;
         Ok(self.aggregate_shql(scan).latency_of(latency))
+    }
+
+    /// Aggregate a table by group by a statement parsed from SHQL: one with a `GROUP BY`, a `COUNT` of a field or
+    /// a count of its distinct values. It yields a page's groups a page, and
+    /// [`ShqlAggregate::rows`](shoal_proto::shared::queries::ShqlAggregate::rows) draws their total, a group a row
+    /// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The statement, from `QuerySupport::parse_scan`, whose aggregate names a group
+    pub fn groups_shql(&self, scan: ShqlScan) -> ScanBuilder<'_, S, Groups> {
+        // a statement of no groups is asked by `aggregate_shql` or `scan_shql`, refused at the start by name
+        let refused = "a SCAN of no groups is asked with aggregate_shql, or scan_shql for its rows";
+        let none = GroupedTable {
+            fields: &[],
+            kind_of: |_| None,
+        };
+        let (spec, terms, table) = match scan.aggregate {
+            Some(aggregate) => (
+                aggregate
+                    .group
+                    .as_ref()
+                    .map(|ask| grouped_spec(ask, &scan.spec))
+                    .ok_or_else(|| refused.to_owned()),
+                aggregate.terms,
+                GroupedTable {
+                    fields: aggregate.fields,
+                    kind_of: aggregate.kind_of,
+                },
+            ),
+            None => (Err(refused.to_owned()), Vec::new(), none),
+        };
+        self.scan_of(ScanOf {
+            kind: ScanTarget::Table,
+            target: scan.table.0,
+            table: scan.table,
+            table_name: scan.table_name,
+            plain: false,
+            spec,
+            partitions: false,
+            limit: scan.limit,
+            read: PageReader::Groups(read_grouped, table),
+            terms: Some(terms),
+        })
+    }
+
+    /// Aggregate a table by group by a SHQL `SCAN` statement (F191)
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement: `SCAN COUNT(*), COUNT(DISTINCT f) .. FROM <table> [WHERE ..] [GROUP BY f]`
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed aggregate of one of the schema's tables.
+    pub fn groups_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Groups>, Errors> {
+        Ok(self.groups_shql(S::parse_scan(query)?))
     }
 
     /// A scan about to be started, with every setting at its default
@@ -1829,7 +2052,15 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             client: self.client,
             id: self.id,
             // an aggregate's page bounds no rows and no answer, which it never hands out (F156)
-            bounds: if self.what.terms.is_some() {
+            // but one by group bounds its groups' bytes, and always names the bound, which is what says it is
+            // one (F191)
+            bounds: if matches!(self.what.read, PageReader::Groups(..)) {
+                let most = match self.answer_bytes {
+                    0 => SCAN_DEFAULT_ANSWER_BYTES,
+                    named => named,
+                };
+                (0, most, self.work)
+            } else if self.what.terms.is_some() {
                 (0, 0, self.work)
             } else {
                 (self.rows, self.answer_bytes, self.work)
@@ -2009,6 +2240,37 @@ impl<'a, S: QuerySupport + Sync> Scan<'a, S, Partial> {
     #[must_use]
     pub fn terms(&self) -> &[AggregateTerm] {
         &self.terms
+    }
+}
+
+impl<'a, S: QuerySupport + Sync> Scan<'a, S, Groups> {
+    /// Fold every page of an aggregate by group left into one total, a group met on many pages one group
+    /// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Errors
+    ///
+    /// Whatever ended the scan, by name, or groups that cannot be folded: an integer sum past 128 bits.
+    pub async fn total(&mut self) -> Result<Groups, Errors> {
+        let mut total = self.no_groups()?;
+        while let Some(page) = self.next_page().await {
+            for groups in page? {
+                total
+                    .fold(groups)
+                    .map_err(|error| Errors::Config(format!("an aggregate's groups did not fold: {error}")))?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// A total of no page yet, which a caller that folds the pages itself folds them into (F191)
+    ///
+    /// # Errors
+    ///
+    /// A scan whose own ask cannot be read, which none this client starts is.
+    pub fn no_groups(&self) -> Result<Groups, Errors> {
+        // what every page of the scan asks, at the front of its spec
+        let ask = GroupAsk::read(&self.spec).map_err(|why| Errors::Protocol(ProtocolError::MalformedScan(why)))?;
+        Ok(Groups::empty(&ask, &self.terms))
     }
 }
 
@@ -2353,6 +2615,10 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         // an aggregate's answer is read from its frame, held to the terms its page asked (F156)
         if let PageReader::Aggregate(read, kind_of) = self.read {
             return read(answer, &page.terms, kind_of);
+        }
+        // a grouped one's from its body, held to what its page asked (F191)
+        if let PageReader::Groups(read, table) = self.read {
+            return read(page, answer, &body, &table);
         }
         // an ordered page's body is held to the range it read: its bounds, past the position it carried (F167)
         if let PageReader::Ordered(read) = self.read {

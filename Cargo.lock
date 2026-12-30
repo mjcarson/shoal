@@ -6055,6 +6055,7 @@ dependencies = [
  "image",
  "kanal",
  "mime_guess",
+ "nucleo-matcher",
  "ratatui",
  "ratatui-hypertile",
  "ratatui-image",

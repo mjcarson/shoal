@@ -14,11 +14,13 @@ use ratatui::{
 use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::aggregates::Partial;
+use shoal::shared::groups::{GroupKey, Groups};
 use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
+use shoal::shared::queries::AggregateColumn;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
@@ -34,6 +36,7 @@ use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::components::sidebar::Opened;
 use crate::guard::{self, Access, Step, WriteKind};
+use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
@@ -52,6 +55,8 @@ mod edits;
 mod error;
 mod form;
 mod grid;
+mod histogram;
+mod history_search;
 mod laid;
 mod log_view;
 mod preview;
@@ -59,8 +64,12 @@ mod progress;
 mod query_bar;
 mod round;
 mod running;
+mod save_prompt;
+mod saved_list;
+mod statement;
 mod summary;
 mod typed;
+mod undo;
 mod delete_objects;
 mod upload;
 mod value;
@@ -77,10 +86,15 @@ pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use histogram::{Bar, Histogram, Rest};
+pub use history_search::HistorySearch;
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{PageRead, Progress};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use save_prompt::{SaveKeys, SavePrompt};
+pub use saved_list::{SavedKeys, SavedList};
+pub use statement::Statement;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
@@ -89,6 +103,8 @@ pub(crate) use browser::{counted, cut_start};
 pub(crate) use preview::refusal;
 pub(crate) use running::{spinner, time as time_taken};
 pub(crate) use typed::path_typed;
+use typed::{word_after, word_before};
+use undo::{Held, Undo};
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,8 +183,10 @@ pub struct ScanRead {
 /// An aggregate's total over the pages folded so far
 #[derive(Debug, Clone)]
 pub struct Folded {
-    /// The total, a value a column
-    pub row: Vec<String>,
+    /// The total, a value a column: one row, or a row a group with the largest first
+    pub drawn: Vec<Vec<String>>,
+    /// How many groups it has, those not drawn among them, for one by group (F191)
+    pub groups: Option<u64>,
     /// The rows it counts
     pub rows: u64,
     /// What was read since the last total its tab took
@@ -368,11 +386,13 @@ impl<S: QuerySupport> Pager<S> {
     ///
     /// # Arguments
     ///
-    /// * `row` - The total, a value a column
+    /// * `drawn` - The total's rows, a value a column
+    /// * `groups` - How many groups it has, for one by group
     /// * `rows` - The rows it counts
     /// * `done` - Whether it is of the whole table
-    async fn total(&mut self, row: Vec<String>, rows: u64, done: bool) -> bool {
-        let folded = Folded { row, rows, read: std::mem::take(&mut self.read), done };
+    async fn total(&mut self, drawn: Vec<Vec<String>>, groups: Option<u64>, rows: u64, done: bool) -> bool {
+        self.posted = Instant::now();
+        let folded = Folded { drawn, groups, rows, read: std::mem::take(&mut self.read), done };
         // an app that has yet to take the total before this one takes this one in its place
         if !self.folded.put(folded) {
             return true;
@@ -475,9 +495,17 @@ where
     let shoal = pager.shoal.clone();
     // an aggregate is folded here and drawn as one row of its total so far (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
-        let folded = match leveled(shoal.aggregate_shql(scan), latency).start().await {
-            Ok(running) => run_total(&mut pager, &aggregate, running).await,
-            Err(error) => Err(error),
+        // one by group, or of a count that is not of rows, folds groups and is drawn a row a group (F191)
+        let folded = if aggregate.group.is_some() {
+            match leveled(shoal.groups_shql(scan), latency).start().await {
+                Ok(running) => run_groups(&mut pager, &aggregate, running).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            match leveled(shoal.aggregate_shql(scan), latency).start().await {
+                Ok(running) => run_total(&mut pager, &aggregate, running).await,
+                Err(error) => Err(error),
+            }
         };
         if let Err(error) = folded {
             pager.send(Err(error), true).await;
@@ -524,13 +552,110 @@ where
         pager.count(partials.iter().map(|partial| partial.rows).sum(), &facts);
         facts.tablets.iter().filter(|tablet| tablet.next.is_none()).for_each(|tablet| finished.insert(tablet.tablet));
         let done = finished.len() == TABLET_COUNT;
-        if !pager.total(aggregate.row(&total), total.rows, done).await || done {
+        if !pager.total(vec![aggregate.row(&total)], None, total.rows, done).await || done {
             return Ok(());
         }
     }
     // ended by its scan's own word, with no page that finished the last tablet
-    pager.total(aggregate.row(&total), total.rows, true).await;
+    pager.total(vec![aggregate.row(&total)], None, total.rows, true).await;
     Ok(())
+}
+
+/// The most groups drawn while an aggregate by group runs: its largest so far, every one drawn once it is final
+const RUNNING_GROUPS: usize = 1_000;
+
+/// How many times as long as a running total took to draw is folded for before the next is drawn
+///
+/// Finding the largest of the groups goes over them all, so a total of millions is drawn less often than one of a few.
+const FOLD_PER_DRAW: u32 = 4;
+
+/// A group's value as a row's debug text writes its field, which tells a text of `NULL` from no value
+///
+/// # Arguments
+///
+/// * `key` - The group's value
+fn written_key(key: &GroupKey) -> String {
+    match key {
+        GroupKey::Null => "None".to_owned(),
+        GroupKey::Text(text) => format!("{text:?}"),
+        key => key.to_string(),
+    }
+}
+
+/// Fold a tab's aggregate by group to its end, showing the largest groups so far as it goes and every one at its end
+/// ([F191](../../../docs/src/features/grouped-aggregates.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends its totals to the tab
+/// * `aggregate` - The aggregate, which draws a total's groups as rows
+/// * `running` - The scan of its groups, started
+///
+/// # Errors
+///
+/// Whatever ended the scan, or groups that cannot be folded: an integer sum past 128 bits.
+async fn run_groups<S>(
+    pager: &mut Pager<S>,
+    aggregate: &shoal::shared::queries::ShqlAggregate,
+    mut running: Scan<'_, S, Groups>,
+) -> Result<(), Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let mut total = running.no_groups()?;
+    // a statement with no field to group by is one row, of no group
+    let by = aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some());
+    let shown = |total: &Groups, most: Option<usize>| {
+        let groups = by.then_some(total.len() as u64);
+        (aggregate.rows_keyed(total, most, written_key), groups, total.rows())
+    };
+    // when the next running total is due, and whether anything was folded since the last
+    let mut due = Instant::now();
+    let mut folded = false;
+    loop {
+        // the page is never dropped while it is waited for, only looked away from to draw what it left waiting
+        let page = {
+            let mut next = std::pin::pin!(running.next_page_with_facts());
+            loop {
+                tokio::select! {
+                    page = &mut next => break page,
+                    () = tokio::time::sleep_until(due.into()), if folded => {
+                        let started = Instant::now();
+                        let (drawn, groups, rows) = shown(&total, Some(RUNNING_GROUPS));
+                        due = Instant::now() + PROGRESS_POST.max(started.elapsed() * FOLD_PER_DRAW);
+                        folded = false;
+                        if !pager.total(drawn, groups, rows, false).await {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        let (pages, facts) = match page {
+            Some(Ok(page)) => page,
+            Some(Err(error)) => {
+                // what was folded before the refusal is shown under it
+                if folded {
+                    let (drawn, groups, rows) = shown(&total, Some(RUNNING_GROUPS));
+                    pager.total(drawn, groups, rows, false).await;
+                }
+                return Err(error);
+            }
+            // its scan says it is over once every tablet was read, which is when its total is final
+            None => {
+                let (drawn, groups, rows) = shown(&total, None);
+                pager.total(drawn, groups, rows, true).await;
+                return Ok(());
+            }
+        };
+        pager.count(pages.iter().map(Groups::rows).sum(), &facts);
+        for groups in pages {
+            total
+                .fold(groups)
+                .map_err(|error| Errors::Config(format!("an aggregate's groups did not fold: {error}")))?;
+        }
+        folded = true;
+    }
 }
 
 /// Run a tab's listing of a bucket: a page of its objects, then another each time the view asks,
@@ -954,6 +1079,26 @@ enum Opening {
     Bucket(Browser),
 }
 
+/// A query of the query box that has yet to end, as the history is told of it
+#[derive(Debug, Clone)]
+struct Run {
+    /// What the history knows it by
+    id: Uuid,
+    /// The rows or objects it handed out so far, or those its total counts, if it has any to
+    rows: Option<u64>,
+    /// How long its answers so far were waited for, which leaves out the time its reader took over them
+    waited: Duration,
+}
+
+/// A query of the history that the query box holds as it was run
+#[derive(Debug, Clone)]
+struct Recalled {
+    /// Which it is, for the one before or after it
+    id: Uuid,
+    /// What the box held before the first was recalled
+    draft: String,
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -995,6 +1140,12 @@ pub struct Tab<S: QuerySupport> {
     pub preview_scroll: usize,
     /// The write this tab waits for the outcome of, if it does
     writing: Option<WriteKind>,
+    /// The query of the box that is running, until it ends
+    run: Option<Run>,
+    /// What happened to this tab's queries that the history has yet to be told
+    ran: Vec<history::Event>,
+    /// The query of the history that the box holds, until it is edited
+    recalled: Option<Recalled>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
@@ -1006,6 +1157,8 @@ pub struct Tab<S: QuerySupport> {
     /// The latency level this tab's queries ask for, or each kind's default; a query's own `AT <level>` wins
     /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
     pub latency: Option<LatencyLevel>,
+    /// What the query box held before each edit
+    undo: Undo,
     /// The completions on offer for the query as it currently stands
     pub completion: CompletionState,
     /// Vertical scroll offset for the content area, in lines: any number of them, since the pane draws only the
@@ -1026,6 +1179,8 @@ impl<S: QuerySupport> Tab<S> {
     /// * `headers` - The name of each column
     /// * `rows` - The rows, a value a column
     pub fn show_rows(&mut self, table: &str, headers: &[&str], rows: Vec<Vec<String>>) {
+        self.count_run(rows.len() as u64);
+        self.end_run(How::Done);
         // the table's fields say which columns are a row's key
         let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
         grid.push(rows);
@@ -1058,13 +1213,22 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `rows_as` - The way to show them
     pub fn toggle_rows_as(&mut self, rows_as: RowsAs) {
-        self.rows_as = if self.rows_as == rows_as { RowsAs::Grid } else { rows_as };
+        self.show_rows_as(if self.rows_as == rows_as { RowsAs::Grid } else { rows_as });
+    }
+
+    /// Show rows some way here, those shown now and those of whatever is run after
+    ///
+    /// # Arguments
+    ///
+    /// * `rows_as` - The way to show them
+    pub fn show_rows_as(&mut self, rows_as: RowsAs) {
+        self.rows_as = rows_as;
         if let Some(grid) = &mut self.grid {
-            grid.show_as(self.rows_as);
+            grid.show_as(rows_as);
         }
     }
 
-    /// Where the row shown whole beside the cells is drawn, if it is on screen
+    /// Where the row shown whole, or the histogram, beside the cells is drawn, if it is on screen
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         // a preview or a row being filled in is over both
@@ -1078,6 +1242,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `text` - The text
     pub fn show_text(&mut self, text: String) {
+        self.end_run(How::Done);
         self.grid = None;
         self.browser = None;
         self.opening = None;
@@ -1100,6 +1265,15 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_scan(&mut self, scan: &shoal::shared::queries::ShqlScan) {
         // an aggregate's columns are its statement's, a scan's of rows its table's fields
         let grid = match &scan.aggregate {
+            // by group its rows are its groups', their value first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
+                // what the groups' values are goes by the type of the field they are of
+                let field = aggregate.headings.first();
+                let info = S::table_columns(scan.table_name)
+                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
+                Grid::of_groups(&aggregate.headings).counted(counts, info.as_ref())
+            }
             Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
             None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
                 .named(scan.table_name)
@@ -1155,7 +1329,11 @@ impl<S: QuerySupport> Tab<S> {
         self.scan.done = state == ListingState::Done;
         // a listing that reads on by itself is still waited for, from when it was asked
         if state != ListingState::Reading {
-            self.scan.since = None;
+            self.answered();
+        }
+        self.count_run(objects.len() as u64);
+        if state == ListingState::Done {
+            self.end_run(How::Done);
         }
         self.error = None;
         if let Some(browser) = &mut self.browser {
@@ -1371,8 +1549,141 @@ impl<S: QuerySupport> Tab<S> {
         self.scroll_x = 0;
     }
 
+    /// Tell the history that the query the box holds was run
+    fn begin_run(&mut self) {
+        let id = Uuid::new_v4();
+        let query = self.query.trim().to_owned();
+        self.ran.push(history::Event::Started { id, at: history::now(), query });
+        self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
+        // one that was recalled is the newest now, so the one before it is looked for from there
+        if let Some(recalled) = &mut self.recalled {
+            recalled.id = id;
+        }
+    }
+
+    /// Count rows that the query running handed out, if one of the box's is
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many
+    fn count_run(&mut self, rows: u64) {
+        if let Some(run) = &mut self.run {
+            run.rows = Some(run.rows.unwrap_or(0) + rows);
+        }
+    }
+
+    /// Stop timing what was waited for, since it is in, and add how long that was to the query running
+    fn answered(&mut self) {
+        if let Some(since) = self.scan.since.take()
+            && let Some(run) = &mut self.run
+        {
+            run.waited += since.elapsed();
+        }
+    }
+
+    /// Tell the history how the query running ended, if one of the box's is and it was not told already
+    ///
+    /// Whatever ends a query calls this before it changes anything else, so what it is told first is what is kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `how` - How it ended
+    fn end_run(&mut self, how: How) {
+        let Some(run) = self.run.take() else { return };
+        // what it was still waiting for counts too
+        let waited = run.waited + self.scan.since.map_or(Duration::ZERO, |since| since.elapsed());
+        let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        self.ran.push(history::Event::Ended { id: run.id, ended: Ended { how, rows: run.rows, ms } });
+    }
+
+    /// Give up on the query running, as closing this tab or running another query in it does
+    pub(crate) fn leave_run(&mut self) {
+        // a write that nobody waits for any more may be applied all the same
+        self.end_run(if self.writing.is_some() { How::Unknown } else { How::Stopped });
+    }
+
+    /// Take what happened to this tab's queries since the history was last told
+    pub(crate) fn take_ran(&mut self) -> Vec<history::Event> {
+        std::mem::take(&mut self.ran)
+    }
+
+    /// Forget the error shown under the query
+    ///
+    /// This is called by every edit to the query and by none of the cursor moves, because an
+    /// error describes the query it was parsed from. Moving the cursor leaves that query alone,
+    /// so the error is still true; changing a character of it means the error is about a query
+    /// that no longer exists, and the span it carries no longer points at what it named.
+    ///
+    /// A previewed write is forgotten with it, since it is not what the box holds any more, and so is which query of the
+    /// history it held.
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.preview = None;
+        self.recalled = None;
+    }
+
+    /// Put a query of the history in the query box, to be run or edited
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Which it is
+    /// * `query` - Its text
+    pub(crate) fn recall(&mut self, id: Uuid, query: String) {
+        self.undo.record_recall(&self.query, self.query_cursor);
+        // what was typed is kept from before the first, however many are looked at after it
+        let shown = std::mem::replace(&mut self.query, query);
+        let draft = self.recalled.take().map_or(shown, |recalled| recalled.draft);
+        self.query_cursor = self.query.len();
+        self.clear_error();
+        self.recalled = Some(Recalled { id, draft });
+        // nothing is offered over a whole query, so the next Enter runs it
+        self.completion.close();
+    }
+
+    /// Whether the arrows step through the history before they move in an open menu: the box is empty, or holds a query
+    /// of the history that was not edited
+    #[must_use]
+    pub fn recalls(&self) -> bool {
+        self.kind == TabKind::Query && (self.query.is_empty() || self.recalled.is_some())
+    }
+
+    /// Put the query run before or after the one the box holds in it, returning whether there was anything to do
+    ///
+    /// The one after the newest is what the box held before the first was recalled.
+    ///
+    /// # Arguments
+    ///
+    /// * `history` - The queries run
+    /// * `older` - Whether to go to the one before
+    pub fn step_history(&mut self, history: &History, older: bool) -> bool {
+        // a cluster tab's line is an operation, and none was kept
+        if self.kind != TabKind::Query {
+            return false;
+        }
+        let from = self.recalled.as_ref().map(|recalled| recalled.id);
+        let found = match (older, from) {
+            (true, from) => history.older(from, &self.query),
+            (false, Some(id)) => history.newer(id, &self.query),
+            // what was typed has nothing after it
+            (false, None) => return false,
+        };
+        match found.map(|ran| (ran.id, ran.query.clone())) {
+            Some((id, query)) => self.recall(id, query),
+            // the oldest stays where there is none before it
+            None if older => return from.is_some(),
+            None => {
+                self.undo.record_recall(&self.query, self.query_cursor);
+                self.query = self.recalled.take().map(|recalled| recalled.draft).unwrap_or_default();
+                self.query_cursor = self.query.len();
+                self.clear_error();
+            }
+        }
+        true
+    }
+
     /// Stop whatever this tab is running, nothing it has yet to answer waited for any more
     fn halt(&mut self) {
+        self.leave_run();
         self.scan.stop();
         self.opening = None;
         self.writing = None;
@@ -1693,6 +2004,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `error` - What to say
     pub fn show_failure(&mut self, error: &str) {
+        self.end_run(How::Failed(error.lines().next().unwrap_or_default().to_owned()));
         self.halt();
         self.error = Some(QueryError::plain(format!("Error: {error}")));
     }
@@ -1718,7 +2030,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn show_scan_page(&mut self, rows: Result<Vec<Vec<String>>, String>, done: bool) {
         self.scan.done = done;
         // the page waited for is in
-        self.scan.since = None;
+        self.answered();
         match rows {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
@@ -1728,6 +2040,7 @@ impl<S: QuerySupport> Tab<S> {
                 }
                 self.waiting = false;
                 self.scan.progress.rows += rows.len() as u64;
+                self.count_run(rows.len() as u64);
                 // a cursor sent to the end goes on to the new one, unless the keys are somewhere else by now
                 let follows = std::mem::take(&mut self.scan.following) && self.rows_preview.is_none() && self.form.is_none();
                 if let Some(grid) = &mut self.grid {
@@ -1739,6 +2052,9 @@ impl<S: QuerySupport> Tab<S> {
                 }
                 self.scan.pages += 1;
                 self.error = None;
+                if done {
+                    self.end_run(How::Done);
+                }
             }
             // the rows handed out so far stay, under the refusal that ended the scan
             Err(error) => self.show_failure(&error),
@@ -1753,6 +2069,18 @@ impl<S: QuerySupport> Tab<S> {
     /// * `rows` - The rows it counts
     /// * `done` - Whether it is of the whole table
     pub fn show_total(&mut self, row: Vec<String>, rows: u64, done: bool) {
+        self.show_folded(vec![row], None, rows, done);
+    }
+
+    /// Show an aggregate's total, one row or a row a group, in place of the one before it
+    ///
+    /// # Arguments
+    ///
+    /// * `drawn` - The total's rows, a value a column
+    /// * `groups` - How many groups it has, those not drawn among them, for one by group
+    /// * `rows` - The rows it counts
+    /// * `done` - Whether it is of the whole table
+    pub fn show_folded(&mut self, mut drawn: Vec<Vec<String>>, groups: Option<u64>, rows: u64, done: bool) {
         // the first total puts its grid in place of whatever was shown before
         if let Some(Opening::Grid(opened)) = self.opening.take() {
             self.put_up(opened);
@@ -1761,14 +2089,22 @@ impl<S: QuerySupport> Tab<S> {
         self.waiting = false;
         self.error = None;
         if let Some(grid) = &mut self.grid {
-            grid.set_total(row);
+            match groups {
+                Some(groups) => grid.set_groups(drawn, groups),
+                None => drawn.drain(..).for_each(|row| grid.set_total(row)),
+            }
         }
         self.scan.progress.rows = rows;
+        // each total is of the pages of the one before it too
+        if let Some(run) = &mut self.run {
+            run.rows = Some(rows);
+        }
         self.scan.pages += 1;
         self.scan.done = done;
         // it is waited for from when it was asked until it is final, however many totals come before
         if done {
-            self.scan.since = None;
+            self.answered();
+            self.end_run(How::Done);
         }
     }
 
@@ -2193,11 +2529,15 @@ where
             rows_preview: None,
             preview_scroll: 0,
             writing: None,
+            run: None,
+            ran: Vec::new(),
+            recalled: None,
             content: String::new(),
             error: None,
             query: String::new(),
             query_cursor: 0,
             latency: None,
+            undo: Undo::default(),
             completion: CompletionState::default(),
             scroll_y: 0,
             scroll_x: 0,
@@ -2224,25 +2564,13 @@ where
             .map(|c| self.query_cursor + c.len_utf8())
     }
 
-    /// Forget the error shown under the query
-    ///
-    /// This is called by every edit to the query and by none of the cursor moves, because an
-    /// error describes the query it was parsed from. Moving the cursor leaves that query alone,
-    /// so the error is still true; changing a character of it means the error is about a query
-    /// that no longer exists, and the span it carries no longer points at what it named.
-    ///
-    /// A previewed write is forgotten with it, since it is not what the box holds any more.
-    fn clear_error(&mut self) {
-        self.error = None;
-        self.preview = None;
-    }
-
     /// Insert a character at the current cursor position
     ///
     /// # Arguments
     ///
     /// * `c` - The character to insert
     pub fn insert_char(&mut self, c: char) {
+        self.undo.record_typed(&self.query, self.query_cursor, c);
         self.query.insert(self.query_cursor, c);
         self.query_cursor += c.len_utf8();
         // the query this error was about has just been edited
@@ -2253,21 +2581,122 @@ where
     pub fn delete_char_before(&mut self) {
         // find the character behind the cursor, if there is one
         if let Some(start) = self.prev_boundary() {
-            self.query.remove(start);
-            self.query_cursor = start;
-            // the query this error was about has just been edited
-            self.clear_error();
+            self.delete(start, self.query_cursor);
         }
     }
 
     /// Delete the character at the cursor (delete)
     pub fn delete_char_at(&mut self) {
         // there is only a character to delete if the cursor isn't at the end
-        if self.query_cursor < self.query.len() {
-            self.query.remove(self.query_cursor);
+        if let Some(end) = self.next_boundary() {
+            self.delete(self.query_cursor, end);
+        }
+    }
+
+    /// Delete part of the query, leaving the cursor where it was, unless there is nothing in it
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Where it starts, in bytes
+    /// * `end` - Where it ends
+    fn delete(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.undo.record(&self.query, self.query_cursor);
+            self.query.replace_range(start..end, "");
+            self.query_cursor = start;
             // the query this error was about has just been edited
             self.clear_error();
         }
+    }
+
+    /// Put text that was pasted at the cursor, its line breaks kept where the box takes them
+    ///
+    /// It runs nothing, whatever is in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text
+    pub(crate) fn paste(&mut self, text: &str) {
+        // a terminal may send a line's end as any of three
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // a cluster tab's line is one operation
+        let breaks = self.kind == TabKind::Query;
+        let kept = |c: char| if c.is_control() && !(breaks && c == '\n') { ' ' } else { c };
+        let text: String = text.trim_end_matches('\n').chars().map(kept).collect();
+        if text.is_empty() {
+            return;
+        }
+        // all of it is one edit
+        self.undo.record(&self.query, self.query_cursor);
+        self.query.insert_str(self.query_cursor, &text);
+        self.query_cursor += text.len();
+        self.clear_error();
+        self.completion.undismiss();
+        self.refresh_completions(false);
+    }
+
+    /// Put another query in the box, which is only shown and never run
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query
+    pub(crate) fn replace_query(&mut self, query: String) {
+        // one that is as it was keeps what is shown of it
+        if query == self.query {
+            return;
+        }
+        self.undo.record(&self.query, self.query_cursor);
+        self.query = query;
+        self.query_cursor = self.query.len();
+        self.clear_error();
+        // nothing is offered over a whole query, so the next Enter is the query's
+        self.completion.close();
+    }
+
+    /// Undo the last edit to the query, or do the one undone last again
+    ///
+    /// # Arguments
+    ///
+    /// * `redo` - Whether to do it again
+    fn step_undo(&mut self, redo: bool) {
+        let now = Held { query: self.query.clone(), cursor: self.query_cursor };
+        let held = if redo { self.undo.redo(now) } else { self.undo.undo(now) };
+        if let Some(Held { query, cursor }) = held {
+            self.query = query;
+            self.query_cursor = cursor;
+            // it is another query, so a write that was previewed is not the one that would be sent
+            self.clear_error();
+        }
+    }
+
+    /// The start and the end of the line the cursor is in, in bytes
+    fn line(&self) -> (usize, usize) {
+        let (before, after) = self.query.split_at(self.query_cursor);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        (start, self.query_cursor + after.find('\n').unwrap_or(after.len()))
+    }
+
+    /// Move the cursor to the line above or below, returning whether there is one
+    ///
+    /// # Arguments
+    ///
+    /// * `up` - Whether to move up
+    pub(crate) fn move_line(&mut self, up: bool) -> bool {
+        let (start, end) = self.line();
+        let column = self.query[start..self.query_cursor].chars().count();
+        // the first character of the line to move to
+        let to = match up {
+            true if start == 0 => return false,
+            true => self.query[..start - 1].rfind('\n').map_or(0, |at| at + 1),
+            false if end == self.query.len() => return false,
+            false => end + 1,
+        };
+        // as far into it as the cursor was, or its end if it is shorter
+        let line = self.query[to..].split('\n').next().unwrap_or_default();
+        self.query_cursor = to + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at);
+        // a menu opened by the move would take the next arrow
+        self.completion.close();
+        true
     }
 
     /// Move the cursor left
@@ -2352,10 +2781,21 @@ where
             Action::CursorLeft => self.move_cursor_left(),
             // move cursor right
             Action::CursorRight => self.move_cursor_right(),
-            // move cursor to start
-            Action::CursorStart => self.query_cursor = 0,
-            // move cursor to end
-            Action::CursorEnd => self.query_cursor = self.query.len(),
+            // move cursor to the start of its line
+            Action::CursorStart => self.query_cursor = self.line().0,
+            // move cursor to the end of its line
+            Action::CursorEnd => self.query_cursor = self.line().1,
+            // move over a word, or delete it
+            Action::WordLeft => self.query_cursor = word_before(&self.query, self.query_cursor),
+            Action::WordRight => self.query_cursor = word_after(&self.query, self.query_cursor),
+            Action::DeleteWordBefore => self.delete(word_before(&self.query, self.query_cursor), self.query_cursor),
+            Action::DeleteWordAt => self.delete(self.query_cursor, word_after(&self.query, self.query_cursor)),
+            // a cluster tab's line is one operation, and stays one line
+            Action::NewLine if self.kind == TabKind::Query => {
+                self.type_char('\n');
+                return true;
+            }
+            Action::UndoQuery | Action::RedoQuery => self.step_undo(action == Action::RedoQuery),
             // this action is not of the query
             _ => return false,
         }
@@ -2376,6 +2816,7 @@ where
         };
         // replace the word the menu was built for with the completed one
         let (start, end) = self.completion.word_span();
+        self.undo.record(&self.query, self.query_cursor);
         self.query.replace_range(start..end, &text);
         self.query_cursor = start + text.len();
         // the query this error was about has just been edited
@@ -2438,38 +2879,31 @@ where
             self.error = Some(QueryError::plain(said.to_owned()));
             return;
         }
-        // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F188)
-        if parser::is_write(&self.query) {
-            self.submit_write(shoal, app_tx, access);
-            return;
+        // anything but a write ends what this tab was running, whether or not it parses, a level named before it or not
+        let writes = parser::is_write(parser::latency_prefix(&self.query).map_or(self.query.as_str(), |(_, rest)| rest));
+        if !writes {
+            self.preview = None;
+            self.halt();
         }
-        self.preview = None;
-        // whatever this tab was running, it is running no longer
-        self.halt();
-        // the level a statement names before itself, `AT CRITICAL ..`, over the tab's own (F173)
-        let (named, statement) = match parser::latency_prefix(&self.query) {
-            Ok((named, statement)) => (named, statement.to_owned()),
-            Err(e) => {
-                self.error = Some(QueryError::parse(&e));
+        // the level a statement names before itself, `AT CRITICAL ..`, wins over the tab's own (F173)
+        let (named, statement) = match Statement::<S>::leveled(&self.query) {
+            Ok(leveled) => leveled,
+            Err(error) => {
+                // show what was wrong and leave the query for the user to fix, with the span kept apart from the message
+                // so the query box can underline it
+                self.preview = None;
+                self.error = Some(QueryError::parse(&error));
                 return;
             }
         };
         let latency = named.or(self.latency);
-        // a refusal of the statement after the level, pointed at where it is in the whole query
-        let refused = |e: shoal::client::ShqlParseError, query: &str| parser::within(e, query, &statement);
-        // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
-        // are (F160)
-        if parser::is_list(&statement) {
-            let list = match shoal::shared::queries::ShqlList::parse::<S>(&statement) {
-                Ok(list) => list,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
-                    return;
-                }
-            };
-            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows
-            if list.limit.is_none() {
+        match statement {
+            // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F188)
+            Statement::Write(write, query) => self.submit_write(write, query, latency, shoal, app_tx, access),
+            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows (F160)
+            Statement::List(list) if list.limit.is_none() => {
                 self.open_bucket(&list);
+                self.begin_run();
                 let reading = run_browse::<S>(
                     shoal.clone(),
                     self.id,
@@ -2479,90 +2913,68 @@ where
                     app_tx.clone(),
                 );
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
-                return;
             }
-            self.open_list(&list);
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_list::<S>(pager, list, latency);
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169);
-        // its task binds the whole text again, whose level the client's own parse splits off
-        if parser::is_ordered_scan(&statement) {
-            let ordered = match S::parse_ordered(&statement) {
-                Ok(ordered) => ordered,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
-                    return;
-                }
-            };
-            self.open_ordered(&ordered);
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_ordered::<S>(pager, self.query.clone(), latency);
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // a SCAN is a statement of its own, shown a page at a time
-        if parser::is_scan(&statement) {
-            let scan = match S::parse_scan(&statement) {
-                Ok(scan) => scan,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
-                    return;
-                }
-            };
-            self.open_scan(&scan);
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_scan::<S>(pager, scan, latency);
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // try to parse our query
-        let query = match S::parse(&statement) {
-            Ok(q) => q,
-            Err(e) => {
-                // show the parse error in the UI and leave the query for the user to fix, with
-                // the span kept apart from the message so the query box can underline it
-                self.error = Some(QueryError::parse(&refused(e, &self.query)));
-                return;
+            Statement::List(list) => {
+                self.open_list(&list);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_list::<S>(pager, list, latency);
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
-        };
-        // run it off the loop, which draws and takes keys meanwhile
-        let table = S::query_table_name(&query).to_string();
-        self.start_query(table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
-        // its rows are held to the limit that ran, whatever is typed in the box by the time they come
-        self.scan.limit = ParsedSelect::new(&self.query).ok().and_then(|select| select.limit).map(|limit| limit as u64);
+            // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169);
+            // its task binds the whole text again, whose level the client's own parse splits off
+            Statement::Ordered(ordered) => {
+                self.open_ordered(&ordered);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_ordered::<S>(pager, self.query.clone(), latency);
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            }
+            // a SCAN is shown a page at a time
+            Statement::Scan(scan) => {
+                self.open_scan(&scan);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_scan::<S>(pager, scan, latency);
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            }
+            Statement::Get(query) => {
+                // run it off the loop, which draws and takes keys meanwhile
+                let table = S::query_table_name(&query).to_string();
+                self.start_query(table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
+                self.begin_run();
+                // its rows are held to the limit that ran, whatever is typed in the box by the time they come
+                let select = ParsedSelect::new(&self.query).ok();
+                self.scan.limit = select.and_then(|select| select.limit).map(|limit| limit as u64);
+            }
+        }
     }
 
     /// Take a SHQL write: preview it, or send the one previewed
     ///
-    /// It is bound before it is previewed, so one that could not be sent is refused by the first `Enter`.
+    /// It was bound already, so one that could not be sent was refused by the first `Enter`.
     ///
     /// # Arguments
     ///
+    /// * `write` - The write
+    /// * `query` - The query it was bound to
+    /// * `latency` - The level it is sent at: the statement's own or the tab's, if any (F173)
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the outcome goes
     /// * `access` - Whether the session may write
-    fn submit_write(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
-    where
+    fn submit_write(
+        &mut self,
+        write: ParsedWrite,
+        query: S::QueryKinds,
+        latency: Option<LatencyLevel>,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
-        // parse the statement and bind it to the schema, pointing at whatever was wrong
-        let bound = ParsedWrite::new(&self.query).and_then(|write| {
-            let query = S::bind_write(&write).map_err(|error| error.into_parse_error(&self.query))?;
-            Ok((write, query))
-        });
-        let (write, query) = match bound {
-            Ok(bound) => bound,
-            Err(error) => {
-                self.preview = None;
-                self.error = Some(QueryError::parse(&error));
-                return;
-            }
-        };
         // say what is being done as it is waited for
         let table = write.table().name.clone();
         let (kind, waiting) = match &write {
@@ -2572,9 +2984,9 @@ where
         };
         match guard::enter(access, kind, &mut self.preview, write) {
             Ok(Step::Send(_)) => {
-                // a write goes at the tab's latency level, an `AT` before it being a read's alone (F173)
-                self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query, self.latency), app_tx);
+                self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
                 self.writing = Some(kind);
+                self.begin_run();
                 // its handle is not kept, so nothing that stops this tab stops a write already entered
                 self.scan.task = None;
             }
@@ -3029,6 +3441,7 @@ where
     {
         let line = self.query.trim().to_string();
         if line == "help" {
+            self.undo.record(&self.query, self.query_cursor);
             self.cluster.pending = None;
             self.cluster.outcome = ClusterAction::help();
             self.query.clear();
@@ -3063,6 +3476,7 @@ where
             self.cluster.pending = None;
             action
         };
+        self.undo.record(&self.query, self.query_cursor);
         self.query.clear();
         self.query_cursor = 0;
         // a node that cannot decode a kind closes the connection, so a kind the model says the
@@ -3580,9 +3994,13 @@ where
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
             Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
-            // show the row under the cursor whole beside the cells, or every row so
-            Action::ToggleDetail | Action::ToggleExpanded => {
-                let rows_as = if action == Action::ToggleDetail { RowsAs::Detail } else { RowsAs::Expanded };
+            // show the row under the cursor whole beside the cells, every row so, or its column's values counted
+            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram => {
+                let rows_as = match action {
+                    Action::ToggleDetail => RowsAs::Detail,
+                    Action::ToggleExpanded => RowsAs::Expanded,
+                    _ => RowsAs::Histogram,
+                };
                 if let Some(tab) = self.get_active_mut() {
                     tab.toggle_rows_as(rows_as);
                 }
@@ -3763,6 +4181,10 @@ where
     pub fn clear_query(&mut self) {
         // get our currently active tab
         if let Some(active_tab) = self.get_active_mut() {
+            // it can be undone
+            if !active_tab.query.is_empty() {
+                active_tab.undo.record(&active_tab.query, active_tab.query_cursor);
+            }
             // clear our query string
             active_tab.query.clear();
             // reset our cursor to 0

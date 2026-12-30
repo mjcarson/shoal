@@ -6,6 +6,7 @@ use super::frames::*;
 use super::token::*;
 use crate::shared::aggregates::{AggregateOp, AggregateTerm, Number, TermValue};
 use crate::shared::levels::{LatencyLevel, RequestKind};
+use crate::shared::groups::{GroupAsk, GroupColumn, GroupOp, GROUP_ASK_BYTES};
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::shared::protocol::error::ErrorCode;
@@ -1116,4 +1117,80 @@ fn a_frames_spec_is_a_slice_of_its_body() {
     assert_eq!(read.spec.as_ptr(), body[spec_at..].as_ptr(), "the spec was copied out of its frame");
     // and a page read from a borrowed body is the same page
     assert_eq!(ScanPage::decode(&header, &body).unwrap(), read);
+}
+
+/// The aggregate's page asked by group: by the field at 3, one term, and a column of each kind, its ask ahead
+/// of its spec
+fn grouped_page() -> ScanPage {
+    let ask = GroupAsk {
+        by: Some(3),
+        columns: vec![
+            GroupColumn { op: GroupOp::Counted, field: 5 },
+            GroupColumn { op: GroupOp::Distinct, field: 6 },
+            GroupColumn { op: GroupOp::Approx, field: 7 },
+        ],
+    };
+    let mut asked = aggregate_page();
+    asked.answer_bytes = SCAN_DEFAULT_ANSWER_BYTES;
+    asked.terms.truncate(1);
+    asked.spec = [ask.encode().as_slice(), &asked.spec].concat().into();
+    asked
+}
+
+/// A grouped page is an aggregate's that bounds its answer's bytes, its ask pinned at the front of its spec, and
+/// its answer alone among an aggregate's has a body ([F191](../../../../../docs/src/features/grouped-aggregates.md))
+///
+/// A build before wire 33 refuses a page with these bytes by name, "an aggregate's page bounds rows or answer
+/// bytes it never hands out", before it reads its spec: what stands in for the capability bit there is none left
+/// of. So neither the bound nor where it lies may move.
+#[test]
+fn a_grouped_page_and_answer_are_pinned_by_their_bytes() {
+    let asked = grouped_page();
+    let frame = asked.encode(MAX_FRAME).unwrap();
+    let head = &frame[HEADER_LEN..];
+    assert_eq!(head[58], 2, "the body: an aggregate");
+    assert_eq!(&head[66..68], &1u16.to_le_bytes(), "the terms");
+    assert_eq!(&head[68..72], &[0u8; 4], "no rows");
+    assert_eq!(&head[72..76], &(1024u32 * 1024).to_le_bytes(), "the answer's bytes, which name it grouped");
+    // the term padded to sixteen, then the ask, then the spec where it still lies on a sixteenth byte
+    let ask = &head[720..720 + GROUP_ASK_BYTES];
+    assert_eq!(&ask[..28], &[1, 1, 3, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 5, 0, 2, 0, 6, 0, 3, 0, 7, 0]);
+    assert!(ask[28..].iter().all(|byte| *byte == 0));
+    assert_eq!(&head[720 + GROUP_ASK_BYTES..], &[0xcd; 48]);
+    let read = read_page(&frame).unwrap();
+    assert_eq!(read, asked);
+    assert_eq!(read.refusal(), None);
+    assert_eq!(read.group_ask().unwrap().unwrap().by, Some(3));
+    assert!(asked.body_bound() > 0);
+
+    // its answer: groups in a body, and no value in its frame
+    let mut answered = aggregate_answer();
+    answered.values.clear();
+    (answered.chunks, answered.body_len) = (1, 96);
+    let frame = answered.encode(MAX_FRAME).unwrap();
+    let header = Header::decode(frame[..HEADER_LEN].try_into().unwrap(), MAX_FRAME).unwrap();
+    assert!(header.flags.contains(Flags::STREAMED), "a body streams");
+    assert_eq!(read_answer(&frame).unwrap(), answered);
+    assert_eq!(answered.check_against(&asked, asked.body_bound()), Ok(()));
+    // a page that asked no groups takes none, and one that did takes no values
+    let mut plain = aggregate_page();
+    plain.terms.clear();
+    assert!(answered.check_against(&plain, u64::MAX).is_err());
+    assert!(aggregate_answer().check_against(&asked, asked.body_bound()).is_err());
+}
+
+/// A grouped page whose ask cannot be read is refused by name, and never ends its connection
+#[test]
+fn a_grouped_page_that_cannot_be_read_is_refused_by_name() {
+    for change in [
+        |page: &mut ScanPage| page.spec = page.spec.slice(..GROUP_ASK_BYTES - 1),
+        |page: &mut ScanPage| page.spec = page.spec.slice(16..),
+        |page: &mut ScanPage| page.rows = 10,
+        |page: &mut ScanPage| page.answer_bytes = SCAN_MAX_ANSWER_BYTES + 1,
+    ] {
+        let mut asked = grouped_page();
+        change(&mut asked);
+        let read = read_page(&asked.encode(MAX_FRAME).unwrap()).unwrap();
+        assert_eq!(read.refusal().map(|(code, _)| code), Some(ErrorCode::InvalidRequest));
+    }
 }

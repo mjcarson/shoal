@@ -26,6 +26,38 @@ pub(crate) fn path_typed(typed: &str) -> Result<PathBuf, &'static str> {
     }
 }
 
+/// Whether a character is of a word, as a name in SHQL is, rather than between two
+///
+/// # Arguments
+///
+/// * `c` - The character
+fn of_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The start of the word before the cursor, or of the text if there is none
+///
+/// # Arguments
+///
+/// * `text` - The text
+/// * `cursor` - The cursor's place in it, in bytes
+pub(super) fn word_before(text: &str, cursor: usize) -> usize {
+    // what is between the cursor and the word is passed over first
+    let word = text[..cursor].trim_end_matches(|c| !of_word(c));
+    word.trim_end_matches(of_word).len()
+}
+
+/// The end of the word after the cursor, or of the text if there is none
+///
+/// # Arguments
+///
+/// * `text` - The text
+/// * `cursor` - The cursor's place in it, in bytes
+pub(super) fn word_after(text: &str, cursor: usize) -> usize {
+    let word = text[cursor..].trim_start_matches(|c| !of_word(c));
+    text.len() - word.trim_start_matches(of_word).len()
+}
+
 /// A line of text and the cursor in it
 #[derive(Debug, Clone, Default)]
 pub struct TypedText {

@@ -69,8 +69,30 @@ actions! {
     DeleteAt, "delete_at", "Delete the character at the cursor";
     CursorLeft, "cursor_left", "Move left in the query";
     CursorRight, "cursor_right", "Move right in the query";
-    CursorStart, "cursor_start", "Move to the start of the query";
-    CursorEnd, "cursor_end", "Move to the end of the query";
+    CursorStart, "cursor_start", "Move to the start of the line";
+    CursorEnd, "cursor_end", "Move to the end of the line";
+    WordLeft, "word_left", "Move to the start of the word before";
+    WordRight, "word_right", "Move to the end of the word after";
+    DeleteWordBefore, "delete_word_before", "Delete back to the start of a word";
+    DeleteWordAt, "delete_word_at", "Delete to the end of a word";
+    NewLine, "new_line", "Start a new line in the query";
+    UndoQuery, "undo_query", "Undo the last edit to the query";
+    RedoQuery, "redo_query", "Do the edit undone last again";
+    EditQuery, "edit_query", "Edit the query in your own editor";
+    PreviousQuery, "previous_query", "Move up a line, or to the query run before";
+    NextQuery, "next_query", "Move down a line, or to the query run after";
+    SearchHistory, "search_history", "Search the queries run, then go to the next found";
+    UseQuery, "use_query", "Put the query found in the query box";
+    CloseSearch, "close_search", "Close the search";
+    OpenSaved, "open_saved", "List the saved queries";
+    RunSaved, "run_saved", "Run the query, or preview it if it writes";
+    EditSaved, "edit_saved", "Put the query in the query box";
+    DeleteSaved, "delete_saved", "Delete the saved query, asked twice";
+    CloseSaved, "close_saved", "Close the saved queries";
+    SaveQuery, "save_query", "Save the query under a name";
+    KeepQuery, "keep_query", "Save it under this name";
+    SwitchWhose, "switch_whose", "Save to your own queries, or the project's";
+    CloseSave, "close_save", "Close without saving";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
     FocusQuery, "focus_query", "Focus the query box";
     ClearQuery, "clear_query", "Clear the query box";
@@ -94,10 +116,12 @@ actions! {
     ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
     ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
-    DetailDown, "detail_down", "Scroll the row shown whole down";
-    DetailUp, "detail_up", "Scroll the row shown whole up";
+    ToggleHistogram, "toggle_histogram", "Draw the column's values as a histogram, or put it away";
+    DetailDown, "detail_down", "Scroll the row shown whole, or the histogram, down";
+    DetailUp, "detail_up", "Scroll the row shown whole, or the histogram, up";
     FilterByValue, "filter_by_value", "Scan for the rows with this value";
     CountByValue, "count_by_value", "Count the rows with this value";
+    GroupByColumn, "group_by_column", "Count the table's rows by this field's values";
     ReadPartition, "read_partition", "Read the partition with this key";
     ReadNextRows, "read_next_rows", "Read the partition's rows after this one";
     ReadInOrder, "read_in_order", "Read on from this row in its table's order";
@@ -178,6 +202,14 @@ impl Action {
 pub enum Context {
     /// The keys pressed so far begin a longer binding, whose next key is waited for
     Sequence,
+    /// The queries run are being searched, from the query box
+    HistorySearch,
+    /// The saved queries are listed
+    Saved,
+    /// The name to save a query under is being typed
+    SaveQuery,
+    /// The query box is focused, and is empty or holds a query of the history as it was run
+    History,
     /// The completion menu is open
     Completion,
     /// An operation is previewed, and the query box that sends it is focused
@@ -216,6 +248,10 @@ impl Context {
     /// Every context there is
     pub const ALL: &'static [Context] = &[
         Context::Sequence,
+        Context::HistorySearch,
+        Context::Saved,
+        Context::SaveQuery,
+        Context::History,
         Context::Completion,
         Context::Preview,
         Context::QueryBox,
@@ -238,6 +274,10 @@ impl Context {
     pub fn name(self) -> &'static str {
         match self {
             Context::Sequence => "sequence",
+            Context::HistorySearch => "history_search",
+            Context::Saved => "saved",
+            Context::SaveQuery => "save_query",
+            Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
             Context::QueryBox => "query_box",
@@ -269,11 +309,15 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query, a cell, a form, a path or a filter, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a search, a name, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion
+            Context::HistorySearch
+                | Context::Saved
+                | Context::SaveQuery
+                | Context::History
+                | Context::Completion
                 | Context::Preview
                 | Context::QueryBox
                 | Context::CellEdit
@@ -515,6 +559,40 @@ const SHARED: &[PresetBinding] = &[
         Action::CloseCompletions,
         &["esc", "ctrl-c"],
     ),
+    (Context::HistorySearch, Action::UseQuery, &["enter"]),
+    (Context::HistorySearch, Action::CloseSearch, &["esc", "ctrl-c"]),
+    (Context::HistorySearch, Action::SearchHistory, &["ctrl-r"]),
+    (Context::HistorySearch, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::HistorySearch, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::HistorySearch, Action::DeleteBefore, &["backspace"]),
+    (Context::HistorySearch, Action::DeleteAt, &["delete"]),
+    (Context::HistorySearch, Action::CursorLeft, &["left"]),
+    (Context::HistorySearch, Action::CursorRight, &["right"]),
+    (Context::HistorySearch, Action::CursorStart, &["home"]),
+    (Context::HistorySearch, Action::CursorEnd, &["end"]),
+    (Context::Saved, Action::RunSaved, &["enter"]),
+    (Context::Saved, Action::EditSaved, &["tab"]),
+    (Context::Saved, Action::DeleteSaved, &["ctrl-d"]),
+    (Context::Saved, Action::CloseSaved, &["esc", "ctrl-c"]),
+    (Context::Saved, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Saved, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Saved, Action::DeleteBefore, &["backspace"]),
+    (Context::Saved, Action::DeleteAt, &["delete"]),
+    (Context::Saved, Action::CursorLeft, &["left"]),
+    (Context::Saved, Action::CursorRight, &["right"]),
+    (Context::Saved, Action::CursorStart, &["home"]),
+    (Context::Saved, Action::CursorEnd, &["end"]),
+    (Context::SaveQuery, Action::KeepQuery, &["enter"]),
+    (Context::SaveQuery, Action::SwitchWhose, &["tab"]),
+    (Context::SaveQuery, Action::CloseSave, &["esc", "ctrl-c"]),
+    (Context::SaveQuery, Action::DeleteBefore, &["backspace"]),
+    (Context::SaveQuery, Action::DeleteAt, &["delete"]),
+    (Context::SaveQuery, Action::CursorLeft, &["left"]),
+    (Context::SaveQuery, Action::CursorRight, &["right"]),
+    (Context::SaveQuery, Action::CursorStart, &["home"]),
+    (Context::SaveQuery, Action::CursorEnd, &["end"]),
+    (Context::History, Action::PreviousQuery, &["up"]),
+    (Context::History, Action::NextQuery, &["down"]),
     (Context::Preview, Action::SendPreviewed, &["enter"]),
     (Context::Preview, Action::ForgetPreview, &["esc"]),
     (Context::QueryBox, Action::RunQuery, &["enter"]),
@@ -524,8 +602,22 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::CursorRight, &["right"]),
     (Context::QueryBox, Action::CursorStart, &["home"]),
     (Context::QueryBox, Action::CursorEnd, &["end"]),
+    (Context::QueryBox, Action::WordLeft, &["ctrl-left", "alt-left", "alt-b"]),
+    (Context::QueryBox, Action::WordRight, &["ctrl-right", "alt-right", "alt-f"]),
+    (Context::QueryBox, Action::DeleteWordBefore, &["ctrl-w", "alt-backspace", "ctrl-backspace"]),
+    (Context::QueryBox, Action::DeleteWordAt, &["alt-d", "ctrl-delete", "alt-delete"]),
+    // most terminals send shift and enter as enter alone, so it is not one of these
+    (Context::QueryBox, Action::NewLine, &["alt-enter", "ctrl-j"]),
+    (Context::QueryBox, Action::UndoQuery, &["ctrl-z"]),
+    (Context::QueryBox, Action::RedoQuery, &["ctrl-y"]),
+    (Context::QueryBox, Action::EditQuery, &["ctrl-g"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
+    (Context::QueryBox, Action::PreviousQuery, &["up"]),
+    (Context::QueryBox, Action::NextQuery, &["down"]),
+    (Context::QueryBox, Action::SearchHistory, &["ctrl-r"]),
+    (Context::QueryBox, Action::OpenSaved, &["ctrl-o"]),
+    (Context::QueryBox, Action::SaveQuery, &["ctrl-s"]),
     (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
     (Context::CellEdit, Action::StageEdit, &["enter"]),
     (Context::CellEdit, Action::DropEdit, &["esc", "ctrl-c"]),
@@ -595,6 +687,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::NewTab, &["space t"]),
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
+    (Context::Normal, Action::OpenSaved, &["space g"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::CycleLatency, &["space L"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),
@@ -622,10 +715,12 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
     (Context::Grid, Action::ToggleDetail, &["r"]),
     (Context::Grid, Action::ToggleExpanded, &["R"]),
+    (Context::Grid, Action::ToggleHistogram, &["H"]),
     (Context::Grid, Action::DetailDown, &["J"]),
     (Context::Grid, Action::DetailUp, &["K"]),
     (Context::Grid, Action::FilterByValue, &["f f"]),
     (Context::Grid, Action::CountByValue, &["f c"]),
+    (Context::Grid, Action::GroupByColumn, &["f h"]),
     (Context::Grid, Action::ReadPartition, &["f p"]),
     (Context::Grid, Action::ReadNextRows, &["f n"]),
     (Context::Grid, Action::ReadInOrder, &["f o"]),
@@ -681,10 +776,12 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SwapEnds, &["space e"]),
     (Context::Grid, Action::ToggleDetail, &["space i"]),
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
+    (Context::Grid, Action::ToggleHistogram, &["space h"]),
     (Context::Grid, Action::DetailDown, &["alt-down"]),
     (Context::Grid, Action::DetailUp, &["alt-up"]),
     (Context::Grid, Action::FilterByValue, &["space f f"]),
     (Context::Grid, Action::CountByValue, &["space f c"]),
+    (Context::Grid, Action::GroupByColumn, &["space f h"]),
     (Context::Grid, Action::ReadPartition, &["space f p"]),
     (Context::Grid, Action::ReadNextRows, &["space f n"]),
     (Context::Grid, Action::ReadInOrder, &["space f o"]),
@@ -984,6 +1081,7 @@ impl Keymap {
                     Context::Form => "form",
                     Context::Download | Context::Upload => "path",
                     Context::Sidebar => "filter",
+                    Context::HistorySearch => "search",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))

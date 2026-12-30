@@ -712,6 +712,11 @@ the live rows its index slot keeps
 running count with no partition made for it
 ([O231](optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)).
 
+**Group** (of an aggregate) — The rows of a scan that have one value for the field its `GROUP BY` names, or none, with
+their count, their terms and their counted columns ([F191](../features/grouped-aggregates.md)). A page answers the groups
+it met, and the client folds those of one *key*, the value, into one. A **sketch** is the fixed 16 KiB a distinct count is
+estimated from, whose registers fold by their greatest.
+
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that
 offer the core up between them ([F117](../features/scan-class.md)); with it, the loop's *second inbox*,

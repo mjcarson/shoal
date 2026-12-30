@@ -2307,6 +2307,13 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_aggregate aggr
 cargo test -p bench-dataset --test scans a_clients_scan_is_driven_and_recorded_a_page_at_a_time
 SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored \
     --nocapture what_an_aggregate_costs_beside_a_scan_of_rows
+# counts by group, distinct counts and a field's count (F191): the fold, the sketch and the ask's bytes in shoal-proto; a
+# standalone node's groups held to the test's own arithmetic; wire 33's gate; and shoalctl's running and final draws
+cargo test -p shoal-proto --lib -- groups frame_tests::a_grouped parser::tests::a_scan_counts_fields_and_groups_by_one
+cargo test -p shoal-core --lib a_grouped_walk_is_sized_by_what_its_rows_could_add
+cargo test -p shoal --test scan_groups
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 grouped_aggregate_refused_below_wire_33
+cargo test -p shoalctl --test scan_pages --test grid -- group
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
 # until it is written (Resolved #430)
@@ -2543,6 +2550,16 @@ cargo test -p shoalctl --test scan_view
 cargo test -p shoalctl --lib progress
 # a selected column's summary (2026-12-23): its folds, and what the status bar says it is of, over the listener of `edits`
 cargo test -p shoalctl --test summary
+# a column's histogram (2026-12-23): its buckets and most common values, over loaded rows and a total by group, and its pane
+cargo test -p shoalctl --test histogram
+# the queries run (2026-12-23): kept over a restart, stepped through and searched, and their file shared by sessions
+cargo test -p shoalctl --test history
+cargo test --release -p shoalctl --test history the_time -- --ignored --nocapture   # a search's time over 10,000
+# a query edited (2026-12-23): in a stub editor and taken back, over several lines, by word, and undone. No test has a real
+# terminal, so after a change to what reads or gives up the terminal, drive `EDITOR=vim` by hand in tmux and type fast in it
+cargo test -p shoalctl --test editor
+# saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
+cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

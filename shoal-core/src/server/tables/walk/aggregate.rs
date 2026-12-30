@@ -31,10 +31,14 @@
 
 use crate::server::steps::Steps;
 use crate::server::ServerError;
-use crate::shared::aggregates::{AggregateError, AggregateTerm, Partial};
+use crate::shared::aggregates::{AggregateError, AggregateTerm, Number, Partial};
+use crate::shared::groups::{GroupAsk, GroupEntry, GroupKeyRef, GroupRow, Groups};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
+use crate::shared::protocol::scan::encode_groups;
 use crate::shared::traits::ShoalTableSupport;
 
+use super::rows::RowsBody;
 use super::spec::HeldSpec;
 use super::{CountedPartitions, WalkedPartition};
 
@@ -46,6 +50,9 @@ pub type AggregateFold<'a> = futures::future::LocalBoxFuture<'a, Result<(), Serv
 pub struct AggregateBody {
     /// What the page's rows came to: its count, and each term's value
     partial: Partial,
+    /// The groups the page's rows fell into, for a page that asks for them, whose partial then only counts
+    /// ([F191](../../../../../docs/src/features/grouped-aggregates.md))
+    groups: Option<Groups>,
     /// Whether the page counts its rows alone: no filter and no term, so no row is read
     count_only: bool,
     /// The rows read, before the filter
@@ -67,11 +74,39 @@ impl AggregateBody {
     pub fn new(terms: &[AggregateTerm], count_only: bool) -> Self {
         AggregateBody {
             partial: Partial::empty(terms),
+            groups: None,
             count_only: count_only && terms.is_empty(),
             rows_read: 0,
             partitions_read: 0,
             stepped: 0,
         }
+    }
+
+    /// An aggregate by group of no rows yet ([F191](../../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - The field to group by, and what to count of each group
+    /// * `terms` - The terms of each group
+    #[must_use]
+    pub fn grouped(ask: &GroupAsk, terms: &[AggregateTerm]) -> Self {
+        AggregateBody {
+            groups: Some(Groups::empty(ask, terms)),
+            // the page's own partial counts its rows, whose terms are their groups'
+            ..AggregateBody::new(&[], false)
+        }
+    }
+
+    /// About the bytes the page's groups hold, which its answer bound counts; none for a page of no groups
+    #[must_use]
+    pub fn group_bytes(&self) -> u64 {
+        self.groups.as_ref().map_or(0, Groups::bytes)
+    }
+
+    /// Whether the page's rows are folded into groups
+    #[must_use]
+    pub fn is_grouped(&self) -> bool {
+        self.groups.is_some()
     }
 
     /// What the page's rows came to so far
@@ -174,6 +209,8 @@ where
         }
         return Ok(());
     }
+    // a page by group folds each row into its group in place of the page's one partial (F191)
+    let grouped = body.groups.is_some();
     // a partition that does not validate is named by its key, and so is a fold that fails
     let named = |key: u64, error: rkyv::rancor::Error| {
         ServerError::GlommioGeneric(format!("walked partition {key:016x} does not validate as rows: {error}"))
@@ -182,7 +219,7 @@ where
         ServerError::GlommioGeneric(format!("an aggregate's row of partition {key:016x} did not fold: {error}"))
     };
     let filter = spec.spec.filters.as_ref();
-    let folds = !body.partial.terms.is_empty();
+    let folds = grouped || !body.partial.terms.is_empty();
     for partition in partitions {
         let key = partition.key;
         // an aggregate's page never has its rows held to its filter on the loop, whose answers are a page
@@ -225,6 +262,11 @@ where
                         ))
                     })
                     .map_err(|error| failed(key, error))?;
+                if let Some(groups) = body.groups.as_mut() {
+                    groups
+                        .add_row(&TableRow::<R>(row))
+                        .map_err(|error| failed(key, error))?;
+                }
                 // what a filter and a fold cost is not in a row's bytes either, so the core is offered up
                 if filter.is_some() || folds {
                     steps.offer().await;
@@ -233,6 +275,99 @@ where
         }
     }
     Ok(())
+}
+
+/// A table's archived row, as a page's groups read it by position
+struct TableRow<'a, R: ShoalTableSupport>(&'a R::Archived);
+
+impl<R: ShoalTableSupport> GroupRow for TableRow<'_, R> {
+    /// The row's value for a field as a key
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position
+    ///
+    /// # Errors
+    ///
+    /// A position of no field, or of one whose values are no keys.
+    fn key(&self, position: u16) -> Result<GroupKeyRef<'_>, AggregateError> {
+        R::group_key(position, self.0).ok_or(AggregateError::Mismatch("a page groups by a field that is no key"))
+    }
+
+    /// Whether the row has a value for a field
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position
+    ///
+    /// # Errors
+    ///
+    /// A position of no field.
+    fn is_filled(&self, position: u16) -> Result<bool, AggregateError> {
+        R::has_value(position, self.0).ok_or(AggregateError::Mismatch("a page counts a field its table does not have"))
+    }
+
+    /// The row's number for a field that aggregates
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position
+    ///
+    /// # Errors
+    ///
+    /// A position that does not aggregate.
+    fn number(&self, position: u16) -> Result<Option<Number>, AggregateError> {
+        R::aggregate_value(position, self.0).ok_or(AggregateError::Mismatch(
+            "a term names a field its table does not aggregate",
+        ))
+    }
+}
+
+/// About the bytes of a page's groups encoded into one chunk, a step's worth
+const GROUPS_CHUNK: u64 = 64 << 10;
+
+/// Write a page's groups into its answer's body, a chunk a step
+/// ([F191](../../../../../docs/src/features/grouped-aggregates.md))
+///
+/// The groups are let go as they are written, and an encoded group is no larger than what it was counted as
+/// holding, so what the page drew for its groups holds its body too. Returns the body, holding no draw.
+///
+/// # Arguments
+///
+/// * `body` - The page's aggregate, whose groups are taken
+/// * `level` - The page's latency level, which its body's draws wait their turn at (F178)
+/// * `steps` - The page's steps
+///
+/// # Errors
+///
+/// Fails if some groups cannot be archived, or come to more than a chunk can hold.
+pub async fn encode_body(
+    body: &mut AggregateBody,
+    level: LatencyLevel,
+    steps: &mut Steps,
+) -> Result<RowsBody, ServerError> {
+    let mut encoded = RowsBody::at(level);
+    let Some(groups) = body.groups.take() else {
+        return Ok(encoded);
+    };
+    // about what one group holds, so a chunk is cut by how many of them make a step
+    let each = (groups.bytes() / (groups.len() as u64).max(1)).max(1);
+    let most = usize::try_from(GROUPS_CHUNK / each).unwrap_or(usize::MAX).max(1);
+    let mut entries = groups.into_entries();
+    loop {
+        let chunk: Vec<GroupEntry> = entries.by_ref().take(most).collect();
+        if chunk.is_empty() {
+            return Ok(encoded);
+        }
+        // one chunk of whole groups behind its head
+        let (head, root) = encode_groups(&chunk).map_err(|why| ServerError::GlommioGeneric(why.into()))?;
+        let made = root.len();
+        encoded.push_groups(&head, root);
+        // the chunk's work is a step's, and the core offered up after it
+        body.stepped += made as u64;
+        steps.take(made).await;
+        steps.offer().await;
+    }
 }
 
 #[cfg(test)]

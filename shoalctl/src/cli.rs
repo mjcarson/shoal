@@ -33,7 +33,9 @@ use shoaladm::deploy::Deployment;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::history::{History, Place};
 use crate::log;
+use crate::saved::Files;
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
@@ -179,15 +181,21 @@ where
     }
     // log before anything is connected to, so why a connection failed is in it
     let log = log::start(settings.log_level);
+    // the queries run before are the cluster's, or the address's where that is all there is to go by
+    let addr = args.addr.as_deref().unwrap_or(DEFAULT_ADDR);
+    let place = cluster.map_or(Place::Address(addr), Place::Cluster);
+    let history = History::open(place, settings.history);
+    // and so are the queries the user saved, a project's being in the directory its inventory would be
+    let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
     // a deployed cluster is connected to as its admin, and an address as nobody
     let shoal = match &deployment {
         Some(deployment) => {
             let record = deployment.state.record()?;
             deployment.any_member::<S>(&record).await?
         }
-        None => connect::<S>(args.addr.as_deref().unwrap_or(DEFAULT_ADDR)).await?,
+        None => connect::<S>(addr).await?,
     };
-    crate::run_with(shoal, settings, &log).await
+    crate::run_with(shoal, settings, &log, history, files).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none

@@ -15,8 +15,8 @@ rkyv = "0.8"
 # no engine. this is a terminal UI that opens a connection and sends queries - it has no shard,
 # no storage and no reason to compile io_uring, which it did until F15
 shoal = { path = "../shoal", default-features = false, features = ["shql-complete"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util"] }
-uuid = { version = "1.11", features = ["v4", "v7"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "signal"] }
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 # the command line, and the `--project`/`--db`/`-i` a schema's own program shares with shoaladm
 clap = { version = "4.2", features = ["derive"] }
 # the `shoalctl` section of the config file, and a user's own keys in it
@@ -28,6 +28,8 @@ serde_json = "1"
 # operator would have to install, and the decoder's bring one for every format there is
 ratatui-image = { version = "=12.0.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# matches the queries run against what is typed to find one, as the completion menu's names are
+nucleo-matcher = "0.3"
 # the file a download is written to until it is whole, removed however the download ends
 tempfile = "3.24"
 # the content type an uploaded file's name says it has

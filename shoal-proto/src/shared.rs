@@ -9,6 +9,7 @@ pub mod filters;
 pub mod devices;
 pub mod domains;
 pub mod grants;
+pub mod groups;
 pub mod identity;
 pub mod key_names;
 pub mod levels;

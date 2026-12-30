@@ -27,6 +27,7 @@ use std::path::Path;
 
 use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
+use crate::history::HistoryCap;
 use crate::log::LogLevel;
 
 /// The settings that can be given for every cluster and for one, each absent where it is not given
@@ -41,6 +42,8 @@ struct Overrides {
     accent: Option<String>,
     /// How much is logged
     log_level: Option<LogLevel>,
+    /// How many of the queries run are kept
+    history: Option<HistoryCap>,
 }
 
 /// The `shoalctl` section of the config file
@@ -58,6 +61,8 @@ struct Section {
     accent: Option<String>,
     /// How much is logged
     log_level: Option<LogLevel>,
+    /// How many of the queries run are kept
+    history: Option<HistoryCap>,
     /// What one cluster is given instead, by the cluster's name
     inventories: Option<BTreeMap<String, Option<Overrides>>>,
 }
@@ -81,6 +86,8 @@ pub struct Settings {
     pub access: Access,
     /// How much is logged
     pub log_level: LogLevel,
+    /// How many of the queries run are kept
+    pub history: HistoryCap,
 }
 
 /// The settings a config file gives, for every cluster and for each it names
@@ -130,6 +137,7 @@ impl SettingsFile {
             read_only: section.read_only,
             accent: section.accent,
             log_level: section.log_level,
+            history: section.history,
         };
         // each layer goes by where it is written, for a refusal to name
         let place = format!("{}: shoalctl", path.display());
@@ -205,10 +213,13 @@ impl Settings {
         };
         // the last layer that says how much is logged decides it
         let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
+        // and so does the last that says how many queries are kept
+        let history = layers.iter().rev().find_map(|(_, layer)| layer.history);
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
             access,
             log_level: log_level.unwrap_or_default(),
+            history: history.unwrap_or_default(),
         })
     }
 }

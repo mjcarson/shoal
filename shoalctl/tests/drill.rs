@@ -14,7 +14,7 @@ use shoal::shared::protocol::{self};
 use shoal::traits::QuerySupport;
 use shoal::{ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::app::App;
-use shoalctl::components::{Grid, Tab};
+use shoalctl::components::{Grid, RowsAs, Tab};
 use shoalctl::keymap::{Action, Keymap, KeysConfig, Preset};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -133,9 +133,10 @@ const FILM: [&str; 7] = ["id", "title", "year", "adult", "tagline", "genres", "r
 const ALIEN: [&str; 7] = ["348", "\"It's \\\"Alien\\\"\"", "-1979", "true", "None", "[\"Horror\"]", "117"];
 
 /// What the overlay says of each query a cell may be asked, beside the key that asks it
-const OFFERS: [(&str, &str); 5] = [
+const OFFERS: [(&str, &str); 6] = [
     ("f", "Scan for the rows with this value"),
     ("c", "Count the rows with this value"),
+    ("h", "Count the table's rows by this field's values"),
     ("p", "Read the partition with this key"),
     ("n", "Read the partition's rows after this one"),
     ("o", "Read on from this row in its table's order"),
@@ -334,6 +335,38 @@ async fn a_filter_value_is_counted() {
     assert_eq!(refused(&app), "'id' has role partition: only a filter field's value can be counted by");
 }
 
+/// A field's values are counted by the nodes over its whole table, in a tab of its own whose histogram is up, and a field
+/// whose values cannot be grouped by says so
+#[tokio::test]
+async fn a_fields_values_are_counted_by_group() {
+    // whatever its role, and whatever its cell holds, since no value is named
+    for (on, query) in [
+        ("id", "SCAN COUNT(*) FROM Film GROUP BY id"),
+        ("runtime", "SCAN COUNT(*) FROM Film GROUP BY runtime"),
+        ("tagline", "SCAN COUNT(*) FROM Film GROUP BY tagline"),
+    ] {
+        let mut app = over("Film", &FILM, &ALIEN, on).await;
+        keys(&mut app, "fh");
+        ran(&app, query, "Film");
+        // its first total is drawn as a histogram beside its groups, and the rows it was asked from are as they were
+        app.tabs.tabs[1].show_folded(vec![vec!["7".to_owned(), "3".to_owned()]], Some(1), 3, true);
+        assert_eq!(app.tabs.tabs[1].grid.as_ref().unwrap().rows_as, RowsAs::Histogram);
+        assert_eq!(app.tabs.tabs[0].grid.as_ref().unwrap().rows_as, RowsAs::Grid);
+    }
+    // a list is no key
+    let mut app = over("Film", &FILM, &ALIEN, "genres").await;
+    keys(&mut app, "fh");
+    let why = refused(&app);
+    assert!(why.contains("'genres' cannot be grouped by"), "{why}");
+    // and groups are no table's rows to be asked it of again
+    let mut app = over("Film", &FILM, &ALIEN, "id").await;
+    let scan = DrillDbClient::parse_scan("SCAN COUNT(*) FROM Film GROUP BY id").expect("the statement binds");
+    first(&mut app).open_scan(&scan);
+    first(&mut app).show_folded(vec![vec!["7".to_owned(), "3".to_owned()]], Some(1), 3, true);
+    keys(&mut app, "fh");
+    assert!(refused(&app).contains("no table's rows"));
+}
+
 /// A partition key's value reads its partition
 #[tokio::test]
 async fn a_partition_key_is_selected() {
@@ -411,16 +444,17 @@ async fn a_declared_orders_row_is_read_on_from() {
 #[tokio::test]
 async fn an_action_that_does_not_fit_is_not_offered() {
     let (credit, reading) = (["person", "year"], ["site", "sensor", "day", "level"]);
-    let cells: [(&str, &[&str], &[&str], &str, &str); 9] = [
-        ("Film", &FILM, &ALIEN, "id", "p"),
-        ("Film", &FILM, &ALIEN, "title", "fc"),
-        ("Film", &FILM, &ALIEN, "runtime", ""),
-        ("Credit", &credit, &["\"a\"", "1"], "person", "p"),
-        ("Credit", &credit, &["\"a\"", "1"], "year", "n"),
-        ("Showing", &["cinema", "day", "screen"], &["\"a\"", "1", "2"], "day", ""),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "po"),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "po"),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "level", ""),
+    let cells: [(&str, &[&str], &[&str], &str, &str); 10] = [
+        ("Film", &FILM, &ALIEN, "id", "hp"),
+        ("Film", &FILM, &ALIEN, "genres", "fc"),
+        ("Film", &FILM, &ALIEN, "title", "fch"),
+        ("Film", &FILM, &ALIEN, "runtime", "h"),
+        ("Credit", &credit, &["\"a\"", "1"], "person", "hp"),
+        ("Credit", &credit, &["\"a\"", "1"], "year", "hn"),
+        ("Showing", &["cinema", "day", "screen"], &["\"a\"", "1", "2"], "day", "h"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "hpo"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "hpo"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "level", "h"),
     ];
     for (table, headers, row, on, fits) in cells {
         let mut app = over(table, headers, row, on).await;
@@ -450,7 +484,7 @@ async fn the_plain_preset_asks_the_same() {
     plain.query_focused = false;
     first(&mut plain).show_rows("Film", &FILM, vec![ALIEN.iter().map(ToString::to_string).collect()]);
     (0..2).for_each(|_| assert!(plain.tabs.act(Action::MoveRight)));
-    assert_eq!(offered(&mut plain, " f"), "fc");
+    assert_eq!(offered(&mut plain, " f"), "fch");
     keys(&mut plain, " ff");
     ran(&plain, "SCAN Film WHERE year = -1979", "Film");
     // and its count, from rows of its own

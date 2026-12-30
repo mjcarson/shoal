@@ -318,8 +318,9 @@ the first thing a caller asks.
   ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
 - **A resident count's capture runs on to 10,000 keys** (`CAPTURE_KEYS_MAX`) where its 1 MiB ended it at about 2,200
   sales, so each holds its loop for more keys, within the bound O186 kept for a capture of small partitions.
-- **No grouping, no distinct count, no `COUNT(field)`.** A term is a sum, a least or a greatest of one field over
-  every row kept.
+- ~~**No grouping, no distinct count, no `COUNT(field)`.** A term is a sum, a least or a greatest of one field over
+  every row kept.~~ All three are asked since [F191](grouped-aggregates.md) (2026-12-23), by a page whose answer has a
+  body of groups. A term here is still of every row kept.
 - **A float's sum is not reproducible bit for bit**, its pages folded in the order they arrive.
 - **An aggregate is not resumable by the token alone:** its caller keeps the total beside the checkpoint.
 - ~~**shoalctl folds an aggregate whole before it draws it**, with no running total.~~ Since 2026-12-23 shoalctl folds the pages itself and

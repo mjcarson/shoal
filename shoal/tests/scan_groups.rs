@@ -1,0 +1,489 @@
+//! Integration tests for counts by group, distinct counts and a field's count (F191)
+//!
+//! A client asks an aggregate by group: each page folds its rows by a field's value on its shard and answers the
+//! groups it met, which the client folds by value
+//! ([F191](../../docs/src/features/grouped-aggregates.md)). These drive a standalone node through the client, typed
+//! and in SHQL, and hold every group to the test's own arithmetic over the rows it wrote.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::{Errors, Shoal};
+use shoal::groups::{GroupKey, GroupKeyRef, Grouped, Groups, SKETCH_ERROR};
+use shoal::shared::protocol::scan::TokenError;
+use shoal::shared::time::{NaiveDate, NaiveDateParts};
+use shoal::shared::traits::QuerySupport;
+use shoal::storage::FileSystem;
+use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
+use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
+use uuid::Uuid;
+
+mod utils;
+
+use utils::TestError;
+
+/// A country, which is a key though its name is not a string's
+pub type Country = Option<String>;
+
+/// A visit, with a field of every kind a scan groups by and one it cannot
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "GroupDb")]
+pub struct Visit {
+    /// The partition key, one a row
+    #[shoal(partition)]
+    pub id: u64,
+    /// Where it came from, when that is known
+    pub country: Country,
+    /// Which release it met, which a scan can filter on
+    #[shoal(filter)]
+    pub release: i32,
+    /// How long it took, when it ended
+    #[shoal(aggregate)]
+    pub took: Option<f64>,
+    /// Whether it was signed in
+    pub signed: bool,
+    /// Its session
+    pub session: Uuid,
+    /// The day it was made on
+    pub day: NaiveDate,
+    /// What it was tagged as, which is no key
+    pub tags: Vec<String>,
+}
+
+impl DeepSizeOf for Visit {
+    /// What the row holds past itself, its session's bytes its own, since a UUID says nothing of its size
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - What has been counted
+    fn deep_size_of_children(&self, context: &mut deepsize2::Context) -> usize {
+        self.country.deep_size_of_children(context) + self.tags.deep_size_of_children(context)
+    }
+}
+
+/// An event of a host, many to a partition
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "GroupDb")]
+pub struct Event {
+    /// The host, which a partition is
+    #[shoal(partition)]
+    pub host: u64,
+    /// When it was, which its partition is sorted by
+    #[shoal(sort)]
+    pub at: u64,
+    /// What it is, a value of its own a row, longer than is held inline
+    pub name: String,
+    /// Its kind, one of a few
+    pub kind: String,
+}
+
+/// A schema of an unsorted table and a sorted one
+#[db]
+pub struct GroupDb {
+    /// The visits
+    pub visits: PersistentUnsortedTable<Visit, FileSystem>,
+    /// The events
+    pub events: PersistentSortedTable<Event, FileSystem>,
+}
+
+/// A visit, its fields a function of its id
+///
+/// # Arguments
+///
+/// * `id` - The visit
+fn visit(id: u64) -> Visit {
+    Visit {
+        id,
+        // four countries of sizes that differ, and every ninth visit from none
+        country: (id % 9 != 0).then(|| ["is", "is", "is", "no", "no", "se", "fo"][id as usize % 7].to_owned()),
+        release: (id % 5) as i32 - 2,
+        // whole numbers, whose sums a float holds exactly in any order, and every fourth with none
+        took: (id % 4 != 0).then(|| (id % 100) as f64 - 50.0),
+        signed: id % 3 == 0,
+        session: Uuid::from_u128(u128::from(id / 2)),
+        day: NaiveDate::from_parts(NaiveDateParts { days: 740_000 + (id % 11) as i32 }).expect("a day"),
+        tags: vec!["t".repeat(100)],
+    }
+}
+
+/// An event of a host
+///
+/// # Arguments
+///
+/// * `host` - The host
+/// * `at` - When it was
+fn event(host: u64, at: u64) -> Event {
+    Event {
+        host,
+        at,
+        name: format!("event {at:010} of host {host}"),
+        kind: format!("kind {}", at % 4),
+    }
+}
+
+/// Write rows through the client, a bundle at a time
+///
+/// # Arguments
+///
+/// * `$client` - The client
+/// * `$rows` - The rows
+macro_rules! insert {
+    ($client:expr, $rows:expr) => {
+        for chunk in $rows.chunks(500) {
+            let mut bundle = $client.query();
+            for row in chunk {
+                bundle = bundle.add(row.clone());
+            }
+            let mut answers = $client.send(bundle).await?;
+            while let Some(answer) = answers.next().await? {
+                assert!(answer.error().is_none(), "a write failed");
+            }
+        }
+    };
+}
+
+/// A country as a group's key
+///
+/// # Arguments
+///
+/// * `country` - The country, if it is known
+fn country_key(country: Option<&str>) -> GroupKey {
+    country.map_or(GroupKey::Null, |country| GroupKey::Text(country.to_owned()))
+}
+
+/// How many of some rows have each value of a field
+///
+/// # Arguments
+///
+/// * `keys` - Each row's value
+fn counted(keys: impl Iterator<Item = GroupKey>) -> BTreeMap<GroupKey, u64> {
+    let mut counts = BTreeMap::new();
+    for key in keys {
+        *counts.entry(key).or_default() += 1;
+    }
+    counts
+}
+
+/// Each group's rows
+///
+/// # Arguments
+///
+/// * `groups` - The groups
+fn rows_by_key(groups: &Groups) -> BTreeMap<GroupKey, u64> {
+    groups.iter().map(|(key, group)| (key.clone(), group.rows)).collect()
+}
+
+/// Everything asked of each country: a sum, a least and an average, and each kind of count
+fn asked() -> Grouped<VisitAggregate, VisitGroup> {
+    Grouped::new()
+        .by(VisitGroup::Country)
+        .sum(VisitAggregate::Took)
+        .min(VisitAggregate::Took)
+        .count_of(VisitGroup::Took)
+        .count_of(VisitGroup::Tags)
+        .distinct(VisitGroup::Session)
+        .distinct(VisitGroup::Took)
+}
+
+/// Hold everything asked of each country to the test's own arithmetic over the same visits
+///
+/// # Arguments
+///
+/// * `groups` - The total
+/// * `visits` - The visits its scan kept
+fn assert_countries(groups: &Groups, visits: &[Visit]) {
+    let expected = counted(visits.iter().map(|visit| country_key(visit.country.as_deref())));
+    assert_eq!(rows_by_key(groups), expected);
+    assert_eq!(groups.rows(), visits.len() as u64);
+    for (key, group) in groups.iter() {
+        let of: Vec<&Visit> = visits.iter().filter(|visit| country_key(visit.country.as_deref()) == *key).collect();
+        let took: Vec<f64> = of.iter().filter_map(|visit| visit.took).collect();
+        let sum: f64 = took.iter().sum();
+        assert_eq!(group.values[0].value.map(|sum| sum.as_f64()), Some(sum), "{key}'s sum");
+        let least = took.iter().copied().fold(f64::INFINITY, f64::min);
+        assert_eq!(group.values[1].value.map(|least| least.as_f64()), Some(least), "{key}'s least");
+        assert_eq!(group.average(0), Some(sum / took.len() as f64), "{key}'s average");
+        // the rows with a value, and a field that is no option is never without one
+        assert_eq!(group.columns[0].count(), took.len() as u64, "{key}'s count of a field");
+        assert_eq!(group.columns[1].count(), of.len() as u64, "{key}'s count of a field every row has");
+        let sessions: HashSet<Uuid> = of.iter().map(|visit| visit.session).collect();
+        assert_eq!(group.columns[2].count(), sessions.len() as u64, "{key}'s sessions");
+        let distinct: HashSet<u64> = took.iter().map(|took| took.to_bits()).collect();
+        assert_eq!(group.columns[3].count(), distinct.len() as u64, "{key}'s distinct times, none skipped");
+    }
+}
+
+/// A count by group answers each group's rows, its terms and its counts, with the rows of no value a group of
+/// their own: of resident rows, of archived ones after a restart, and of those a filter keeps
+#[tokio::test]
+async fn a_count_by_group_is_each_groups_rows() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<GroupDb>(conf.clone()).await?;
+    // nothing written yet: no group at all
+    let none = client.aggregate_groups(VisitScan::new(), asked()).start().await?.total().await?;
+    assert!(none.is_empty());
+    let visits: Vec<Visit> = (0..3000).map(visit).collect();
+    insert!(client, visits);
+    assert_countries(&client.aggregate_groups(VisitScan::new(), asked()).start().await?.total().await?, &visits);
+    // archived, after a restart that compacted every log and evicted what it archived
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<GroupDb>(conf.clone()).await?;
+    assert_countries(&client.aggregate_groups(VisitScan::new(), asked()).start().await?.total().await?, &visits);
+    // and held to a filter on the shard
+    let filter = VisitFilter {
+        release: Some(vec![-1, 2]),
+        ..Default::default()
+    };
+    let kept: Vec<Visit> = visits.iter().filter(|visit| [-1, 2].contains(&visit.release)).cloned().collect();
+    let scan = VisitScan::new().filters(filter);
+    assert_countries(&client.aggregate_groups(scan, asked()).start().await?.total().await?, &kept);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Every kind of key groups its rows: integers below zero, booleans, UUIDs, times, and floats, whose two zeros are
+/// one group and whose every NaN is one
+#[tokio::test]
+async fn every_kind_of_key_groups_its_rows() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    let mut visits: Vec<Visit> = (0..400).map(visit).collect();
+    visits[1].took = Some(-0.0);
+    visits[2].took = Some(0.0);
+    visits[3].took = Some(f64::NAN);
+    visits[5].took = Some(-f64::NAN);
+    insert!(client, visits);
+    let key_of: [(VisitGroup, fn(&Visit) -> GroupKey); 5] = [
+        (VisitGroup::Release, |visit| GroupKey::Int(visit.release.into())),
+        (VisitGroup::Signed, |visit| GroupKey::Bool(visit.signed)),
+        (VisitGroup::Session, |visit| GroupKey::Uuid(visit.session.into_bytes())),
+        (VisitGroup::Day, |visit| {
+            GroupKey::Time(shoal::groups::TimeKind::Date, visit.day.parts().days.into(), 0)
+        }),
+        (VisitGroup::Took, |visit| visit.took.map_or(GroupKey::Null, |took| GroupKeyRef::float(took).to_key())),
+    ];
+    for (field, key) in key_of {
+        let groups = client.aggregate_groups(VisitScan::new(), Grouped::new().by(field)).start().await?.total().await?;
+        assert_eq!(rows_by_key(&groups), counted(visits.iter().map(key)), "{field:?}");
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page past the groups it may carry ends early and is gone on from, inside a sorted partition too, so every group
+/// of a field with a value a row is met exactly once and none is dropped
+#[tokio::test]
+async fn a_page_past_its_groups_is_continued() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    // one partition of 6,000 rows and a hundred small ones
+    let mut events: Vec<Event> = (0..6000).map(|at| event(7, at)).collect();
+    events.extend((100..200).flat_map(|host| (0..5).map(move |at| event(host, at))));
+    insert!(client, events);
+    let expected = counted(events.iter().map(|event| GroupKey::Text(event.name.clone())));
+    assert_eq!(expected.len(), events.len());
+    let mut pages = Vec::new();
+    // pages of the default bound, of one a page of whose groups is far past, and of the least there is
+    for bytes in [0, 64 << 10, 1] {
+        let mut scan = client
+            .aggregate_groups(EventScan::new(), Grouped::new().by(EventGroup::Name))
+            .page(0, bytes, 0)
+            .start()
+            .await?;
+        let mut total = scan.no_groups()?;
+        let mut most = 0;
+        while let Some(page) = scan.next_page().await {
+            for groups in page? {
+                most = most.max(groups.len());
+                total.fold(groups).expect("the page folds");
+            }
+        }
+        assert_eq!(rows_by_key(&total), expected, "pages of {bytes} bytes");
+        pages.push((scan.stats().pages, scan.stats().cut, most));
+    }
+    // the smaller the bound the more pages, some of them cut inside the one large partition
+    assert!(pages[0].0 < pages[1].0 && pages[1].0 < pages[2].0, "{pages:?}");
+    assert!(pages[1].1 > 5 && pages[2].1 > 5, "no page was gone on from inside a partition: {pages:?}");
+    // and a page's groups are held near its bound, each counted as more than a hundred bytes
+    assert!(pages[1].2 < 1500, "{pages:?}");
+    // a group met on many pages is one, its rows summed
+    let kinds = client
+        .aggregate_groups(EventScan::new(), Grouped::new().by(EventGroup::Kind))
+        .page(0, 1, 0)
+        .start()
+        .await?
+        .total()
+        .await?;
+    assert_eq!(rows_by_key(&kinds), counted(events.iter().map(|event| GroupKey::Text(event.kind.clone()))));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A distinct count is exact whatever its pages, alone and within a group, and an estimate is within four of its
+/// standard errors, of values met on many pages
+#[tokio::test]
+async fn distinct_counts_are_exact_and_estimates_near() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    // two visits a session, whose partitions lie anywhere
+    let visits: Vec<Visit> = (0..12_000).map(visit).collect();
+    insert!(client, visits);
+    let grouped = || Grouped::new().distinct(VisitGroup::Session).approx_distinct(VisitGroup::Session);
+    let near = |estimate: u64, exact: u64| {
+        let off = (estimate as f64 - exact as f64).abs();
+        assert!(off <= (exact as f64 * SKETCH_ERROR * 4.0).max(1.0), "{exact} estimated as {estimate}");
+    };
+    for bytes in [0, 32 << 10] {
+        let total = client.aggregate_groups(VisitScan::new(), grouped()).page(0, bytes, 0).start().await?.total().await?;
+        let one = total.get(&GroupKey::Null).expect("the one group of a count of no field");
+        assert_eq!((one.rows, one.columns[0].count()), (12_000, 6_000));
+        near(one.columns[1].count(), 6_000);
+    }
+    let by = client.aggregate_groups(VisitScan::new(), grouped().by(VisitGroup::Release)).start().await?.total().await?;
+    let mut sessions: HashMap<GroupKey, HashSet<Uuid>> = HashMap::new();
+    for visit in &visits {
+        sessions.entry(GroupKey::Int(visit.release.into())).or_default().insert(visit.session);
+    }
+    assert_eq!(by.len(), sessions.len());
+    for (key, group) in by.iter() {
+        let exact = sessions[key].len() as u64;
+        assert_eq!(group.columns[0].count(), exact, "release {key}");
+        near(group.columns[1].count(), exact);
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A statement's groups are drawn a row each, largest first, under its headings; a count of several fields counts
+/// each by itself beside the rows with none; and an estimate says it is one
+#[tokio::test]
+async fn a_statement_draws_its_groups() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    // counts of no row at all are still a row
+    let ask = async |query: &str| -> Result<(Vec<String>, Vec<Vec<String>>), TestError> {
+        let scan = GroupDbClient::parse_scan(query).map_err(Errors::from)?;
+        let aggregate = scan.aggregate.clone().expect("an aggregate");
+        let total = client.groups_shql(scan).start().await?.total().await?;
+        Ok((aggregate.headings.clone(), aggregate.rows(&total, None)))
+    };
+    let (_, rows) = ask("SCAN COUNT(took), COUNT(DISTINCT session), APPROX_COUNT_DISTINCT(session) FROM Visit").await?;
+    assert_eq!(rows, [["0", "0", "0", "~0"]]);
+    let visits: Vec<Visit> = (0..700).map(visit).collect();
+    insert!(client, visits);
+    // two fields, each counted by itself: no column counts the rows that have both
+    let (headings, rows) = ask("SCAN COUNT(took, country) FROM Visit").await?;
+    assert_eq!(headings, ["COUNT(took)", "took NULL", "COUNT(country)", "country NULL"]);
+    let took = visits.iter().filter(|visit| visit.took.is_some()).count();
+    let country = visits.iter().filter(|visit| visit.country.is_some()).count();
+    assert_eq!(rows, [[took, 700 - took, country, 700 - country].map(|count| count.to_string())]);
+    // by group, the group's value first
+    let (headings, rows) = ask("SCAN COUNT(*), AVG(took) FROM Visit WHERE release IN (0, 1) GROUP BY country;").await?;
+    assert_eq!(headings, ["country", "COUNT(*)", "AVG(took)"]);
+    let kept = visits.iter().filter(|visit| [0, 1].contains(&visit.release));
+    let mut expected: Vec<(GroupKey, u64)> =
+        counted(kept.map(|visit| country_key(visit.country.as_deref()))).into_iter().collect();
+    expected.sort_by(|one, two| two.1.cmp(&one.1).then_with(|| one.0.cmp(&two.0)));
+    let drawn: Vec<(String, String)> = rows.iter().map(|row| (row[0].clone(), row[1].clone())).collect();
+    let expected: Vec<(String, String)> =
+        expected.iter().map(|(key, rows)| (key.to_string(), rows.to_string())).collect();
+    assert_eq!(drawn, expected);
+    // a time is drawn as its field is
+    let (_, rows) = ask("SCAN COUNT(*) FROM Visit GROUP BY day").await?;
+    assert!(rows.iter().any(|row| row[0] == visits[0].day.to_string()), "{rows:?}");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Groups taken a page at a time, checkpointed part way and resumed on another client, fold to the whole; so do
+/// those of a scan split in parts; and a token of another ask is refused by name
+#[tokio::test]
+async fn groups_resumed_or_split_fold_to_the_whole() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    let visits: Vec<Visit> = (0..3000).map(visit).collect();
+    insert!(client, visits);
+    let mut scan = client.aggregate_groups(VisitScan::new(), asked()).page(0, 0, 64 << 10).start().await?;
+    let mut kept = scan.no_groups()?;
+    for _ in 0..3 {
+        kept.fold(scan.next().await.expect("a page")?).expect("groups fold");
+    }
+    assert!(kept.rows() < 3000);
+    let token = scan.checkpoint();
+    drop(scan);
+    let other = Shoal::<GroupDbClient>::new(&pool.bound_addr().to_string()).await?;
+    let rest = other.resume_groups(&token, VisitScan::new(), asked())?.start().await?.total().await?;
+    kept.fold(rest).expect("groups fold");
+    assert_countries(&kept, &visits);
+    // the field grouped by and the columns are the token's, as the terms are
+    for ask in [asked().by(VisitGroup::Release), asked().count_of(VisitGroup::Country)] {
+        let refused = other.resume_groups(&token, VisitScan::new(), ask);
+        assert!(matches!(refused, Err(Errors::ScanToken(TokenError::WrongSpec))), "{:?}", refused.err());
+    }
+    // split in four parts, their groups folded
+    let mut parts = scan_parts(&client).await?.into_iter();
+    let mut whole = parts.next().expect("a part");
+    parts.for_each(|part| whole.fold(part).expect("groups fold"));
+    assert_countries(&whole, &visits);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The groups of each of four parts of a scan of the visits
+///
+/// # Arguments
+///
+/// * `client` - The client
+async fn scan_parts(client: &Shoal<GroupDbClient>) -> Result<Vec<Groups>, TestError> {
+    let mut parts = Vec::new();
+    for part in client.aggregate_groups(VisitScan::new(), asked()).split(4) {
+        parts.push(part.start().await?.total().await?);
+    }
+    Ok(parts)
+}
+
+/// What cannot be grouped or counted is refused by name where it is asked, and each way of asking a scan refuses the
+/// others' statements
+#[tokio::test]
+async fn what_cannot_be_grouped_is_refused_by_name() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<GroupDb>(&temp_dir).await?;
+    // typed: a field whose type is no key, at the scan's start
+    for ask in [Grouped::new().by(VisitGroup::Tags), Grouped::new().distinct(VisitGroup::Tags)] {
+        let refused = client.aggregate_groups(VisitScan::new(), ask).start().await.err();
+        assert!(matches!(&refused, Some(Errors::Config(why)) if why.contains("'tags'")), "{refused:?}");
+    }
+    // a statement, pointing at the field
+    for (query, says) in [
+        ("SCAN COUNT(*) FROM Visit GROUP BY tags", "'tags' cannot be grouped by"),
+        ("SCAN COUNT(*) FROM Visit GROUP BY nothing", "'nothing' is no field"),
+        ("SCAN COUNT(DISTINCT tags) FROM Visit", "'tags' cannot be counted by its distinct values"),
+        ("SCAN COUNT(nothing) FROM Visit", "'nothing' is no field"),
+        ("SCAN SUM(release) FROM Visit GROUP BY day", "shoal(aggregate)"),
+    ] {
+        let refused = GroupDbClient::parse_scan(query).err().expect("it is refused").to_string();
+        assert!(refused.contains(says), "{query} said {refused}");
+    }
+    // a field that is no key can still be counted
+    assert!(GroupDbClient::parse_scan("SCAN COUNT(tags) FROM Visit").is_ok());
+    let grouped = || GroupDbClient::parse_scan("SCAN COUNT(*) FROM Visit GROUP BY day").expect("the scan binds");
+    assert!(matches!(client.aggregate_shql(grouped()).start().await, Err(Errors::Config(why)) if why.contains("groups_shql")));
+    assert!(matches!(client.scan_shql(grouped()).start().await, Err(Errors::Config(_))));
+    let plain = client.groups_text("SCAN COUNT(*) FROM Visit")?.start().await.err();
+    assert!(matches!(plain, Some(Errors::Config(why)) if why.contains("aggregate_shql")));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}

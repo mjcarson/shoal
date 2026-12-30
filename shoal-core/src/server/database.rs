@@ -549,6 +549,15 @@ where
         position: u16,
     ) -> Option<crate::shared::aggregates::AggregateKind>;
 
+    /// What a scan may be grouped by of a table: its rows' fields and what kind of key each is, none for a
+    /// bucket's generated tables, and the least a row of it takes archived
+    /// ([F191](../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    fn group_table(table: Self::TableNames) -> crate::shared::groups::GroupTable;
+
     /// Fold some of a scan page's partitions of a table into its aggregate, each row held to the spec's
     /// filter, and each one kept counted and folded into every term (F156)
     ///

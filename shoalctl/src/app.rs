@@ -16,22 +16,28 @@ use ratatui_hypertile::raw::Node;
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
 use shoal::client::{Errors, ListedObject, Shoal, ShoalResponse};
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::queries::parser;
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Statement, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
+use crate::editor::{Editor, Stage, Tty};
 use crate::figures;
+use crate::history::History;
 use crate::images::Images;
 use crate::log::LogLines;
+use crate::saved::{Files, Kept, Read};
 use crate::settings::Settings;
 use crate::tasks;
 use crate::transfers::Transfers;
@@ -74,6 +80,17 @@ enum PaneKind {
     Content(Uuid),
     /// The schema's sidebar, of which there is one at most
     Sidebar,
+}
+
+/// What is open over whatever is under the query box, which takes every key
+#[derive(Debug, Clone)]
+enum Over {
+    /// A search of the queries run
+    History(HistorySearch),
+    /// The saved queries
+    Saved(SavedList),
+    /// The name to save a query under
+    Save(SavePrompt),
 }
 
 /// Say what a write that worked did
@@ -170,6 +187,12 @@ pub struct App<S: QuerySupport + Send + Sync> {
     access: Access,
     /// The lines the log tab shows
     log: LogLines,
+    /// The queries run
+    history: History,
+    /// The files the saved queries are in
+    files: Files,
+    /// The search, list or prompt that is open under the query box, if one is
+    over: Option<Over>,
     /// How images are drawn in the terminal
     images: Images,
     /// The objects being downloaded or deleted and the files being uploaded, which are no tab's
@@ -202,6 +225,14 @@ pub struct App<S: QuerySupport + Send + Sync> {
     sidebar_border: Color,
     /// Tells what reads the figures the sidebar shows whether it is shown, once it has been
     figures_shown: Option<tokio::sync::watch::Sender<bool>>,
+    /// The editor a query is handed to
+    editor: Editor,
+    /// Gives the terminal up for it, and takes it back
+    stage: Box<dyn Stage>,
+    /// Whether the active tab's query is to be handed to it once the event that asked is handled
+    editing: bool,
+    /// What reads the terminal's events, while something does
+    input: Option<JoinHandle<()>>,
 }
 
 impl<S: QuerySupport + Sync + Send> App<S>
@@ -260,8 +291,8 @@ where
     /// * `shoal` - The client to send queries through
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
-        // the log is started by whoever opens the UI, at the level this gives
-        let Settings { keymap, access, log_level: _ } = settings;
+        // the log and the history are opened by whoever opens the UI, as these say
+        let Settings { keymap, access, log_level: _, history: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -301,6 +332,9 @@ where
             keymap,
             access,
             log: LogLines::default(),
+            history: History::default(),
+            files: Files::default(),
+            over: None,
             images: Images::default(),
             transfers: Transfers::default(),
             leaving: false,
@@ -317,7 +351,24 @@ where
             sidebar_focused: false,
             sidebar_border,
             figures_shown: None,
+            editor: Editor::default(),
+            stage: Box::new(Tty),
+            editing: false,
+            input: None,
         }
+    }
+
+    /// Hand queries to an editor, and the terminal with them
+    ///
+    /// # Arguments
+    ///
+    /// * `editor` - The editor
+    /// * `stage` - Gives the terminal up for it, and takes it back
+    #[must_use]
+    pub fn editing_with(mut self, editor: Editor, stage: Box<dyn Stage>) -> Self {
+        self.editor = editor;
+        self.stage = stage;
+        self
     }
 
     /// Show a log in this app's log tab
@@ -329,6 +380,234 @@ where
     pub fn logged(mut self, log: LogLines) -> Self {
         self.log = log;
         self
+    }
+
+    /// Keep the queries this app runs with those run before
+    ///
+    /// # Arguments
+    ///
+    /// * `history` - The queries run before
+    #[must_use]
+    pub fn remembering(mut self, history: History) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Offer the queries saved in some files, and save others there
+    ///
+    /// # Arguments
+    ///
+    /// * `files` - The files
+    #[must_use]
+    pub fn saving(mut self, files: Files) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// The queries run, oldest first, and where they are kept
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Tell the history what happened to every tab's queries since it was last told
+    fn remember(&mut self) {
+        for event in self.tabs.tabs.iter_mut().flat_map(Tab::take_ran) {
+            self.history.keep(event);
+        }
+    }
+
+    /// Open the search of the queries run, or go to the next one it found if it is open
+    fn search_history(&mut self) {
+        if let Some(Over::History(search)) = &mut self.over {
+            search.step(1);
+            return;
+        }
+        // a cluster tab's line is an operation, and none was kept
+        if self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Query) {
+            self.over = Some(Over::History(HistorySearch::new(&self.history)));
+        }
+    }
+
+    /// Do what an action does to what is open under the query box, returning whether it was one of its own
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action to do
+    fn act_on_over(&mut self, action: Action) -> bool {
+        match &mut self.over {
+            Some(Over::History(search)) => match action {
+                Action::CloseSearch => self.over = None,
+                // it is put in the box to be read first, and never run from here
+                Action::UseQuery => {
+                    let found = search.found().map(|ran| (ran.id, ran.query.clone()));
+                    if let (Some((id, query)), Some(tab)) = (found, self.tabs.get_active_mut()) {
+                        tab.recall(id, query);
+                        self.over = None;
+                    }
+                }
+                Action::MoveDown => search.step(1),
+                Action::MoveUp => search.step(-1),
+                _ => return search.edit(action, &self.history),
+            },
+            Some(Over::Saved(list)) => match action {
+                Action::CloseSaved => self.over = None,
+                Action::RunSaved | Action::EditSaved => self.open_saved(action == Action::RunSaved),
+                Action::DeleteSaved => self.delete_saved(),
+                Action::MoveDown => list.step(1),
+                Action::MoveUp => list.step(-1),
+                _ => return list.edit(action),
+            },
+            Some(Over::Save(prompt)) => match action {
+                Action::CloseSave => self.over = None,
+                Action::KeepQuery => self.keep_query(),
+                Action::SwitchWhose => prompt.switch(),
+                _ => return prompt.edit(action),
+            },
+            None => return false,
+        }
+        true
+    }
+
+    /// Read or change the files of the saved queries on a thread that may wait for the disk, and post what came of it
+    ///
+    /// # Arguments
+    ///
+    /// * `work` - What to do with the files
+    /// * `event` - The event what came of it is posted as, or why the work was lost
+    fn on_files<T, W, E>(&self, work: W, event: E)
+    where
+        T: Send + 'static,
+        W: FnOnce(&Files) -> T + Send + 'static,
+        E: FnOnce(Result<T, String>) -> AppEvent<S> + Clone + Send + 'static,
+    {
+        let (files, app_tx) = (self.files.clone(), self.app_tx.clone());
+        let lost = (event.clone(), app_tx.clone());
+        let done = async move {
+            let came = tokio::task::spawn_blocking(move || work(&files)).await;
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(event(came.map_err(|error| error.to_string()))).await;
+        };
+        tasks::spawn(done, move |said| async move {
+            let (event, app_tx) = lost;
+            let _ = app_tx.send(event(Err(said))).await;
+        });
+    }
+
+    /// List the saved queries, reading them again, so that what a team changed since is there
+    fn list_saved(&mut self) {
+        let sent = Uuid::new_v4();
+        self.over = Some(Over::Saved(SavedList::new(sent)));
+        self.on_files(Files::read, move |read| AppEvent::SavedRead { sent, read });
+    }
+
+    /// Open the saved query under the list's cursor in a tab, and run it if it is to be and can be
+    ///
+    /// # Arguments
+    ///
+    /// * `runs` - Whether to run it, rather than leave it in the query box
+    fn open_saved(&mut self, runs: bool) {
+        let Some(Over::Saved(list)) = &self.over else { return };
+        // one that is broken is only put in the box to be mended, and the list says why it is not run
+        let Some((saved, broken)) = list.found() else { return };
+        if runs && broken.is_some() {
+            return;
+        }
+        let opened = Opened { label: saved.name.clone(), query: saved.query.clone(), cursor: saved.query.len(), runs };
+        self.over = None;
+        self.open_statement(opened);
+        // nothing is offered over a whole query, so the next Enter is the query's
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.completion.close();
+        }
+    }
+
+    /// Delete the saved query under the list's cursor once it was asked for twice, then read them again
+    fn delete_saved(&mut self) {
+        let Some(Over::Saved(list)) = &mut self.over else { return };
+        let sent = Uuid::new_v4();
+        let Some(saved) = list.delete(sent) else { return };
+        let work = move |files: &Files| {
+            let removed = files.remove(&saved);
+            let mut read = files.read();
+            // why it is still there is said with why anything else is not
+            read.problems.extend(removed.err());
+            read
+        };
+        self.on_files(work, move |read| AppEvent::SavedRead { sent, read });
+    }
+
+    /// Ask for a name to save what the query box holds under, if it is a query the schema can be asked
+    fn ask_name(&mut self) {
+        // a cluster tab's line is an operation
+        let Some(tab) = self.tabs.get_active_mut().filter(|tab| tab.kind == TabKind::Query) else { return };
+        let query = tab.query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        match Statement::<S>::parse(&tab.query) {
+            Ok(_) => self.over = Some(Over::Save(SavePrompt::new(query))),
+            // one that would be listed as broken is mended first
+            Err(error) => {
+                tab.error = Some(QueryError::parse(&error));
+                tab.completion.close();
+            }
+        }
+    }
+
+    /// Save the query that is being given a name, under the one typed
+    fn keep_query(&mut self) {
+        let Some(Over::Save(prompt)) = &mut self.over else { return };
+        let sent = Uuid::new_v4();
+        let Some((saved, over)) = prompt.enter(sent) else { return };
+        let work = move |files: &Files| files.save(&saved, over.as_deref());
+        self.on_files(work, move |outcome| AppEvent::SavedWritten { sent, outcome: outcome.and_then(|outcome| outcome) });
+    }
+
+    /// Show the saved queries that were read, if their list is still open
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What they were asked for under
+    /// * `read` - What was read, or why nothing was
+    fn handle_saved_read(&mut self, sent: Uuid, read: Result<Read, String>) {
+        if let Some(Over::Saved(list)) = &mut self.over {
+            list.settle::<S>(sent, read.unwrap_or_else(|why| Read { queries: Vec::new(), problems: vec![why] }));
+        }
+    }
+
+    /// Say what came of saving a query, if its prompt is still open
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What it was saved under
+    /// * `outcome` - What came of it
+    fn handle_saved_written(&mut self, sent: Uuid, outcome: Result<Kept, String>) {
+        if let Some(Over::Save(prompt)) = &mut self.over {
+            prompt.settle(sent, outcome);
+        }
+    }
+
+    /// Put a prompt away that is only left to say its query was saved, since something else is being done
+    fn put_saved_away(&mut self) {
+        if matches!(&self.over, Some(Over::Save(prompt)) if prompt.saved()) {
+            self.over = None;
+        }
+    }
+
+    /// Move between the query's lines, or step through the queries run from the first or the last of them, or through the
+    /// menu where there is none to step to
+    ///
+    /// # Arguments
+    ///
+    /// * `older` - Whether to go to the query run before
+    fn step_history(&mut self, older: bool) {
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        if tab.move_line(older) {
+            return;
+        }
+        if !tab.step_history(&self.history, older) && tab.completion.is_open() {
+            tab.edit(if older { Action::PreviousCompletion } else { Action::NextCompletion });
+        }
     }
 
     /// Draw images as the terminal this app is in can, rather than in half blocks
@@ -375,6 +654,9 @@ where
                     Some(late) => late.pass(key, Instant::now()),
                     None => vec![key],
                 };
+                if !pressed.is_empty() {
+                    self.put_saved_away();
+                }
                 pressed.into_iter().for_each(|key| self.handle_key(key));
             }
             // handle mouse click events (work in any mode)
@@ -400,6 +682,7 @@ where
             // ignore all other events
             _ => {}
         }
+        self.remember();
     }
 
     /// Take text that was pasted: typed where text is, or uploaded where it is paths over a bucket's tree
@@ -408,9 +691,18 @@ where
     ///
     /// * `text` - The text
     fn paste(&mut self, text: &str) {
+        self.put_saved_away();
         // a binding half pressed is not finished by it
         self.pending.clear();
-        if self.contexts().iter().any(|context| context.types()) {
+        let contexts = self.contexts();
+        // the query box has lines of its own, and takes it whole
+        if contexts.contains(&Context::QueryBox) {
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.paste(text);
+            }
+            return;
+        }
+        if contexts.iter().any(|context| context.types()) {
             // a line's end is no key here, so that nothing pasted is sent before it is seen
             for c in text.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars() {
                 self.type_char(if c.is_control() { ' ' } else { c });
@@ -463,7 +755,14 @@ where
     ///
     /// * `c` - The character
     fn type_char(&mut self, c: char) {
-        // the sidebar's filter, while it has the keys
+        // what is open under the query box, which is over everything else
+        match &mut self.over {
+            Some(Over::History(search)) => return search.type_char(c, &self.history),
+            Some(Over::Saved(list)) => return list.type_char(c),
+            Some(Over::Save(prompt)) => return prompt.type_char(c),
+            None => {}
+        }
+        // or the sidebar's filter, while it has the keys
         if self.sidebar_focused {
             self.sidebar.type_char(c);
             return;
@@ -494,13 +793,24 @@ where
 
     /// Where a key pressed now would be pressed, innermost first
     pub fn contexts(&self) -> Vec<Context> {
-        // the sidebar takes every key, as text is typed in it
+        // what is open under the query box takes every key, as text is typed in it
+        match &self.over {
+            Some(Over::History(_)) => return vec![Context::HistorySearch],
+            Some(Over::Saved(_)) => return vec![Context::Saved],
+            Some(Over::Save(_)) => return vec![Context::SaveQuery],
+            None => {}
+        }
+        // and so does the sidebar
         if self.sidebar_focused {
             return vec![Context::Sidebar];
         }
         let tab = self.tabs.get_active();
         let mut contexts = Vec::new();
         if self.query_focused {
+            // the arrows step through the history where nothing being typed would be lost to it
+            if tab.is_some_and(Tab::recalls) {
+                contexts.push(Context::History);
+            }
             // an open menu takes its keys before the box it hangs over
             if tab.is_some_and(|tab| tab.completion.is_open()) {
                 contexts.push(Context::Completion);
@@ -555,11 +865,25 @@ where
     ///
     /// * `action` - The action to do
     pub fn perform(&mut self, action: Action) {
-        // the sidebar moves, folds and filters before any tab does
+        // what is open under the query box moves and is typed in before anything else is
+        if self.act_on_over(action) {
+            return;
+        }
+        // and the sidebar moves, folds and filters before any tab does
         if self.sidebar_focused && self.sidebar.act(action) {
             return;
         }
         match action {
+            // step through the queries run, or search them
+            Action::PreviousQuery | Action::NextQuery => self.step_history(action == Action::PreviousQuery),
+            Action::SearchHistory if self.query_focused => self.search_history(),
+            // list the saved queries, or save the one in the box
+            Action::OpenSaved => self.list_saved(),
+            Action::SaveQuery if self.query_focused => self.ask_name(),
+            // hand the query to the user's editor, which the event loop does once this is handled
+            Action::EditQuery => {
+                self.editing = self.query_focused && self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Query);
+            }
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
             // quit the application
@@ -640,12 +964,17 @@ where
             // ask the query the cell under the cursor implies, in a tab of its own
             Action::FilterByValue
             | Action::CountByValue
+            | Action::GroupByColumn
             | Action::ReadPartition
             | Action::ReadNextRows
             | Action::ReadInOrder => {
                 let opened = self.tabs.get_active_mut().zip(Drill::of(action)).and_then(|(tab, drill)| tab.drill(drill));
                 if let Some(opened) = opened {
                     self.open_statement(opened);
+                    // a field's values are counted to be compared, so their histogram is up as they come
+                    if let Some(tab) = self.tabs.get_active_mut().filter(|_| action == Action::GroupByColumn) {
+                        tab.show_rows_as(RowsAs::Histogram);
+                    }
                 }
             }
             // edit the cell under the cursor, if the session may write
@@ -725,6 +1054,11 @@ where
             }
             // close the current tab, and the application with its last
             Action::CloseTab => {
+                // what it was running ends with it, which the history is told before the tab is gone
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.leave_run();
+                }
+                self.remember();
                 if self.tabs.close_active_tab() {
                     self.quit();
                 } else {
@@ -838,6 +1172,7 @@ where
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.submit_query(&self.shoal, &self.app_tx, &self.access);
         }
+        self.remember();
     }
 
     /// Preview the active tab's staged edits, or send those previewed
@@ -875,7 +1210,7 @@ where
         self.sidebar_area().is_some_and(|area| area.contains(Position::new(x, y)))
     }
 
-    /// Whether a place on the screen is in the row shown whole beside the active tab's rows
+    /// Whether a place on the screen is in the row shown whole, or the histogram, beside the active tab's rows
     ///
     /// # Arguments
     ///
@@ -886,7 +1221,7 @@ where
         area.is_some_and(|area| area.contains(Position::new(x, y)))
     }
 
-    /// Scroll the row shown whole beside the active tab's rows
+    /// Scroll the row shown whole, or the histogram, beside the active tab's rows
     ///
     /// # Arguments
     ///
@@ -1008,7 +1343,11 @@ where
         tab.query = opened.query;
         tab.query_cursor = opened.cursor;
         self.sidebar_focused = false;
-        if opened.runs {
+        if opened.runs && parser::is_write(&tab.query) {
+            // it is previewed in the query box, which is where it is sent from
+            self.focus_query();
+            self.submit();
+        } else if opened.runs {
             self.blur_query();
             self.submit();
         } else {
@@ -1029,6 +1368,7 @@ where
         }
         self.query_focused = true;
         self.sidebar_focused = false;
+        self.over = None;
         self.put_away();
         // show what could be typed at the cursor without waiting for a keystroke
         self.tabs.refresh_completions();
@@ -1053,6 +1393,7 @@ where
     /// Unfocus the query box, putting away any completions it was showing
     fn blur_query(&mut self) {
         self.query_focused = false;
+        self.over = None;
         // a menu hanging over an unfocused box has nothing to accept it
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.completion.clear();
@@ -1149,9 +1490,9 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
         };
-        if let Some(Folded { row, rows, read, done }) = folded.take() {
+        if let Some(Folded { drawn, groups, rows, read, done }) = folded.take() {
             tab.scan.take(read);
-            tab.show_total(row, rows, done);
+            tab.show_folded(drawn, groups, rows, done);
         }
     }
 
@@ -1449,7 +1790,7 @@ where
 
         // an image under the cells has to know of what is about to be drawn over it
         for tab in &mut self.tabs.tabs {
-            let covered = !self.pending.is_empty() || (self.query_focused && tab.completion.is_open());
+            let covered = !self.pending.is_empty() || self.over.is_some() || (self.query_focused && tab.completion.is_open());
             if let Some(preview) = tab.preview_mut() {
                 preview.before_frame(covered);
             }
@@ -1491,12 +1832,26 @@ where
             }
         }
 
-        // drop the completion menu under the cursor, but only while the box it belongs to is
-        // focused, since the menu can be open on a query that has not been typed in yet
-        if let (true, Some(cursor), Some(tab)) =
-            (self.query_focused, cursor, self.tabs.get_active())
-        {
-            self.completion_menu.render(frame, cursor, tab);
+        // what is open under the query box is drawn in the completion menu's place, which is dropped under the cursor only
+        // while the box it belongs to is focused, since it can be open on a query that has not been typed in yet
+        let saved = SavedKeys {
+            run: self.key_of(Context::Saved, Action::RunSaved),
+            edit: self.key_of(Context::Saved, Action::EditSaved),
+            delete: self.key_of(Context::Saved, Action::DeleteSaved),
+        };
+        let save = SaveKeys {
+            keep: self.key_of(Context::SaveQuery, Action::KeepQuery),
+            switch: self.key_of(Context::SaveQuery, Action::SwitchWhose),
+        };
+        match &mut self.over {
+            Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history),
+            Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved),
+            Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save),
+            None => {
+                if let (true, Some(cursor), Some(tab)) = (self.query_focused, cursor, self.tabs.get_active()) {
+                    self.completion_menu.render(frame, cursor, tab);
+                }
+            }
         }
 
         // list what could be pressed next while a binding waits for it, and the menu's keys under them
@@ -1514,8 +1869,63 @@ where
     /// Start handling events and updating our tui
     pub async fn start(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         // Spawn the terminal event forwarder (sends terminal events to event channel)
-        tokio::spawn(terminal_event_forwarder::<S>(self.app_tx.clone()));
+        self.listen();
         self.drive(terminal).await
+    }
+
+    /// Start reading the terminal's events
+    fn listen(&mut self) {
+        self.input = Some(tokio::spawn(terminal_event_forwarder::<S>(self.app_tx.clone())));
+    }
+
+    /// Hand the active tab's query to the user's editor and wait for it, then take the terminal and the query back
+    ///
+    /// The query is only put in the box, and never run.
+    ///
+    /// # Arguments
+    ///
+    /// * `terminal` - The terminal, which the editor has meanwhile
+    async fn hand_over<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        let Some(query) = self.tabs.get_active().map(|tab| tab.query.clone()) else { return Ok(()) };
+        // what reads the terminal would take the editor's keys, and stops once it is dropped, which its task's end waits for
+        let input = self.input.take();
+        let listening = input.is_some();
+        if let Some(input) = input {
+            input.abort();
+            let _ = input.await;
+        }
+        // a key that interrupts an editor is sent to this program too, which would end with it
+        let _held = [SignalKind::interrupt(), SignalKind::quit()].map(signal);
+        let edited = match self.stage.leave() {
+            Ok(()) => {
+                let editor = self.editor.clone();
+                let edited = tokio::task::spawn_blocking(move || editor.edit(&query)).await;
+                edited.unwrap_or_else(|error| Err(format!("the editor was lost: {error}")))
+            }
+            Err(error) => Err(format!("the terminal could not be given to an editor: {error}")),
+        };
+        // the terminal is taken back whatever came of the editor
+        let taken = self.stage.enter();
+        terminal.clear()?;
+        self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared);
+        self.pending.clear();
+        if listening {
+            self.listen();
+        }
+        let edited = edited.and_then(|query| match taken {
+            Ok(()) => Ok(query),
+            Err(error) => Err(format!("the terminal could not be taken back whole: {error}")),
+        });
+        if let Some(tab) = self.tabs.get_active_mut() {
+            match edited {
+                Ok(query) => tab.replace_query(query),
+                Err(why) => {
+                    tab.error = Some(QueryError::plain(why));
+                    tab.completion.close();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where the events this handles are sent
@@ -1525,7 +1935,7 @@ where
 
     /// Handle events and draw after each, until the user has asked to exit
     ///
-    /// The only thing this awaits is the next event.
+    /// The only thing this awaits is the next event, and the user's editor while a query is in it.
     ///
     /// # Arguments
     ///
@@ -1537,6 +1947,9 @@ where
         self.tick();
         // keep handling events until we get an exit event, or there are none to come
         while !self.should_quit && self.step(terminal).await? {}
+        // what is still running ends here
+        self.tabs.tabs.iter_mut().for_each(Tab::leave_run);
+        self.remember();
         Ok(())
     }
 
@@ -1593,6 +2006,8 @@ where
                     tab.settle_gathered(&self.access, sent, outcome);
                 }
             }
+            AppEvent::SavedRead { sent, read } => self.handle_saved_read(sent, read),
+            AppEvent::SavedWritten { sent, outcome } => self.handle_saved_written(sent, outcome),
             AppEvent::Transferred { id, outcome } => self.transfers.settle(id, outcome),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
@@ -1616,6 +2031,12 @@ where
                 follow,
             } => self.handle_admin_outcome(tab_id, outcome, follow),
         }
+        // the editor has the terminal to itself, so nothing is drawn until it exits, and what is sent meanwhile waits
+        if std::mem::take(&mut self.editing) {
+            self.hand_over(terminal).await?;
+        }
+        // what an answer ended is kept
+        self.remember();
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();
         // and what was waited for on the way out may be over

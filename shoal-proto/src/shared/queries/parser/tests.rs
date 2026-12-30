@@ -1039,12 +1039,47 @@ fn a_scan_names_its_aggregates_before_from() {
     assert!(ParsedScan::new("SCAN count").unwrap().aggregates.is_empty());
 }
 
+/// A SCAN counts a field's rows, each of several by itself, and its distinct values, and groups by one field after
+/// its WHERE ([F191](../../../../../docs/src/features/grouped-aggregates.md))
+#[test]
+fn a_scan_counts_fields_and_groups_by_one() {
+    let query = "SCAN COUNT(title, year), count( distinct title ), APPROX_COUNT_DISTINCT(year), COUNT(distinct) \
+                 FROM Movie WHERE title = 'x' group by year;";
+    let parsed = ParsedScan::new(query).unwrap();
+    let headings: Vec<String> = parsed.aggregates.iter().map(ParsedAggregate::heading).collect();
+    assert_eq!(
+        headings,
+        [
+            "COUNT(title)",
+            "COUNT(year)",
+            "COUNT(DISTINCT title)",
+            "APPROX_COUNT_DISTINCT(year)",
+            "COUNT(distinct)"
+        ]
+    );
+    // each of several fields points at itself, and a field alone at its call
+    assert_eq!(&query[parsed.aggregates[1].start..parsed.aggregates[1].end], "year");
+    assert_eq!(&query[parsed.aggregates[2].start..parsed.aggregates[2].end], "count( distinct title )");
+    let by = parsed.group_by.expect("a field to group by");
+    assert_eq!((by.field.as_str(), &query[by.start..by.end]), ("year", "year"));
+    assert_eq!(parsed.conditions.len(), 1);
+    assert!(ParsedScan::new("SCAN COUNT(*) FROM Movie").unwrap().group_by.is_none());
+}
+
 #[test]
 /// An aggregate's list that cannot be read says where, and an aggregate takes no LIMIT
 fn an_aggregate_list_that_cannot_be_read_says_where() {
     for (statement, says) in [
         ("SCAN COUNT(*) Movie", "FROM"),
-        ("SCAN COUNT(title) FROM Movie", "COUNT takes only *"),
+        ("SCAN COUNT(title, *) FROM Movie", "Expected a field or *"),
+        ("SCAN COUNT(DISTINCT title, year) FROM Movie", "takes one field"),
+        ("SCAN SUM(title, year) FROM Movie", "takes one field"),
+        ("SCAN APPROX_COUNT_DISTINCT(*) FROM Movie", "takes a field"),
+        ("SCAN COUNT(*) FROM Movie GROUP year", "Expected GROUP BY"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY ;", "Expected GROUP BY <field>"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year, title", "GROUP BY takes one field"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year LIMIT 4", "no LIMIT"),
+        ("SCAN Movie GROUP BY year", "GROUP BY groups aggregates"),
         ("SCAN SUM(*) FROM Movie", "SUM takes a field"),
         ("SCAN MEDIAN(x) FROM Movie", "is not COUNT"),
         ("SCAN SUM(x FROM Movie", "Expected )"),

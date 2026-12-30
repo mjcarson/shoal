@@ -22,7 +22,7 @@ use super::Tab;
 use crate::app::QueryResult;
 
 /// The most rows of text the query box will grow to before it starts scrolling
-const MAX_QUERY_ROWS: usize = 5;
+const MAX_QUERY_ROWS: usize = 10;
 
 /// Execute a query for shoalctl
 ///
@@ -182,8 +182,7 @@ impl Wrapper {
 
 /// Wrap a query to a width, tracking where the cursor ends up
 ///
-/// The query is a single logical line — enter submits rather than inserting a newline — so this
-/// is purely soft wrapping by display width.
+/// A line break in the query ends its row, and a line too long for a row is wrapped by display width.
 ///
 /// # Arguments
 ///
@@ -217,7 +216,13 @@ pub fn layout_query(query: &str, hint: &str, cursor: usize, width: u16) -> Query
         if index == cursor {
             position = Some(wrapper.position(index));
         }
-        wrapper.push(index, character, false);
+        match character {
+            // a line break ends its row and is drawn on neither, so the next row starts past it
+            '\n' => wrapper.wrap(index + 1),
+            // a tab is a byte and so is a space, which leaves every offset into the row as it was
+            '\t' => wrapper.push(index, ' ', false),
+            _ => wrapper.push(index, character, false),
+        }
     }
     // a cursor at the end of the query sits just past the last character
     let (cursor_row, cursor_col) = match position {

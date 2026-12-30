@@ -141,7 +141,7 @@ The cluster tab below is still here, and is the same model those commands wait o
 
 The tab bar, query bar, error box, and status bar are fixed chrome laid out by `App::render`;
 hypertile only tiles the content panes. The query bar is *not* one of those panes — it is sized
-to its query, one row of text until the query is long enough to wrap, and hypertile splits
+to its query, one row of text until the query has a second line or is long enough to wrap, and hypertile splits
 proportionally rather than to content. It sits directly under the tab bar so the completion menu
 has room to drop down under the cursor. The error box sits under the query bar and is sized to
 its message, which is **zero rows** whenever there is no error, so the layout on the ordinary
@@ -201,6 +201,7 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
+      history: 0                   # none of the queries run kept on disk
 ```
 
 | Setting | What it is |
@@ -210,6 +211,7 @@ shoalctl:
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -233,11 +235,13 @@ Caused by:
 ```
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
-no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), and the log it started
-with [`log::start`](code:shoalctl/src/log.rs::start), to `shoalctl::run_with`.
+no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
+with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
-~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is.
+~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
+since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries).
 
 ## What a tab is running
 
@@ -299,6 +303,119 @@ a query that hung. `Space l` opens the latest of it in a tab:
 
 A panic in a task is logged as it happens, as well as printed once the UI exits. `shoalctl/src/log.rs`
 
+## Editing a query
+
+Since 2026-12-23 the query box holds a query of several lines, moves and deletes by word, undoes an edit, and hands the query to the
+user's own editor:
+
+- **`Ctrl-g` opens the query in an editor**, `$VISUAL`, or else `$EDITOR`, or else `vi`
+  ([`Editor`](code:shoalctl/src/editor.rs::Editor)). It is run by a shell, so `code --wait` works, and one that does not wait hands the query
+  back unchanged. What it saves is put in the box as it exits, with the menu closed, and **is never run**: `Enter` is still the user's
+  to press. An editor that fails, as `:cq` has vim do, leaves the query as it was and says so under it.
+- **The query is in a file only its user can read**, in the temporary directory, for as long as the editor runs.
+- **shoalctl draws nothing while the editor runs.** What its tabs run goes on, and is shown after. A `Ctrl-c` there is the editor's alone.
+- **`Alt-Enter` or `Ctrl-j` starts a line, and `Enter` runs the query** wherever the cursor is. `Shift-Enter` is not bound, since most
+  terminals send it as `Enter`. SHQL reads a line break as it does a space. The box grows to ten rows, then scrolls with the cursor.
+- **`Up` and `Down` move between lines first**, and are [the history's](#the-query-history) from the first and the last. An open menu
+  takes them before either, so close it with `Esc` to move. `Home` and `End` go to the ends of the line.
+- **A paste keeps its line breaks**, and runs nothing.
+- **A word is letters, digits and `_`**, and what is between two is moved over, or deleted, with the word past it.
+- **`Ctrl-z` undoes and `Ctrl-y` does it again**, up to 200 steps for each tab
+  ([`Undo`](code:shoalctl/src/components/tab/undo.rs::Undo)). A word typed is one step. So is a paste, a suggestion taken, what an editor left,
+  clearing the box, and any run of steps through the history. Either forgets a previewed write, as any edit does.
+
+A cluster tab's line is one operation: it takes no line break and opens no editor. The other places text is typed, such as a cell or a
+search, have none of these keys.
+
+**What reads the terminal is stopped before the editor starts** ([`App::hand_over`](code:shoalctl/src/app.rs::App::hand_over)): it reads
+on a thread of its own, which would take the editor's keys. It was driven by hand on jove on 2026-12-23 in tmux, with vim, nano, no
+editor named and a script that was interrupted. It has not been driven outside tmux, nor with an editor that opens a window of its own.
+
+## The query history
+
+Since 2026-12-23 every query run is kept, for each inventory, with when it ran and how it ended
+([`History`](code:shoalctl/src/history.rs::History)). `Up` in an empty query box puts the last one in it, and `Ctrl-r` searches them:
+
+```text
+┌ History (1 found) ───────────────────────────────────────────────────────────┐
+│search: scnfilmdune                                                           │
+│SCAN Film WHERE title = 'Dune 7'                      just now  1+ rows       │
+│ran just now, stopped after 0.1s, 1 row                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **What is kept is what was run from the query box**, whether it was typed or [the sidebar](#the-schemas-sidebar) or
+  [a cell](#from-a-value-to-a-query) wrote it there. A statement that did not parse is not, nor is a write that was only previewed or
+  that a read-only session refused. A cluster tab's operations are not, nor is a write made in the grid or the form, which has no text.
+- **`Up` and `Down` are the history's when the box is empty, holds a query of it that was not edited, or has no menu open.** While a
+  query is typed under an open menu they are the menu's, as before. In a query of several lines they [move between them](#editing-a-query) first. `Down` past the newest puts back what the box held. Queries that
+  read the same are stepped over as one.
+- **`Ctrl-r` matches as the completion menu does**: the letters in order and not together, a lowercase one in either case, the best
+  match first and then the newest. No character is an operator, so a quote finds a quote. Each query is listed once, as it ran last.
+  `Enter` puts the one under the cursor in the query box and never runs it. `Esc` leaves the box as it was.
+- **A query is listed with its rows**, or with `failed`, `stopped`, or `not known` for a write that was no longer waited for and
+  for one whose session was killed. `40+ rows` is a scan that was left or cancelled before its end. The last line has the time it
+  took, which leaves out the time a scan waited for you, and why a failed one failed. A total's rows are those it counts.
+- **An inventory's is found by its cluster's name**, as [its settings](#settings) are, in
+  `~/.local/state/shoal/history/clusters/<name>.jsonl`. A node named by `--addr`, or by nothing, has its address's, under
+  `history/addresses/`.
+- **The file holds the values your writes held**, so it is readable by you alone. `history: 0` keeps nothing on disk for a
+  cluster, and the session's own queries are still stepped through and searched.
+- **The newest 10,000 are kept**, or as many as `history` says. The file is shortened as it is opened, so a long session may leave
+  it longer until the next.
+- **Two sessions of one cluster share its file and lose none of each other's queries.** Each sees the other's once it is
+  opened again.
+- **Keeping it never holds up the UI.** The file is written on a thread of its own, and one that cannot be read or written is
+  said in the search's title and in [the log](#the-log). `shoalctl::run`, which reads no config, keeps none past its exit.
+
+A key of a search over 10,000 queries took at most 3.3 ms, and opening their file 5.1 ms, in a release build on jove, one run each
+(`the_time_a_search_takes` in `shoalctl/tests/history.rs`).
+
+## Saved queries
+
+Since 2026-12-23 a query is saved under a name, to your own list or to the project's, and run from there
+([`Files`](code:shoalctl/src/saved.rs::Files)). `Ctrl-s` in the query box saves what it holds, and `Ctrl-o` lists every one, as
+`Space g` does outside the box:
+
+```text
+┌ Saved queries (3 found) ─────────────────────────────────────────────────────┐
+│search:                                                                       │
+│first five   SCAN Movie LIMIT 5                                        project│
+│by director  SCAN Movie WHERE director = 'Villeneuve'          broken  project│
+│drop one     DELETE FROM Movie WHERE id = 1                            project│
+│broken, and will not run: Unknown field 'director'. Valid fields are: ["title…│
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **`Enter` runs the one under the cursor**, in the tab that is open if nothing would be lost there and else in a new one, which has
+  the query's name. **A write is only previewed**, and takes a second `Enter`, as one typed does; a read-only session refuses it.
+  `Tab` puts the query in the box and runs nothing.
+- **One the schema can no longer be asked is `broken`**, with why on the last line, and `Enter` does not run it. It is judged by the
+  parse that the query box makes ([`Statement`](code:shoalctl/src/components/tab/statement.rs::Statement)), so what is broken is what the
+  box would refuse. `Tab` still puts it in the box, to be mended.
+- **The search is [the history's](#the-query-history)**, over the name and the query together.
+- **Your own are kept for each inventory**, as the history is, in `~/.local/state/shoal/queries/clusters/<name>.yml`, or under
+  `queries/addresses/` for a node named by its address. You alone may read them.
+- **The project's are in `queries.yml`, beside `inventory.yml`**: in the directory `--project` names, or else the current one. It is
+  one file for every cluster of the project, to be committed. `Tab` in the prompt switches to it. A directory with no `queries.yml`,
+  `inventory.yml` or `Cargo.toml` is not taken for a project, so nothing is saved there.
+- **Each entry is `name: query`**, and the file may be written by hand:
+
+  ```yaml
+  # what we look at first
+  dune: SCAN Movie WHERE title = 'Dune'
+  ```
+
+  Saving and deleting change that entry's lines alone, so comments and the order stay. A file laid out otherwise, as `{a: ..}` on one
+  line, is read, but is not changed: shoalctl says to edit it by hand. A name is one line of at most 120 bytes.
+- **What is lost is asked about first.** A name that is taken shows the query it has, and a second `Enter` replaces it. `Ctrl-d`
+  deletes on its second press. Neither touches an entry that somebody changed since you were shown it.
+- **A query that does not parse is not saved**, and the box says why. A read-only session may save, since nothing is sent to the
+  cluster.
+- **The files are read each time the list is opened**, so what a `git pull` brought is there. They are read and written off the UI's
+  loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
+- `shoalctl::run`, which reads no config, has no saved queries.
+
 ## A session that may not write
 
 Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
@@ -335,7 +452,9 @@ the only file that names a key.
 
 **The context is where the key is pressed**, and several may hold at once, the innermost asked first:
 
-- in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- while the queries run are searched: `history_search` alone;
+- while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
@@ -377,6 +496,7 @@ Outside the query box:
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+| `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 ~~`Space l`~~ `Space L` moves the level since ShoalCtlImprovements was put onto ScanSupport (2026-12-30), as `Space l` goes
@@ -393,6 +513,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `Ctrl-f` / `PageDown` | `PageDown` | Down a screen |
 | `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
+| `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
 | `g g` | `Ctrl-Home` | To the first row held |
@@ -421,6 +542,7 @@ And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of
 | --- | --- | --- |
 | `f f` | `Space f f` | Scan for the rows with this value of a filter field |
 | `f c` | `Space f c` | Count the rows with this value of a filter field |
+| `f h` | `Space f h` | Count the table's rows by this field's values, as [a histogram](#a-columns-histogram) |
 | `f p` | `Space f p` | Read the partition with this key |
 | `f n` | `Space f n` | Read the partition's rows after this one |
 | `f o` | `Space f o` | Read on from this row in its table's declared order |
@@ -461,9 +583,21 @@ In the query box, in both presets:
 | Key | Action |
 | --- | --- |
 | `Enter` | Run the query, or preview a write or a cluster tab's operation, then send it |
-| `Left` / `Right` / `Home` / `End` | Move in the query |
+| `Alt-Enter` / `Ctrl-j` | [Start a new line](#editing-a-query) |
+| `Ctrl-g` | [Edit the query in your own editor](#editing-a-query) |
+| `Left` / `Right` | Move in the query |
+| `Home` / `End` | To the start or the end of the line |
+| `Ctrl-Left` / `Alt-Left` / `Alt-b` | To the start of the word before |
+| `Ctrl-Right` / `Alt-Right` / `Alt-f` | To the end of the word after |
 | `Backspace` / `Delete` | Delete the character before or at the cursor |
+| `Ctrl-w` / `Alt-Backspace` / `Ctrl-Backspace` | Delete back to the start of a word |
+| `Alt-d` / `Alt-Delete` / `Ctrl-Delete` | Delete to the end of a word |
+| `Ctrl-z` / `Ctrl-y` | Undo the last edit, or do it again |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Up` / `Down` | The line above or below, then the [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
+| `Ctrl-r` | [Search the queries run](#the-query-history) |
+| `Ctrl-o` | List [the saved queries](#saved-queries) |
+| `Ctrl-s` | [Save the query](#saved-queries) under a name |
 | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed write or operation, or else leave the query box |
 
@@ -476,9 +610,42 @@ And while the completion menu is open:
 | `Enter` | Accept the selected suggestion |
 | `Esc` / `Ctrl-c` | Close the menu |
 
+Over an empty box `Up` is [the history's](#the-query-history), and so is `Down` once a query of it is shown.
+
+While the queries run are searched:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` / `Ctrl-r` | Next query found |
+| `Up` / `Ctrl-p` | Previous query found |
+| `Enter` | Put it in the query box, to be read and run from there |
+| `Esc` / `Ctrl-c` | Close the search |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the saved queries are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next query found |
+| `Up` / `Ctrl-p` | Previous query found |
+| `Enter` | Run it, or preview it if it is a write |
+| `Tab` | Put it in the query box |
+| `Ctrl-d` | Delete it, the second time in a row |
+| `Esc` / `Ctrl-c` | Close the list |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While a query is given its name:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Save it, the second time in a row if the name is taken |
+| `Tab` | Switch between your own queries and the project's |
+| `Esc` / `Ctrl-c` | Save nothing |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
 leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
-alone: `Ctrl-j` types no `j`, and moves nothing.
+alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ `Ctrl-k` types no `k`, and moves nothing. `Ctrl-j` starts a line.
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -1008,7 +1175,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
   after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
   line, and in its cell while the pane is up.
-- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells.
+- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells. The pane, the expanded rows and
+  [the histogram](#a-columns-histogram) are one choice, so one at most is up.
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
 
@@ -1070,6 +1238,38 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 
 The figures above are of one shard of a debug build on jove, over 1,500,000 small rows. They show the display and measure nothing.
 
+### A count by group
+
+A `SCAN` with a `GROUP BY` ([F191](../features/grouped-aggregates.md)) draws a group a row, its value first and the largest group at
+the top, and reads its table to the end by itself as any aggregate does
+([`run_groups`](code:shoalctl/src/components/tab.rs::run_groups)):
+
+```text
+┌Results (reading the table... ⠴ 0.5s)────────────────
+│# │ status   │ COUNT(*) │         AVG(score)
+│1 │ NULL     │    18570 │ 4.9731663974151745
+│2 │ Released │    18317 │  4.980608178195146
+│3 │ Rumored  │     6003 │  5.034649341995666
+│4 │ NULL     │     4793 │  4.426246609639057
+│running total, 4 groups
+│11% · 47,683 rows · 1 page · 112,148 rows/s · 0.4s · this node ×1
+```
+
+The first row's status is the text `NULL`, and the last's is no value, drawn faint. It was driven by hand on jove on 2026-12-23, over 400,000
+rows on a standalone node of a debug build: by a field of four values, by one with a value a row, cancelled, and with both
+distinct counts. The figures measure nothing.
+
+- **While it runs the 1,000 largest groups so far are drawn**, and the line under them says how many there are: `running total, the
+  largest 1,000 of 45,466 groups`. Every group is drawn once the total is final, however many there are.
+- **It is drawn at most ten times a second**, and less often as its groups grow, since finding the largest goes over them all.
+- **The cursor stays on its row's number**, not on its group: a group may move up as its count grows.
+- **The rows of no value are a group too**, drawn `NULL` as a null is. A text that reads `NULL` is drawn as text.
+- **`Ctrl-c` keeps the groups drawn last**, said to be partial, and so does a page that is refused.
+- **`COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`** with no `GROUP BY` draw one row, as a total does. An estimate is
+  drawn `~1234`.
+- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. No key writes a
+  `GROUP BY` yet ([todos](../appendix/todos.md#a-shoalctl-key-that-groups-by-a-column)).
+
 ### A selected column's summary
 
 Since 2026-12-23 a selection of more than the cell under the cursor is summed in the status bar, as a spreadsheet sums one
@@ -1093,6 +1293,45 @@ Since 2026-12-23 a selection of more than the cell under the cursor is summed in
 - **A frame costs nothing for it** while the selection and its rows are as they were
   ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
   0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
+### A column's histogram
+
+Since 2026-12-23 `H` (`Space h`) draws how often each value of the cursor's column is held, in a pane beside the rows
+([`Histogram`](code:shoalctl/src/components/tab/histogram.rs::Histogram)). It follows the cursor to another column, and `H` or `Esc` puts it away.
+
+```text
+┌Histogram of runtime───────────────────────────────┐
+│60 – 69   ████▋                             25 2.5%│
+│70 – 79   ████████▌                         46 4.6%│
+│80 – 89   █████████████▌                    73 7.3%│
+│90 – 99   █████████████████████▍          115 11.5%│
+│100 – 109 ██████████████████████████▋     143 14.3%│
+│110 – 119 ██████████████████████████████  161 16.1%│
+│120 – 129 █████████████████████████████▎  157 15.7%│
+│130 – 139 █████████████████████▉          118 11.8%│
+│140 – 149 ██████████████▉                   80 8.0%│
+│150 – 159 ██████████▌                       57 5.7%│
+│160 – 169 ████▎                             23 2.3%│
+│170 – 179 ▎                                  2 0.2%│
+│                                                   │
+│runtime, all 1,000 rows loaded, more to read       │
+└───────────────────────────────────────────────────┘
+```
+
+- **Numbers are put in at most 20 buckets**, of the narrowest width that is 1, 2 or 5 times a power of ten. A whole number's
+  bucket is drawn by its first and last (`90 – 99`), or as the number alone where each has its own. A float's ends short of the
+  next (`0.5 to <1.0`). A bucket nothing is in is drawn too. A NaN and an infinity have bars of their own.
+- **Anything else is drawn by its 20 most common values**, ties by their text, and the others are counted on one line.
+- **Every row is counted once.** The nulls and the other values have a count and a share but no bar, so the bars are measured by the
+  longest among themselves. A bar of any row at all is a mark.
+- **It is of the rows loaded, and says so** as [a summary](#a-selected-columns-summary) does: every row held, or those of a selection of
+  more than the cell under the cursor. An edit counts once it is applied, and a deleted row no longer does.
+- **A whole table's is that of its groups.** `f h` runs `SCAN COUNT(*) FROM t GROUP BY f` and draws it so, and `H` draws any
+  [count by group](#a-count-by-group), whichever column the cursor is in. Each group weighs what its `COUNT(*)` says, and a statement
+  without one is asked to name it. While it runs the smallest groups past 1,000 are counted together as not drawn yet.
+- **A frame costs nothing for it** while the rows, the selection and the column are as they were
+  ([`Grid::histogram`](code:shoalctl/src/components/tab/grid.rs::Grid::histogram)). Folding a column of 10,000 rows took
+  0.20 to 0.65 ms by its type (the median of 201, a release build on jove, 2026-12-23).
 
 ### The schema's sidebar
 
@@ -1174,6 +1413,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | --- | --- | --- |
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
 | `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
+| `f h` | any field that [can be grouped by](../features/grouped-aggregates.md) | `SCAN COUNT(*) FROM Credit GROUP BY job` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
 | `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
@@ -1184,6 +1424,9 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
   edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
   [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
   [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
+- **`f h` names no value**, so it is asked of a field whatever its role and whatever the cell holds. Its tab opens with
+  [the histogram](#a-columns-histogram) up beside the groups, over the whole table: a `WHERE` of the statement the row came from
+  is not carried over. A list, a map or an enum of the schema's own is refused by name.
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
 - **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
@@ -1375,7 +1618,8 @@ Since 2026-12-23 `U` (`Ctrl-u` in the plain preset) over a bucket's tree uploads
 
 **A file dropped on the terminal uploads too.** A terminal pastes a dropped file's path, and a paste over the tree previews
 it: one path or several, quoted or escaped as a shell would, or as `file://` URLs. If one of them names nothing, none is
-uploaded. A paste where text is typed, such as the query box, is typed there with its line breaks as spaces, and never runs anything.
+uploaded. A paste where text is typed, such as the query box, is typed there ~~with its line breaks as spaces~~, and never runs anything. Its line breaks are spaces, but for the query box, which
+[keeps them](#editing-a-query) since 2026-12-23.
 
 - **A directory keeps its name and its paths** under the directory shown. Links in it, and what is no file, are left out and counted.
 - **A path too long for a bucket refuses the whole upload** before anything is sent, and so does a name that is not UTF-8.
@@ -1513,9 +1757,9 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
+~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1562,6 +1806,8 @@ rows.
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
   it does.
+- [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars
+  are linear, with no logarithmic scale for a column whose values are mostly in one bucket.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

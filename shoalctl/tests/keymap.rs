@@ -295,6 +295,18 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::QueryBox, Home, none, Action::CursorStart),
         (Context::QueryBox, End, none, Action::CursorEnd),
         (Context::QueryBox, Enter, none, Action::RunQuery),
+        (Context::QueryBox, Enter, alt, Action::NewLine),
+        (Context::QueryBox, Char('j'), control, Action::NewLine),
+        (Context::QueryBox, Left, control, Action::WordLeft),
+        (Context::QueryBox, Char('b'), alt, Action::WordLeft),
+        (Context::QueryBox, Right, control, Action::WordRight),
+        (Context::QueryBox, Char('f'), alt, Action::WordRight),
+        (Context::QueryBox, Char('w'), control, Action::DeleteWordBefore),
+        (Context::QueryBox, Backspace, alt, Action::DeleteWordBefore),
+        (Context::QueryBox, Char('d'), alt, Action::DeleteWordAt),
+        (Context::QueryBox, Char('z'), control, Action::UndoQuery),
+        (Context::QueryBox, Char('y'), control, Action::RedoQuery),
+        (Context::QueryBox, Char('g'), control, Action::EditQuery),
         // a previewed write's, sent or forgotten
         (Context::Preview, Enter, none, Action::SendPreviewed),
         (Context::Preview, Esc, none, Action::ForgetPreview),
@@ -361,6 +373,7 @@ fn every_key_handled_today_reaches_its_action() {
         // a row's shown whole, beside the cells or in their place
         (Context::Grid, Char('r'), none, Action::ToggleDetail),
         (Context::Grid, Char('R'), KeyModifiers::SHIFT, Action::ToggleExpanded),
+        (Context::Grid, Char('H'), KeyModifiers::SHIFT, Action::ToggleHistogram),
         (Context::Grid, Char('J'), KeyModifiers::SHIFT, Action::DetailDown),
         (Context::Grid, Char('K'), KeyModifiers::SHIFT, Action::DetailUp),
         // anywhere outside the query box
@@ -425,7 +438,7 @@ fn every_key_handled_today_reaches_its_action() {
         Resolved::Typed('@')
     );
     assert_eq!(
-        means(&keymap, Context::QueryBox, Char('j'), control),
+        means(&keymap, Context::QueryBox, Char('k'), control),
         Resolved::Unbound
     );
 }
@@ -859,6 +872,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
                     "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
+                    "List the saved queries" => app.contexts() == [Context::Saved],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }
@@ -880,6 +894,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             == Shape::Cell
                     }
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
+                    "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,
                     "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),

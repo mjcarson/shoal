@@ -437,6 +437,28 @@ fn an_aggregate_draws_into_the_grid() {
     assert_eq!(buffer[(column, 2)].fg, Color::DarkGray);
 }
 
+/// A total by group is a group a row, its value drawn as its field is: a text that reads `NULL` as the text it is, and
+/// the rows of no value as a null; and an estimate says it is one
+#[test]
+fn a_total_by_group_draws_into_the_grid() {
+    let mut state = TabState::<GridDbClient>::default();
+    let statement = "SCAN COUNT(*), APPROX_COUNT_DISTINCT(id) FROM Film GROUP BY title";
+    let scan = <GridDbClient as QuerySupport>::parse_scan(statement).expect("the scan binds");
+    state.tabs[0].open_scan(&scan);
+    let row = |cells: [&str; 3]| cells.map(str::to_owned).to_vec();
+    let rows = vec![row(["\"NULL\"", "12", "~9"]), row(["None", "3", "~3"])];
+    state.tabs[0].show_folded(rows, Some(5), 20, false);
+    // the cursor is moved off the group's value, whose colour is then its own
+    press(&mut state, "l");
+    let buffer = draw(&mut state, (70, 7));
+    let drawn = lines(&buffer);
+    assert_eq!(drawn[1], "# │ title │ COUNT(*) │ APPROX_COUNT_DISTINCT(id)");
+    assert_eq!(drawn[2], format!("1 │ NULL  │       12 │ {:>25}", "~9"));
+    assert_eq!(drawn[3], format!("2 │ NULL  │        3 │ {:>25}", "~3"));
+    assert_eq!(drawn[4], "running total, the largest 2 of 5 groups");
+    assert_eq!((buffer[(5, 2)].fg, buffer[(5, 3)].fg), (Color::White, Color::DarkGray));
+}
+
 /// A limited listing's objects are drawn a row each, a path that reads as a null or a number drawn as the path it is
 #[test]
 fn a_listing_draws_into_the_grid() {
