@@ -4296,6 +4296,30 @@ Left out of [F193](../features/hot-partitions.md) (2026-12-25), none of it asked
 - **Rows and records.** A partition's rows, and the records its chain is of, are in the map beside its bytes, and no column says them.
 - **A key for its rows.** A watched `SHOW` matches whole rows, since a grid's key is also what an edit names.
 
+## What shoalctl's screen leaves unsaid
+
+Found by the user on 2026-12-30, editing the tmdb cluster's rows for the first time, and planned as `ctl-intuitive` in
+reef's filesystem plan. Each piece works and is in [the book](../operations/shoalctl.md#editing-a-cell); what is missing is
+the screen saying so where it is needed:
+
+- **Nothing on the screen says `w` previews the staged edits.** With a cell staged, the rule over the status bar still
+  names `i edit · v select · y copy · m menu · r whole row · s sort · space q query`
+  ([`Context::hints`](code:shoalctl/src/keymap.rs::Context::hints)), and the line under the rows says nothing of them, so
+  `w` is found in `?`, the palette or the book. Once edits are staged the rule should lead with the keys that preview and
+  undo them, and the line under the rows count them.
+- **A column that can be edited looks like every other.** Each header is drawn in `header`, so the cells that take `i`
+  are found by pressing it: a locked cell says why only then, and `i edit` leaving the rule over it is easy to miss. Each
+  header should say its column's role, an update field's as the one that can be edited, in a way `NO_COLOR` keeps.
+- **The mode's name never changes colour in a session that can write.**
+  [`StatusBar::badge`](code:shoalctl/src/components/status_bar.rs::StatusBar::badge) puts the writes accent behind
+  `NORMAL` and `INSERT` alike, over `normal_mode` and `insert_mode`, and most sessions can write. Helix, with
+  `color-modes` on, draws each mode's name in a colour of its own, a selection's too. The badge should take its mode's
+  colour in every session, with a mode for a selection, while the rule over the status bar and the results' border keep
+  the accent ([a session that may not write](../operations/shoalctl.md#a-session-that-may-not-write)).
+
+A pass over the rest is planned beside them: a newcomer's tasks walked on the tmdb cluster with only what the screen says,
+each gap it finds filed here and in the plan.
+
 ## A shoalctl key that groups by a column
 
 A key on a grid's cell that writes `SCAN COUNT(*) FROM <table> GROUP BY <the cursor's field>` and runs it, as

@@ -4059,6 +4059,32 @@ strand a member (item 573).
 **Fix direction:** take `auto_remove_after: never` in an inventory and render `auto_remove_after: null`; a unit row in
 `render.rs` beside the `2m` one, and the wizard's field offering it.
 
+### 575. The tmdb load took 2.8 times as long at `9aa77721` as at `69ab94c3`
+
+`examples/tmdb_dataset/src/load.rs` (`tmdb-dataset-loader load`); the tmdb cluster's bootstraps of 2026-12-25 and 2026-12-30
+
+**Unknown until measured: one load on each build, nothing held alike.** The whole csv's 3,382,336 rows were written in
+82.1 s (41,212 rows a second) on the tmdb cluster bootstrapped at `69ab94c3` on 2026-12-25, wire 29, and in 226.5 s
+(14,934 rows a second) on the one bootstrapped at `9aa77721` on 2026-12-30, wire 39, after
+[item 508](#508-a-lab-hold-of-a-clusters-node-past-its-grace-removes-the-member-for-good)'s hold had stranded the first.
+Both were loaded from europa onto europa, titan and hyperion after their bootstrap, with the same inventory but for the
+second's `auto_remove_after: 720h`. The second was slow throughout, 13,500 to 18,000 rows a second over its last 40 s, not
+only while leads settled, and it retried fewer queries: 98, every one `NotLeader`, against 4,065 (2,508 unknown, 544 shed,
+1,013 not leader). Both read back the 10,073 movies they sampled, and the second's `verify` found none missing or
+different.
+
+What else differed was not recorded: europa's `/` was at 94% on 2026-12-30, and neither run noted what else its hosts
+ran. The same rows once loaded in 42.7 s, at `37abceb`
+([F80](../features/object-wire.md#the-tmdb-cluster-with-its-bucket-bound-d8)), so 82 s may already have been slower than
+the cluster once was.
+
+**Measure direction:** an A/B of the load ([before and after on the lab](../performance/benchmarking.md#before-and-after-on-the-lab)),
+each side's nodes and loader built at its commit with znver1, on a side cluster of the same three hosts with the tmdb node
+stopped and the `performance` governor, each side bootstrapped afresh and loaded at least three times, the sides
+alternating. If the sides' intervals are disjoint, a `git bisect` of `69ab94c3..9aa77721` by the same load names the
+commit, and what it names is fixed here or filed as an O number. If they overlap, the 2026-12-30 load was its hosts', and
+this item goes to the resolved page with the figures.
+
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 
 `shoal-loadgen/src/compare.rs`, `facts`
