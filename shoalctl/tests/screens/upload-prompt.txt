@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]│[Magenta]LIST[White] Posters [DarkGray]│
 [DarkGray]└─┘
 [Magenta]┌Results─┐
 [Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]│
@@ -40,5 +40,5 @@
 [Yellow]│[DarkGray]an object there is skipped if it is the same and refused if not, ctrl-r replaces it[] [Yellow]│
 [Yellow]│[DarkGray]a file or a directory; enter previews, esc closes[] [Yellow]│
 [Yellow]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] preview · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

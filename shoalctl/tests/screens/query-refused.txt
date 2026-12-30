@@ -2,11 +2,12 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SELECT * FROM Film [Cyan]│
-[Cyan]│[White]WHERE [Red UNDERLINED]titel[White] = 'Heat' [Cyan]│
-[Cyan]└─┘
+[Cyan]│[Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] Film [Cyan]│
+[Cyan]│[Magenta]WHERE[White] [Red UNDERLINED]titel[White] [DarkGray]=[White] [LightBlue]'Heat'[White] [Cyan]│
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · [Yellow]needs id[DarkGray] · partition [Yellow]id[DarkGray] u# · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Red]┌[Red BOLD] Error [Red]─┐
 [Red]│Unknown field 'titel'. Valid fields are: ["id", "title"] │
+[Red]│[White]tab: SELECT * FROM Film WHERE title = 'Heat'[Red] │
 [Red]└─┘
 [Magenta]┌Results (stale)─┐
 [Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
@@ -34,7 +35,6 @@
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
-[Magenta]│[] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] run · [Yellow]ctrl-space[DarkGray] complete · [Yellow]ctrl-r[DarkGray] history · [Yellow]ctrl-o[DarkGray] saved · [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

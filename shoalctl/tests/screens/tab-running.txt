@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ↻ ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SCAN Book LIMIT # [Cyan]│
-[Cyan]└─┘
+[Cyan]│[Magenta]SCAN[White] Book [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
+[Cyan]└ [Cyan BOLD]Book[DarkGray] · filter [Green]title[DarkGray] String, [Green]note[DarkGray] String?[Cyan] ─┘
 [Magenta]┌Results (scanning Book... ↻ #t)─┐
 [Magenta]│[White]scanning Book... [Magenta]│
 [Magenta]│[White] [Magenta]│
@@ -36,5 +36,5 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] run · [Yellow]ctrl-space[DarkGray] complete · [Yellow]ctrl-r[DarkGray] history · [Yellow]ctrl-o[DarkGray] saved · [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

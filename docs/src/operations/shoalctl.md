@@ -264,6 +264,7 @@ pub enum AppEvent<S: QuerySupport> {
     ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
     SessionsRead { sent: Uuid, read: Result<resume::Read, String> },
     SessionClaimed { claimed: Result<resume::Claimed, String> },
+    TypingPaused { tab_id: Uuid },
 }
 ```
 
@@ -273,7 +274,8 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. `TypingPaused` is sent
+once after the keys of a query box stop, to [judge what was typed](#a-mistake-marked-as-it-is-typed). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, ~~giving a tiling layout with multiple independent
@@ -438,7 +440,9 @@ With `theme: prod` in the entry of `inventories` for a cluster, that cluster alo
 | `marked`, `directory`, `characters` | A marked object, a directory of a bucket, and the characters beside an object's bytes |
 | `bar` | The bars of a histogram |
 | `json_key`, `json_text`, `json_number`, `json_literal` | The parts of a JSON object's preview |
-| `partition_key`, `sort_key`, `filter` | Nothing yet |
+| `partition_key`, `sort_key`, `filter` | ~~Nothing yet~~ A field by its role, [in the query](#the-query-in-colour) and in [the line under it](#what-a-query-may-say) |
+| `keyword`, `value`, `punctuation` | The words of SHQL in a query, its literals, and its operators, brackets and separators |
+| `unknown` | A word in a query where a field is to be named, that the table has no field of |
 
 ## What a tab is running
 
@@ -794,6 +798,7 @@ the only file that names a key.
 - while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
 - while [the themes](#themes) are listed: `themes` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
+- while [every key is listed](#the-keys-that-work-where-the-cursor-is): `keys` alone, over any of these;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
@@ -807,8 +812,43 @@ the only file that names a key.
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
-could come next and what each does, drawn from the keymap, with the completion menu's under them. It waits as long as it
+could come next and what each does, drawn from the keymap~~, with the completion menu's under them~~. It waits as long as it
 has to. `Esc` gives up on it, and a key that finishes no binding is dropped and does nothing.
+
+### The keys that work where the cursor is
+
+Since 2026-12-24 three things say which keys work, and each is drawn from the keymap, so a key you rebind is said as you bound it:
+
+```text
+─ i edit · v select · y copy · m menu · r whole row · s sort · space q query · ? keys ──────────────
+ NORMAL                                                  127.0.0.1:12000 as admin  TLS  wire 29
+```
+
+- **The rule over the status bar names the few that matter where the cursor is** ([`Context::hints`](code:shoalctl/src/keymap.rs::Context::hints),
+  [`App::hints`](code:shoalctl/src/app.rs::App::hints)). They are the innermost context's: the query box's, its open completion menu's, a preview's,
+  the rows', a bucket's, the sidebar's, a list's that is open. A key another context takes there is not named, nor one that would do nothing, such as
+  `i` on a cell that is locked or in a session that is read-only. In a narrow terminal whole hints are left out from the end, the one that lists
+  every key last.
+- **`Space`, or any key that begins a longer binding, lists every action a next key comes to**, and no other. ~~The completion menu's
+  keys were under them, and did nothing there.~~ Where a line each is taller than the terminal they are in columns, a long description cut. Where
+  there is still no room, the last line says how many are left out: they were cut off unsaid before.
+- **`?` lists every key of every context**, those of where the cursor is first ([`KeyList`](code:shoalctl/src/components/tab/key_list.rs::KeyList)).
+  A key that does nothing from there is muted. Typing searches what an action does, its name in the [config](#settings), its keys and its context.
+
+**`F1` opens that list too, and does where `?` is typed as text**: in the query box, the sidebar, a form, a path, and over any list that is open, which is
+as it was once this is closed. Some terminals keep `F1` for a help of their own. Bind `show_keys` to another key there, or choose it from [the palette](#the-palette).
+In [the stats tab](#the-stats-tab) `?` explains the figures, as it does in `shoaladm stats`, and `F1` lists the keys.
+
+While every key is listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n`, `Up` / `Ctrl-p`, the wheel | Scroll |
+| `PageDown` / `PageUp` | Scroll a screen |
+| `Esc` / `Ctrl-c` / `F1`, a click | Close it |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete in what is searched for, as in the query box |
+
+### The presets
 
 There are two presets, and **vim is the one a UI starts with**. ~~`shoalctl` reads no keys from its config yet, so only a
 program that builds its own [`App`] can choose the other or change a key.~~ Since 2026-12-22 the config's
@@ -844,6 +884,7 @@ Outside the query box:
 | `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
 | `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
+| `?` / `F1` | `?` / `F1` | List [every key](#the-keys-that-work-where-the-cursor-is). `F1` does in the query box and whatever else is typed in too |
 | `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
@@ -950,6 +991,7 @@ In the query box, in both presets:
 | `Alt-d` / `Alt-Delete` / `Ctrl-Delete` | Delete to the end of a word |
 | `Ctrl-z` / `Ctrl-y` | Undo the last edit, or do it again |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Tab` | Put [the fix an error offers](#the-fix-an-error-offers) in the query. It does nothing where none is offered |
 | `Up` / `Down` | The line above or below, then the [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-o` | List [the saved queries](#saved-queries) |
@@ -1048,9 +1090,10 @@ a line, and `Ctrl-k` opens [the palette](#the-palette).
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
-nothing on offer, so the first `Enter` submits. Type a trailing space and the menu comes back
+nothing on offer, so the first `Enter` submits. ~~Type a trailing space and the menu comes back
 with `AND`/`OR`/`LIMIT`/`;` — there, `Esc` then `Enter` runs it, or accept `;` and press `Enter`,
-since a terminated query has nothing left to suggest.
+since a terminated query has nothing left to suggest.~~ Since 2026-12-25 a trailing space keeps the menu shut too, since [the
+statement runs as it stands](#autocompletion): `Enter` runs it, and `Ctrl-Space` offers `AND`, `OR`, `LIMIT` and `;`.
 
 ~~Mouse clicks are captured and routed to panes (`app.rs:472`).~~ The mouse does what the next section says.
 
@@ -1223,7 +1266,7 @@ over the last figures, and one unanswered for ten seconds is said to be and wait
 **It is titled** by the inventory's name for the cluster, and by the address where `--addr` opened it. A member with no hostname is
 called what the inventory called it, or by its id where there is none.
 
-**Its keys are `shoaladm stats`' own** in both presets, while the tab has the keys. They are the keymap's `stats` context, so
+**Its keys are `shoaladm stats`' own** in both presets but for `F1`, while the tab has the keys. They are the keymap's `stats` context, so
 [settings](#settings) change them, and the foot and the help page name them as they are bound:
 
 | Key | Action |
@@ -1234,7 +1277,7 @@ called what the inventory called it, or by its id where there is none.
 | `Space f` | The selected chart on its own, and every one again |
 | `[` `-` / `]` `+` `=` | A shorter or a longer window: 1, 5, 15 or 30 minutes |
 | `p` | Freeze the picture, or let it move |
-| `?` / `F1` | Explain the view and every figure |
+| `?` ~~/ `F1`~~ | Explain the view and every figure. `F1` [lists every key](#the-keys-that-work-where-the-cursor-is) here since 2026-12-24, as it does in every tab |
 | `PageUp` / `PageDown`, `Home` / `End`, the wheel | Scroll that page. The wheel selects a chart where it is closed |
 | `Esc` | Close that page, or the chart on its own |
 
@@ -1255,16 +1298,21 @@ when there is no room. Matching is fuzzy and smart-cased, so `mov` finds `Movie`
 suggestion is also shown dimmed after the cursor.
 
 Unlike helix there is no trigger length: the menu opens wherever the grammar knows what could
-come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `INSERT`, `UPDATE` and `DELETE` under it.
+come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE` under it.
 That works because every position that allows something *unbounded* — the count after `LIMIT`,
-the value of a numeric field, the body of a string — offers nothing, so an empty list is the
-only gate the menu needs.
+the value of a numeric field, the body of a string — offers nothing, so an empty list ~~is the
+only gate the menu needs~~ keeps it shut.
+
+**A statement that runs as it stands keeps the menu shut too, so `Enter` runs it** (since 2026-12-25, for every statement, `SELECT` included). An open menu
+takes `Enter`, and after `SCAN Movie ` there is always a `WHERE` to offer. `Ctrl-Space` opens the menu there all the same, and so does the first letter of
+another clause. A `SELECT` that still lacks its key does not run, so `AND` is offered as before. [`Completions::whole`](code:shoal-proto/src/shared/queries/parser/complete.rs::Completions)
+says which it is, from the parser and the binder themselves.
 
 What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -1277,12 +1325,81 @@ What is offered depends on where the cursor sits in the grammar:
 | In an `INSERT`'s list of fields | Every column not yet named, those it needs first |
 | After `SET` | The table's update fields not yet named, and nothing else |
 | In a write's `WHERE` | The key's fields not yet named, and `AND` only while one is left |
-| After a whole write | `IF`, and `AND` after a condition, only once a letter of it is typed, so `Enter` runs the statement |
+| After a whole write | `IF`, and `AND` after a condition, once a letter of it is typed or by `Ctrl-Space`, so `Enter` runs the statement |
 | In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
 | At a list or map field's value, in a write | `[` or `{` |
+| After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
+| Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
+| Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
+| After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
+| After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
+| In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
+| After `GROUP BY` | The fields that can be a key |
+| After `UNDER` | The table's placement fields not yet named, then `FROM`, `TO`, `ROWS` and `LIMIT` |
+| After `FROM` and `TO` of an ordered scan | Its order fields not yet named |
+| After `LIST` | The schema's buckets and no table, then `LIMIT` |
+
+Which fields can be a key, and which tables an aggregate fits, is asked of the binder with a short statement of its own, so the menu cannot drift from it. What
+follows `EXPLAIN`, `WATCH` or `SOURCE` is not completed.
 
 Only fields that can appear in a `WHERE` clause are offered. A field marked `#[shoal(update)]`
 and nothing else has no role, so the parser rejects it — and the menu never suggests it.
+
+### What a query may say
+
+Since 2026-12-24 the query box's bottom rule names the statement's table, what the statement still needs, and the fields it may name by role with
+their types:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE title = 'Heat'                                     │
+└ Movie · needs id · partition id u64 · filter title String ──────────────────┘
+```
+
+It follows the query as it is typed and asks the server nothing: it is [`schema_hint`](code:shoal-proto/src/shared/queries/parser/hint.rs::schema_hint)'s,
+from the client's own schema. It takes no row, so nothing moves as it comes and goes. An open completion menu covers the part of it that is under the menu, which
+is why what is needed comes first.
+
+| Statement | What it needs | The fields named |
+| --- | --- | --- |
+| `SELECT` | Every partition field, and the rest of a composite sort key once part of it is named | Partition, sort and filter fields |
+| `SCAN` | Nothing | Filter fields, and aggregate fields where it asks for aggregates |
+| `SCAN .. UNDER` | Every placement field, and the rest of the order's once a bound names part of them | Placement and order fields |
+| `INSERT` | Every column that is not optional | Every column, those it cannot do without first |
+| `UPDATE` | A field to `SET`, and the whole key | The key's, those `SET` may set, then the others its `IF` may name, after `if` |
+| `DELETE` | The whole key | The key's, then those its `IF` may name |
+
+- **A field is needed until it has a value**, not only a name. A partition key given a range is still needed, since a partition is found by its exact key.
+- **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
+- Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
+- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
+
+### The query in colour
+
+Since 2026-12-25 each word of a query is drawn as what it is, and each field in its role's colour, so a `WHERE` that names no partition key looks it:
+
+| Part | Theme role | In `dark` |
+| --- | --- | --- |
+| A word of SHQL, or an aggregate's name | `keyword` | Magenta |
+| A string, a number, `true`, `false` or `null` | `value` | Light blue |
+| An operator, a bracket, a separator, `*` | `punctuation` | Dark grey |
+| A field of the partition key, or one that places a declared order | `partition_key` | Yellow |
+| A field of the sort key, or one that orders a declared order | `sort_key` | Cyan |
+| A filter field | `filter` | Green |
+| A word where a field is expected that the table has no field of | `unknown` | Red |
+| A table, a projection, a bucket, and a field of no such role | `text` | White |
+
+What a word is is [`paint`](code:shoal-proto/src/shared/queries/parser/paint.rs::paint)'s to say, by where [completion](#autocompletion)'s walk of the
+grammar has got to, from the client's own schema and with nothing sent. [`painted`](code:shoalctl/src/components/tab/highlight.rs::painted) gives each its role of the [theme](#themes).
+
+- **A field has the role that statement names it by**, as in the line under the query. `SCAN Movie WHERE id = 1` draws `id` as plain text, since a scan finds no row by its key.
+- **A field half typed is plain** while the cursor is at its end and it begins a field's name, and unknown once the cursor leaves it.
+- A word is what its place makes it, so a field named `count` is a field.
+- Past a mistake the grammar says nothing, so only keywords, values and the table's own fields are told apart there. No field is unknown of a table there is none of.
+- What [an error](#how-an-error-is-shown) or [a mistake](#a-mistake-marked-as-it-is-typed) points at is red and underlined over its colour.
+- The statement of an `EXPLAIN` or a `WATCH` is coloured too. Of a `SET`, a `SOURCE` and an `IMPORT` only the first word is, and nothing of the cluster tab's line.
+- With no colour to draw in, keywords are bold.
 
 ## Writing queries
 
@@ -1475,6 +1592,8 @@ It is one query of the [history](#the-query-history), and may be [saved](#saved-
 
 ### Five rules that catch people out
 
+The line under the query says [what it still needs](#what-a-query-may-say) before it is run.
+
 **The name after `FROM` is the Rust struct name.** It is `Movie`, not the `movies` field on the
 schema struct and not a snake_cased table name. Keywords are case-insensitive but this
 identifier is not, so `from movie` fails while `from Movie` works.
@@ -1528,7 +1647,7 @@ key, so it will tell you which fields can be paged.
 
 | Message | Cause |
 | --- | --- |
-| `Expected SELECT * FROM <table>` | The query does not begin `SELECT * FROM <identifier>`, usually a named column instead of `*` |
+| `Expected SELECT <projection> FROM <table>` | The query does not begin `SELECT <projection> FROM <identifier>`. The word it stopped at is underlined: a misspelt keyword, or the comma of a list of columns |
 | `A WHERE clause is required, and it must constrain a partition key` | No `WHERE` clause at all |
 | `Expected an operator after field 'x'` | Something other than `=`, `IN`, `<`, `<=`, `>`, or `>=` was used — `!=`, `LIKE`, and `BETWEEN` all land here |
 | `'x' is constrained twice by AND` | One field was given two values with `AND`; the message names the `IN` list to write instead |
@@ -1588,14 +1707,16 @@ enter on, and a decoration made of characters is one careless edit away from bec
 
 Some errors are not underlined, and instead say `- at position N` in the message. That happens
 when a mark would be misleading rather than merely absent: when the span covers the whole query,
-which is what `Unknown table`, `Missing partition key in WHERE clause` and a failed `SELECT` all
-report ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query));
+~~which is what `Unknown table`, `Missing partition key in WHERE clause` and a failed `SELECT` all
+report~~ as a composite key named by more keys than one query may name does. Since 2026-12-25 an unknown table is underlined at its name, a missing
+partition key under the `WHERE` clause, and a failed `SELECT` at the word it stopped at ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md));
 when it is empty, as `A WHERE clause is required` is; or when the text it names contains
 characters that occupy no column of their own, which would put the underline somewhere other than
 under the text.
 
-Errors are checked on enter, not while you type — a query halfway through being typed is almost
-always invalid, and a warning that is on by default is not a warning.
+~~Errors are checked on enter, not while you type — a query halfway through being typed is almost
+always invalid, and a warning that is on by default is not a warning.~~ Since 2026-12-24 a mistake that typing on cannot put
+right is [marked as it is typed](#a-mistake-marked-as-it-is-typed). Everything else is still said on enter, and only enter opens this box.
 
 Rows from an earlier query are left in the results pane, since the query you are fixing is
 usually the one that produced them, but the pane is retitled `Results (stale)` for as long as the
@@ -1604,8 +1725,82 @@ error is up so they stop claiming to answer what is in the box.
 Server errors use the same box with no mark on the query, since there is nothing in the query to
 point at.
 
+Where the error implies one rewrite of the query, the box's last row offers it, and [`Tab` puts it in the query](#the-fix-an-error-offers).
+
 See [item 48](../appendix/resolved/query-error-display.md) for why the display is shaped this
 way.
+
+### A mistake marked as it is typed
+
+Since 2026-12-24 a query is judged 150 ms after the last key, and its first mistake is underlined and named in the query box's bottom rule before
+it is run:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Flim WHERE id = 1                                              │  ← Flim is red and underlined
+└ Unknown table 'Flim' ─ tab: Film ───────────────────────────────────────────┘
+```
+
+It takes the place of [what the query may say](#what-a-query-may-say), so nothing on the screen moves, and a message too long for the rule is cut, before [the fix it offers](#the-fix-an-error-offers) is.
+`Enter` still shows it whole in the `Error` box. The query is parsed and bound by what `Enter` runs by, from the client's own schema, and **nothing is
+sent**.
+
+**Only what typing on cannot put right is marked**: a table, a field or a value that is wrong, and not what the text lacks so far.
+
+| Held back | For example |
+| --- | --- |
+| What only a later word would say | `SELECT * FROM Movie`, with no `WHERE` yet |
+| A string, a sign, a number or a clause still open at the end | `WHERE title = 'He`, `score = 2.`, `score = 1e-`, `LIMIT`, `IF NOT` |
+| The word at the cursor, while it may be the start of a keyword or of a name of the schema | `FROM Mov`. It is marked once the cursor leaves it |
+| One field of a key while another is still needed | `WHERE cinema = 1`, of a key of two |
+| A partition key not named yet, wherever the cursor is | `WHERE title = 'a'`, of a table keyed by `id`. The hint names it as needed, and `Enter` underlines the clause ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)) |
+| What is blamed on the whole statement | `EXPLAIN SCAN Movie`, which no part is to blame for |
+
+- **An unknown table comes first**, whatever else the statement lacks, so `SELECT * FROM Flim` is marked before its `WHERE` is typed.
+- **The first edit takes the mark away**, and the query is judged again after the next pause. Moving the cursor keeps it until then.
+- A query typed faster than the pause is parsed once, after its last key. A tab has one timer out at a time, and never one a key.
+- A pasted query, one recalled, and one edited in `$EDITOR` are judged alike. The cluster tab's line never is.
+- A mistake is no error of the tab: its rows are not called stale, and a [watch](#watching-a-query) goes on.
+
+`shoalctl/src/components/tab/diagnosis.rs`
+
+### The fix an error offers
+
+Since 2026-12-25 an error that implies exactly one rewrite of the query offers it, and `Tab` puts it in the query box:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE title = 'Alien' LIMIT 5                            │
+└ Movie · needs id · partition id u64 · filter title String ──────────────────┘
+┌ Error ──────────────────────────────────────────────────────────────────────┐
+│Missing partition key in WHERE clause                                        │
+│tab: SCAN Movie WHERE title = 'Alien' LIMIT 5                                │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+A mistake marked as it is typed offers its own in the bottom rule: `Unknown table 'Flim' ─ tab: Film`.
+
+| What is wrong | What is offered |
+| --- | --- |
+| A `SELECT *` with no partition key, or no `WHERE` | The `SCAN` of its filters, its `LIMIT` kept |
+| A field given twice by `AND` | The `IN` list of its values, each once, where the field was first named |
+| A table, bucket or field that is no name of the schema | The nearest name the clause may use |
+| A float with no digits on one side of its point | The float with a `0` there, `0.5` for `.5` |
+
+- **Nothing is run.** The query is there to read, `Enter` runs it, and `Ctrl-z` takes the fix back as one edit. The cursor stays where it was in the text.
+- **A `SCAN` is offered only where the binder takes it**: none for a query that names a sort key, a range or part of a key, none under `EXPLAIN`, which takes no
+  `SCAN`, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows.
+- **A name is offered only where one is nearest**, at most a third of its letters away, two swapped counting as one. A field that is real, and of a role the clause does
+  not take, is not misspelt and is offered nothing.
+- **A fix is of the query it was offered for** and is never put in another: the first edit takes it away with its error.
+- **While the completion menu is open `Tab` is the menu's**, and the offer reads `fix:` and names no key. Close the menu with `Esc`. The key is `apply_fix` of `query_box` in
+  [the settings](#settings), and the offer names the one you bound.
+- The status bar does not list the key, since the offer names it.
+
+The fix is data the refusal carries, a span and its replacement ([`ShqlFix`](code:shoal-proto/src/client/errors.rs::ShqlFix)), so any client can apply it
+([SHQL](../api/shql.md#the-fix-a-refusal-carries)). shoalctl works none out from a message.
+
+`shoalctl/src/components/tab/error.rs`, `shoal-proto/src/shared/queries/parser/fix.rs`
 
 ## Rendering results
 
@@ -2547,8 +2742,8 @@ Err(e) => {
 
 `shoalctl/src/components/tab.rs`
 
-The coarsest spans still cover the whole query and so cannot be underlined
-([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)),
+~~The coarsest spans, an unknown table's, a missing partition key's and an unknown keyword's, still cover the whole query and so cannot be underlined.~~
+Each names its own part since 2026-12-25 ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)). A `WHERE` clause written over several lines is named by its position and not underlined,
 and the query box does not scroll to bring an underlined span that wrapped off screen back into
 view.
 
@@ -2566,7 +2761,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 24, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2615,11 +2810,11 @@ rows.
   2026-12-23. ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), ~~its paging not
   driven by hand~~ paged by hand to its limit on 2026-12-23, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
-  objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored
+  objects. ~~No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both.~~ [Both are completed](#autocompletion) since 2026-12-25. An object is [previewed](#previewing-an-object) since the same day: one stored
   compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
-  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
+  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, ~~uncompleted and undriven by hand too~~. All three were paged by hand
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
 - [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,

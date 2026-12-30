@@ -36,5 +36,5 @@
 [BOLD]│[] [BOLD]│
 [BOLD]│[] [BOLD]│
 [BOLD]└─┘
-[BOLD]─
+[BOLD]─ enter keep · esc go back · f# keys ─
 [BOLD | REVERSED] NORMAL [] id, # of # rows loaded · sum # · mean #e# · least # · greatest # · # values · # nulls · …

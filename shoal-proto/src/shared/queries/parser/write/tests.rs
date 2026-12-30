@@ -300,9 +300,29 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
             "2",
         ),
         (
-            "INSERT INTO Movie (id) VALUES (1e5)",
+            "INSERT INTO Movie (id) VALUES (1x5)",
             "Expected a value for field 'id'",
             "1",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ([1, .5])",
+            "Expected a value for field 'id', and '.5' is not one: a float has digits on both sides of its point",
+            ".5",
+        ),
+        (
+            "UPDATE Movie SET a = 5. WHERE id = 1",
+            "a float has digits on both sides of its point",
+            "5.",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF a = 1e-",
+            "an exponent has digits after its 'e'",
+            "1e-",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1e400",
+            "it is larger than a float can hold",
+            "1e400",
         ),
         (
             "INSERT INTO Movie (id) VALUES ([1,])",
@@ -448,7 +468,11 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
 #[test]
 fn a_literal_on_its_own_is_the_whole_text() {
     assert_eq!(parse_literal(" ['a', 2] ").expect("a literal"), json!(["a", 2]));
-    for (text, blamed) in [("5 6", 2), ("", 0), ("-", 0), ("'a", 0), ("[1", 2)] {
+    // a float is read by its exponent, and printed without one
+    let float = parse_literal("-2.5e-3").expect("a literal");
+    assert_eq!((literal(&float).as_str(), float), ("-0.0025", json!(-0.0025)));
+    assert_eq!(literal(&parse_literal("1e9").expect("a literal")), "1000000000.0");
+    for (text, blamed) in [("5 6", 2), ("", 0), ("-", 0), ("'a", 0), ("[1", 2), (" 5.", 1), ("[1, 1e]", 4)] {
         let error = parse_literal(text).expect_err("text that is no literal");
         assert_eq!(error.start, blamed, "'{text}': {error}");
     }

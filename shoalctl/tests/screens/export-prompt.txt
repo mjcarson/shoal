@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]SCAN Book LIMIT # [DarkGray]│
-[DarkGray]└─┘
+[DarkGray]│[Magenta]SCAN[White] Book [Magenta]LIMIT[White] [LightBlue]#[White] [DarkGray]│
+[DarkGray]└ [Cyan BOLD]Book[DarkGray] · filter [Green]title[DarkGray] String, [Green]note[DarkGray] String? ─┘
 [Magenta]┌Results─┐
 [Magenta]│[DarkGray] # │ [Cyan BOLD]id[DarkGray] │ [Cyan BOLD]title [DarkGray] │ [Cyan BOLD]note[] [Magenta]│
 [Magenta]│[DarkGray] # │ [Black on Cyan] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
@@ -36,5 +36,5 @@
 [Yellow]│[DarkGray]a file there is refused, ctrl-r replaces it[] [Yellow]│
 [Yellow]│[DarkGray]enter exports, tab changes the format, esc closes[] [Yellow]│
 [Yellow]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] export · [Yellow]tab[DarkGray] format · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

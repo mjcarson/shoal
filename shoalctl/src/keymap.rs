@@ -61,6 +61,7 @@ actions! {
     AcceptCompletion, "accept_completion", "Accept the suggestion";
     CloseCompletions, "close_completions", "Close the suggestions";
     ShowCompletions, "show_completions", "Show every suggestion";
+    ApplyFix, "apply_fix", "Put the fix an error offers in the query";
     SendPreviewed, "send_previewed", "Send the previewed write";
     ForgetPreview, "forget_preview", "Forget the previewed write";
     RunQuery, "run_query", "Run the query";
@@ -104,6 +105,8 @@ actions! {
     KeepTheme, "keep_theme", "Keep the theme for this session";
     CloseThemes, "close_themes", "Go back to the theme there was";
     OpenPalette, "open_palette", "Find an action, a table or a saved query";
+    ShowKeys, "show_keys", "List every key, and where it works";
+    CloseKeys, "close_keys", "Close the list of keys";
     ChooseFound, "choose_found", "Run or open what was found";
     ClosePalette, "close_palette", "Close the palette";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
@@ -255,6 +258,8 @@ impl Action {
 pub enum Context {
     /// The keys pressed so far begin a longer binding, whose next key is waited for
     Sequence,
+    /// Every key is listed, over whatever they are pressed in
+    Keys,
     /// The queries run are being searched, from the query box
     HistorySearch,
     /// The saved queries are listed
@@ -315,6 +320,7 @@ impl Context {
     /// Every context there is
     pub const ALL: &'static [Context] = &[
         Context::Sequence,
+        Context::Keys,
         Context::HistorySearch,
         Context::Saved,
         Context::SaveQuery,
@@ -348,6 +354,7 @@ impl Context {
     pub fn name(self) -> &'static str {
         match self {
             Context::Sequence => "sequence",
+            Context::Keys => "keys",
             Context::HistorySearch => "history_search",
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
@@ -390,11 +397,117 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
+    /// The few actions that matter most here, the first the most, each with what the status bar calls it
+    ///
+    /// Their keys are the keymap's to say. One that is of a context outside this one is hinted here where it is how to go on.
+    #[must_use]
+    pub fn hints(self) -> &'static [(Action, &'static str)] {
+        match self {
+            Context::Sequence => &[(Action::CancelKeys, "forget")],
+            Context::Keys => &[(Action::PageDown, "further"), (Action::PageUp, "back"), (Action::CloseKeys, "close")],
+            Context::HistorySearch => &[(Action::UseQuery, "use"), (Action::SearchHistory, "next"), (Action::CloseSearch, "close")],
+            Context::Saved => {
+                &[(Action::RunSaved, "run"), (Action::EditSaved, "edit"), (Action::DeleteSaved, "delete"), (Action::CloseSaved, "close")]
+            }
+            Context::SaveQuery => &[(Action::KeepQuery, "save"), (Action::SwitchWhose, "whose"), (Action::CloseSave, "close")],
+            Context::Sessions => &[
+                (Action::ResumeSession, "resume"),
+                (Action::DescribeSession, "describe"),
+                (Action::DeleteSession, "delete"),
+                (Action::CloseSessions, "close"),
+            ],
+            Context::DescribeSession => &[(Action::KeepDescription, "keep"), (Action::LeaveDescription, "leave")],
+            Context::Themes => &[(Action::KeepTheme, "keep"), (Action::CloseThemes, "go back")],
+            Context::Palette => &[(Action::ChooseFound, "choose"), (Action::ClosePalette, "close")],
+            Context::Menu => &[(Action::ChooseItem, "choose"), (Action::CloseMenu, "close")],
+            // its arrows are the query box's own but for where they go
+            Context::History => &[],
+            Context::Completion => {
+                &[(Action::AcceptCompletion, "accept"), (Action::NextCompletion, "next"), (Action::CloseCompletions, "close")]
+            }
+            Context::Preview | Context::DeletePreview | Context::EditPreview => {
+                &[(Action::SendPreviewed, "send"), (Action::ForgetPreview, "forget")]
+            }
+            Context::UploadPreview => {
+                &[(Action::SendPreviewed, "send"), (Action::ToggleReplace, "replace"), (Action::ForgetPreview, "forget")]
+            }
+            Context::QueryBox => &[
+                (Action::RunQuery, "run"),
+                (Action::ShowCompletions, "complete"),
+                (Action::SearchHistory, "history"),
+                (Action::OpenSaved, "saved"),
+                (Action::LeaveQueryBox, "leave"),
+            ],
+            Context::CellEdit => &[(Action::StageEdit, "stage"), (Action::SetNull, "null"), (Action::DropEdit, "drop")],
+            Context::Form => &[
+                (Action::PreviewInsert, "preview"),
+                (Action::NextField, "next field"),
+                (Action::SetNull, "null"),
+                (Action::ToggleReplace, "replace"),
+                (Action::CloseForm, "drop"),
+            ],
+            Context::Download => {
+                &[(Action::StartDownload, "download"), (Action::ToggleReplace, "replace"), (Action::CloseDownload, "close")]
+            }
+            Context::Export => &[
+                (Action::StartExport, "export"),
+                (Action::NextFormat, "format"),
+                (Action::ToggleReplace, "replace"),
+                (Action::CloseExport, "close"),
+            ],
+            Context::Upload => &[(Action::StartUpload, "preview"), (Action::ToggleReplace, "replace"), (Action::CloseUpload, "close")],
+            Context::Insert => &[(Action::LeaveInsert, "leave")],
+            Context::Grid => &[
+                (Action::EditCell, "edit"),
+                (Action::ToggleSelecting, "select"),
+                (Action::CopyTsv, "copy"),
+                (Action::OpenMenu, "menu"),
+                (Action::ToggleDetail, "whole row"),
+                (Action::SortColumn, "sort"),
+                (Action::FocusQuery, "query"),
+            ],
+            Context::Bucket => &[
+                (Action::OpenDirectory, "open"),
+                (Action::LeaveDirectory, "up"),
+                (Action::ToggleMark, "mark"),
+                (Action::Download, "download"),
+                (Action::Upload, "upload"),
+                (Action::FocusQuery, "query"),
+            ],
+            Context::ClusterTab => &[
+                (Action::FocusQuery, "operation"),
+                (Action::ScrollDown, "scroll"),
+                (Action::NewTab, "new tab"),
+                (Action::CloseTab, "close tab"),
+            ],
+            Context::Stats => &[
+                (Action::NextScreen, "next screen"),
+                (Action::FreezeStats, "freeze"),
+                (Action::LongerWindow, "longer"),
+                (Action::StatsHelp, "explain"),
+            ],
+            Context::Sidebar => &[
+                (Action::OpenEntry, "open"),
+                (Action::CountEntry, "count"),
+                (Action::UnfoldEntry, "unfold"),
+                (Action::LeaveSidebar, "leave"),
+            ],
+            Context::Normal => &[
+                (Action::FocusQuery, "query"),
+                (Action::FocusSidebar, "schema"),
+                (Action::OpenPalette, "find"),
+                (Action::NewTab, "new tab"),
+                (Action::Quit, "quit"),
+            ],
+        }
+    }
+
     /// Whether a character pressed here is typed, into the query, a search, a name, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
-            Context::HistorySearch
+            Context::Keys
+                | Context::HistorySearch
                 | Context::Saved
                 | Context::SaveQuery
                 | Context::Sessions
@@ -629,6 +742,35 @@ type PresetBinding = (Context, Action, &'static [&'static str]);
 /// The bindings every preset has
 const SHARED: &[PresetBinding] = &[
     (Context::Sequence, Action::CancelKeys, &["esc"]),
+    // the key that lists them all, wherever a sequence is not waiting; `?` where it is not typed
+    (Context::HistorySearch, Action::ShowKeys, &["f1"]),
+    (Context::Saved, Action::ShowKeys, &["f1"]),
+    (Context::SaveQuery, Action::ShowKeys, &["f1"]),
+    (Context::Sessions, Action::ShowKeys, &["f1"]),
+    (Context::DescribeSession, Action::ShowKeys, &["f1"]),
+    (Context::Themes, Action::ShowKeys, &["f1"]),
+    (Context::Palette, Action::ShowKeys, &["f1"]),
+    (Context::Menu, Action::ShowKeys, &["?", "f1"]),
+    (Context::QueryBox, Action::ShowKeys, &["f1"]),
+    (Context::CellEdit, Action::ShowKeys, &["f1"]),
+    (Context::Form, Action::ShowKeys, &["f1"]),
+    (Context::Download, Action::ShowKeys, &["f1"]),
+    (Context::Export, Action::ShowKeys, &["f1"]),
+    (Context::Upload, Action::ShowKeys, &["f1"]),
+    (Context::Insert, Action::ShowKeys, &["f1"]),
+    (Context::Sidebar, Action::ShowKeys, &["f1"]),
+    (Context::Normal, Action::ShowKeys, &["?", "f1"]),
+    (Context::Keys, Action::CloseKeys, &["esc", "ctrl-c", "f1"]),
+    (Context::Keys, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Keys, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Keys, Action::PageDown, &["pagedown"]),
+    (Context::Keys, Action::PageUp, &["pageup"]),
+    (Context::Keys, Action::DeleteBefore, &["backspace"]),
+    (Context::Keys, Action::DeleteAt, &["delete"]),
+    (Context::Keys, Action::CursorLeft, &["left"]),
+    (Context::Keys, Action::CursorRight, &["right"]),
+    (Context::Keys, Action::CursorStart, &["home"]),
+    (Context::Keys, Action::CursorEnd, &["end"]),
     (
         Context::Completion,
         Action::NextCompletion,
@@ -752,6 +894,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::RedoQuery, &["ctrl-y"]),
     (Context::QueryBox, Action::EditQuery, &["ctrl-g"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
+    (Context::QueryBox, Action::ApplyFix, &["tab"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
     (Context::QueryBox, Action::PreviousQuery, &["up"]),
     (Context::QueryBox, Action::NextQuery, &["down"]),
@@ -825,7 +968,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Grid, Action::CopyInserts, &[]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
-    // the keys of `shoaladm stats`, whichever the preset, since it is the same view
+    // the keys of `shoaladm stats`, whichever the preset, since it is the same view, but for `f1`, which lists the keys everywhere
     (Context::Stats, Action::NextScreen, &["tab"]),
     (Context::Stats, Action::PreviousScreen, &["shift-tab"]),
     (Context::Stats, Action::ShowScreen1, &["1"]),
@@ -849,7 +992,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Stats, Action::ShorterWindow, &["[", "-"]),
     (Context::Stats, Action::LongerWindow, &["]", "+", "="]),
     (Context::Stats, Action::FreezeStats, &["p"]),
-    (Context::Stats, Action::StatsHelp, &["?", "f1"]),
+    (Context::Stats, Action::StatsHelp, &["?"]),
     (Context::Stats, Action::CloseStatsHelp, &["esc"]),
     (Context::Sidebar, Action::MoveDown, &["down"]),
     (Context::Sidebar, Action::MoveUp, &["up"]),
@@ -1166,6 +1309,17 @@ pub enum Resolved {
     Unbound,
 }
 
+/// The keys of one context, as the list of every key has them
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The context
+    pub context: Context,
+    /// Whether a key pressed now is asked of it
+    pub active: bool,
+    /// Each action bound there with its keys as written, and whether each does it now
+    pub actions: Vec<(Action, Vec<(String, bool)>)>,
+}
+
 /// The keys bound to each action in each context
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
@@ -1296,7 +1450,7 @@ impl Keymap {
                     Context::Form => "form",
                     Context::Download | Context::Export | Context::Upload => "path",
                     Context::Sidebar => "filter",
-                    Context::HistorySearch | Context::Palette => "search",
+                    Context::Keys | Context::HistorySearch | Context::Palette => "search",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
@@ -1402,6 +1556,33 @@ impl Keymap {
     /// * `context` - The context
     pub fn bindings(&self, context: Context) -> Vec<(Action, Vec<String>)> {
         self.continuations(&[context], &[])
+    }
+
+    /// Every binding there is, a context at a time: the active ones first, then the rest
+    ///
+    /// # Arguments
+    ///
+    /// * `contexts` - The active contexts, innermost first
+    #[must_use]
+    pub fn everywhere(&self, contexts: &[Context]) -> Vec<Bound> {
+        let rest = Context::ALL.iter().filter(|context| !contexts.contains(context));
+        let every = contexts.iter().chain(rest).enumerate().map(|(place, context)| {
+            let active = place < contexts.len();
+            // the contexts inside this one, which take a key from it
+            let inner = if active { &contexts[..place] } else { &[] };
+            let mut actions: Vec<(Action, Vec<(String, bool)>)> = Vec::new();
+            for binding in self.bindings.iter().filter(|binding| binding.context == *context) {
+                let taken = self.bindings.iter().any(|other| inner.contains(&other.context) && overlap(&other.keys, &binding.keys));
+                let key = (written(&binding.keys), active && !taken);
+                // an action's keys are listed together
+                match actions.iter_mut().find(|(action, _)| *action == binding.action) {
+                    Some((_, keys)) => keys.push(key),
+                    None => actions.push((binding.action, vec![key])),
+                }
+            }
+            Bound { context: *context, active, actions }
+        });
+        every.filter(|bound| !bound.actions.is_empty()).collect()
     }
 
     /// The contexts an action is of: those either preset binds it in, then those the user does

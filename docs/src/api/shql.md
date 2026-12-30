@@ -28,7 +28,8 @@ range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
 value      := string | float | integer | boolean | null
 string     := "'" { any character except "'" | "''" } "'"
-float      := ["-"|"+"] digits "." digits
+float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
+exponent   := ("e"|"E") ["-"|"+"] digits
 integer    := ["-"|"+"] digits
 boolean    := "true" | "false"        (case-insensitive)
 null       := "null"                  (case-insensitive)
@@ -289,10 +290,11 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
   `it's` ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). There is still no backslash
   escape, so a backslash is an ordinary character.
-- **No exponent form for floats, and digits required on both sides of the point.**
-  `float_number` is `(opt(sign), digit1, ".", digit1)` (`float_number`, `parser.rs`), so `1e9`, `.5`, and
-  `5.` all fail. `1e9` is especially confusing: it parses as the integer `1` and then fails as
-  trailing input.
+- ~~**No exponent form for floats, and**~~ **Digits are required on both sides of a float's point.** A float may have an
+  exponent since 2026-12-25, with a point or without one: `1e9`, `2.5e-3`. `.5` and `5.` are refused on the number itself,
+  saying the form a float takes and offering `0.5` and `5.0`
+  ([Resolved #29](../appendix/resolved/shql-float-exponent.md)). `1e9` is a float however whole it is, so an integer field
+  refuses it by its type.
 - **The `WHERE` clause is mandatory.** `ParsedSelect::new` checks for the keyword before
   parsing and reports its absence directly:
 
@@ -636,6 +638,23 @@ Filter conditions, by contrast, now do reach the server — they are applied thr
 values looked up rather than searched
 ([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
 
+## The fix a refusal carries
+
+Since 2026-12-25 a refusal that implies exactly one rewrite of the query carries it as data beside its message: `ShqlParseError.fix` is a
+[`ShqlFix`](code:shoal-proto/src/client/errors.rs::ShqlFix), the span to replace and what to put there, and `ShqlFix::apply` gives the query as it would be, or nothing where
+the span is not of that text. The message is unchanged.
+
+| Refusal | The fix |
+| --- | --- |
+| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, and the rest stays as typed |
+| `'x' is constrained twice by AND` | `x IN (..)` where the field was first named, each value once |
+| An unknown table, bucket or field | The nearest name that place may hold |
+| A float with no digits on one side of its point | The float with a `0` there: `0.5` for `.5`, `5.0` for `5.` |
+
+A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice, and only for `SELECT *`, since a
+`SCAN` returns whole rows. A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
+[`Tab` applies it](../operations/shoalctl.md#the-fix-an-error-offers).
+
 ## Design notes
 
 **Two stages so the parser stays table-agnostic.** Syntax is parsed once, without generics;
@@ -651,9 +670,11 @@ a `Value` clone per validation.
 error can underline the literal, which is the difference between a usable REPL and a
 frustrating one. It took a while for anything to collect on that: shoalctl threw the span away
 until [item 48](../appendix/resolved/query-error-display.md), and now draws it red and
-underlined under the character it names. Not every error pays out yet — three of them still
-report a span covering the whole query, which cannot be underlined
-([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)).
+underlined under the character it names, [as it is typed](../operations/shoalctl.md#a-mistake-marked-as-it-is-typed) since 2026-12-24.
+~~Not every error pays out yet — three of them, an unknown table, a missing partition key and an unknown keyword, still
+report a span covering the whole query, which cannot be underlined.~~ Since 2026-12-25 an unknown table is blamed on its name, a
+missing partition key on the `WHERE` clause that has to name it, and a `SELECT` that does not parse on the word it stopped at
+([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)).
 
 **Nothing is consumed silently.** `ParsedSelect::new` rejects leftover input rather than
 stopping where it happens to run out of grammar, and the connective loop matches through `opt` so
@@ -669,7 +690,7 @@ working, and kept meaning the opposite of what it says.
 ## Completion
 
 A third, optional stage answers a different question: given a query and a cursor, what could be
-typed next? `shoal-core/src/shared/queries/parser/complete.rs` holds it.
+typed next? `shoal-proto/src/shared/queries/parser/complete.rs` holds it.
 
 `analyze(query, cursor)` walks the text behind the cursor with a forgiving scanner — the real
 parser is no help here since it fails outright on the half-written text a query box is full of —
@@ -698,8 +719,26 @@ so offering one there would walk a user straight into an error the menu could se
 
 Where a query starts the menu offers `AT` beside `SELECT`, and after `AT` the three levels; past a level, the query is
 analysed as though it began there (`Expecting::Level`, [F173](../features/latency-levels-on-the-wire.md)).
+A `SCAN`, its aggregates, an ordered scan and a `LIST` are completed too, since 2026-12-25. `parser/complete/scan.rs` walks them: each position is an
+[`ExpectingScan`](code:shoal-proto/src/shared/queries/parser/complete/scan.rs::ExpectingScan), and a `WHERE`'s operators and values are the read's own arms.
+An aggregate is written before its table, so its table is looked for past the cursor. What the schema's roles do not say (which fields can be a key, which
+tables an aggregate fits) is asked of `QuerySupport::parse_scan` with a short statement, so **a clause added to the grammar needs a position there** and
+nothing in the derive. `shoalctl/tests/completion_statements.rs` types whole statements a token at a time and holds each next token to be among those offered.
+
+`Completions::whole` says the query runs as it stands. The suggestions are all still there, and it is for the caller to keep a menu shut over them.
 
 `shoalctl` renders the result; see [its docs](../operations/shoalctl.md#autocompletion).
+
+`schema_hint::<Client>(query)`, behind the same feature since 2026-12-24, answers for the statement whole rather than for the cursor: the table it
+names, the fields it may name, and what it would be refused for leaving out. It reads the same coarse tokens, since a statement being typed almost never
+parses, so **a clause added to the grammar has to be added to `parser/hint.rs` too**. `shoalctl/tests/schema_hint.rs` holds what it says is needed to
+what the binder refuses. `shoalctl` draws it [under the query](../operations/shoalctl.md#what-a-query-may-say).
+
+`paint::<Client>(query, cursor)`, behind the same feature since 2026-12-25, says what each part of the statement is: a keyword, a value, punctuation, a name, a
+field with the roles that statement names it by, or a word where a field is expected that the table has none of
+([`Paint`](code:shoal-proto/src/shared/queries/parser/paint.rs::Paint)). It walks the statement by completion's own steps
+([`Walk`](code:shoal-proto/src/shared/queries/parser/complete.rs::Walk)), so **a clause that has its positions there is told apart here too**, and only its words
+need adding, to `KEYWORDS` in `parser/paint.rs`. `shoalctl` colours [the query box](../operations/shoalctl.md#the-query-in-colour) by it.
 
 ## Testing
 
@@ -744,9 +783,9 @@ by `shoalctl/tests/completion.rs`.
 - ~~String literals have no escape syntax, so they cannot contain a single quote.~~ A quote is
   written twice inside a literal, so a row whose partition key holds an apostrophe is reachable
   ([Resolved #27](../appendix/resolved/shql-quote-escape.md)).
-- Floats need digits on both sides of the point and have no exponent form, and `1e9` fails with
-  a misleading trailing-input error
-  ([#29](../appendix/known-issues.md#29-shql-rejects-exponent-notation-with-a-misleading-error)).
+- Floats need digits on both sides of the point ~~and have no exponent form, and `1e9` fails with
+  a misleading trailing-input error~~. An exponent is read since
+  [Resolved #29](../appendix/resolved/shql-float-exponent.md), and never printed.
 - There is no `ORDER BY`. Rows come back in the order the query named its partitions, and in
   sort-key order within each of them, which is what `LIMIT` takes the first of. Sorting across
   partitions is up to the caller.

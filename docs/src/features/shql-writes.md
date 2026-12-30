@@ -50,7 +50,7 @@ table's derive emits `shql_bind_insert`, `shql_bind_update` and `shql_bind_delet
   `SELECT` names one since [Resolved #41](../appendix/resolved/shql-composite-partition-key.md).
 - A table with no update field refuses `UPDATE` by name, and so does a table a bucket generated refuse every write.
 
-**Completion.** An empty query box offers `SELECT`, `INSERT`, `UPDATE` and `DELETE`. Inside a write the menu offers only
+**Completion.** An empty query box offers `SELECT`, `INSERT`, `UPDATE` and `DELETE`, and `SCAN` and `LIST` [since 2026-12-25](../operations/shoalctl.md#autocompletion). Inside a write the menu offers only
 fields the clause can take and has not named: every column in an insert's list, those it needs first; update fields
 after `SET`; key fields after `WHERE`.
 

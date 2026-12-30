@@ -36,7 +36,9 @@ use crate::shared::groups::{
 };
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
-use crate::shared::queries::parser::{AggregateFunction, ParsedAggregate, ParsedScan};
+use crate::shared::queries::parser::{
+    aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedScan,
+};
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
 use crate::shared::responses::ArchivedGetRows;
 use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
@@ -340,7 +342,8 @@ impl ShqlAggregate {
         let mut ask = GroupAsk::default();
         // the group's own value first, headed by its field (F191)
         if let Some(by) = &parsed.group_by {
-            ask.by = Some(Self::key_field::<R>(&by.field, "grouped by", (by.start, by.end), query)?);
+            let span = (by.start, by.end);
+            ask.by = Some(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
             columns.push(AggregateColumn::Group);
             headings.push(by.field.clone());
         }
@@ -385,6 +388,9 @@ impl ShqlAggregate {
                     aggregate.end,
                     query,
                 )
+                .with_fix(rename_column::<R>(name, aggregated_field(aggregate, query), |column| {
+                    column.has_role(ColumnRole::Aggregate)
+                }))
             })?;
             let term = AggregateTerm {
                 op,
@@ -429,7 +435,8 @@ impl ShqlAggregate {
     ///
     /// * `name` - The field, as written
     /// * `used` - What its values are to be, for saying why they cannot
-    /// * `span` - Where it was named in the statement
+    /// * `span` - What is blamed for it in the statement
+    /// * `named` - Where the field itself was written, which is replaced if it is misspelt
     /// * `query` - The statement
     ///
     /// # Errors
@@ -439,11 +446,16 @@ impl ShqlAggregate {
         name: &str,
         used: &str,
         span: (usize, usize),
+        named: (usize, usize),
         query: &str,
     ) -> Result<u16, ShqlParseError> {
         let refused = |why: String| ShqlParseError::new(why, span.0, span.1, query);
-        let field = <R::Groups as GroupFields>::from_name(name)
-            .ok_or_else(|| refused(format!("'{name}' is no field of this table")))?;
+        // which fields' types are keys, for the nearest to one there is none of
+        let keys = |name: &str| R::group_fields().iter().any(|field| field.name == name && field.kind.is_some());
+        let field = <R::Groups as GroupFields>::from_name(name).ok_or_else(|| {
+            let fix = rename_column::<R>(name, named, |column| keys(column.name));
+            refused(format!("'{name}' is no field of this table")).with_fix(fix)
+        })?;
         let position = field.position();
         // which types are keys is their own to say, whatever an alias calls them
         let keyed = R::group_fields()
@@ -479,15 +491,17 @@ impl ShqlAggregate {
     ) -> Result<usize, ShqlParseError> {
         let name = aggregate.field.as_deref().unwrap_or_default();
         let span = (aggregate.start, aggregate.end);
+        let named = aggregated_field(aggregate, query);
         // a count of rows takes a field of any type
         let field = if op == GroupOp::Counted {
             <R::Groups as GroupFields>::from_name(name)
                 .ok_or_else(|| {
                     ShqlParseError::new(format!("'{name}' is no field of this table"), span.0, span.1, query)
+                        .with_fix(rename_column::<R>(name, named, |_| true))
                 })?
                 .position()
         } else {
-            Self::key_field::<R>(name, "counted by its distinct values", span, query)?
+            Self::key_field::<R>(name, "counted by its distinct values", span, named, query)?
         };
         let column = GroupColumn { op, field };
         if let Some(index) = ask.columns.iter().position(|asked| *asked == column) {
@@ -666,12 +680,14 @@ impl ShqlList {
             .find(|(name, _)| *name == parsed.bucket_name)
         else {
             let (start, end) = parsed.bucket_span;
+            let known = S::bucket_names().iter().copied();
             return Err(ShqlParseError::new(
                 format!("Unknown bucket '{}'", parsed.bucket_name),
                 start,
                 end,
                 query,
-            ));
+            )
+            .with_fix(rename(&parsed.bucket_name, parsed.bucket_span, known)));
         };
         Ok(ShqlList {
             bucket,

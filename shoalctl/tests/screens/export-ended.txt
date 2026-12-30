@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]SCAN Book LIMIT # [DarkGray]│
-[DarkGray]└─┘
+[DarkGray]│[Magenta]SCAN[White] Book [Magenta]LIMIT[White] [LightBlue]#[White] [DarkGray]│
+[DarkGray]└ [Cyan BOLD]Book[DarkGray] · filter [Green]title[DarkGray] String, [Green]note[DarkGray] String? ─┘
 [Magenta]┌Results─┐
 [Magenta]│[DarkGray] # │ [Cyan BOLD]id[DarkGray] │ [Cyan BOLD]title [DarkGray] │ [Cyan BOLD]note[] [Magenta]│
 [Magenta]│[DarkGray] # │ [Black on Cyan] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
@@ -36,5 +36,5 @@
 [DarkGray]┌Transfers (esc clears them)─┐
 [DarkGray]│[Green]✓ /tmp/shoalctl-screens-#/exports/books.csv # rows exported, # KiB written in #t[] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

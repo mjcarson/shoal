@@ -59,6 +59,7 @@ mod completion;
 mod content;
 mod deletes;
 mod detail;
+mod diagnosis;
 mod download;
 mod drill;
 mod edits;
@@ -66,8 +67,10 @@ mod error;
 mod export;
 mod form;
 mod grid;
+mod highlight;
 mod histogram;
 mod history_search;
+mod key_list;
 mod laid;
 mod log_view;
 mod menu;
@@ -80,6 +83,7 @@ mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
+mod schema_hint;
 mod session_list;
 mod sort;
 mod statement;
@@ -100,6 +104,7 @@ pub use content::TabContent;
 pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
 pub use detail::RowsAs;
+pub use diagnosis::{Diagnosis, PAUSE, mistake};
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use drill::Drill;
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
@@ -109,6 +114,7 @@ pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Hit, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
+pub use key_list::KeyList;
 pub use log_view::LogView;
 pub use menu::Menu;
 pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
@@ -1316,6 +1322,8 @@ pub struct Tab<S: QuerySupport> {
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
     pub error: Option<QueryError>,
+    /// What is wrong with the query as it is typed, before it is run
+    pub diagnosis: Diagnosis,
     /// This query string for this tab
     pub query: String,
     /// The cursor position within the query text
@@ -1467,6 +1475,17 @@ impl<S: QuerySupport> Tab<S> {
         false
     }
 
+    /// Whether the cell under the cursor can be edited, by its field, its row and what the session may do
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    #[must_use]
+    pub fn edits_cell(&self, access: &Access) -> bool {
+        let rows = self.grid.as_ref().filter(|grid| !grid.rows.is_empty());
+        rows.is_some_and(|grid| access.check(WriteKind::Update).is_ok() && open_cell::<S>(grid).is_ok())
+    }
+
     /// What can be done to the cell under the cursor, by what its field was declared to do, its row and what the session may do
     ///
     /// # Arguments
@@ -1488,7 +1507,7 @@ impl<S: QuerySupport> Tab<S> {
         // whose fields are known, so a row of it can be filled in
         let table = grid.table.as_deref().is_some_and(|table| S::table_columns(table).is_some());
         let fits = |action: &Action| match action {
-            Action::EditCell => may(WriteKind::Update) && open_cell::<S>(grid).is_ok(),
+            Action::EditCell => self.edits_cell(access),
             Action::CommitEdits => staged && may(WriteKind::Update),
             Action::UndoEdit => staged,
             Action::ToggleHistogram => drawn,
@@ -2730,6 +2749,32 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Have the query judged once nothing has been typed in it for a pause, unless a timer for that is out already
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where it is said that the timer ran out
+    pub(crate) fn wait_to_diagnose(&mut self, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        AppEvent<S>: Send,
+    {
+        // a cluster tab's line is an operation, and no other tab has one
+        if self.kind != TabKind::Query {
+            return;
+        }
+        let Some(left) = self.diagnosis.follow(&self.query, self.query_cursor, Instant::now()) else { return };
+        let (tab_id, app_tx) = (self.id, app_tx.clone());
+        let waiting = async move {
+            tokio::time::sleep(left).await;
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::TypingPaused { tab_id }).await;
+        };
+        tasks::spawn(waiting, |_| async {});
+    }
+
     /// Show why this tab's query, or its scan, came to nothing, under the rows there are
     ///
     /// # Arguments
@@ -3337,6 +3382,7 @@ where
             recalled: None,
             content: String::new(),
             error: None,
+            diagnosis: Diagnosis::default(),
             query: String::new(),
             query_cursor: 0,
             latency: None,
@@ -3650,6 +3696,11 @@ where
                 self.completion.close();
                 return true;
             }
+            // put the fix offered in the query
+            Action::ApplyFix => {
+                self.apply_fix();
+                return true;
+            }
             // delete character before cursor
             Action::DeleteBefore => self.delete_char_before(),
             // delete character at cursor
@@ -3700,6 +3751,43 @@ where
         self.clear_error();
         // the word we were completing is gone, so build the menu for whatever comes next
         self.refresh_completions(false);
+    }
+
+    /// What is said to be wrong with the query: why it could not be run, or the mistake found in it as it was typed
+    #[must_use]
+    pub fn wrong(&self) -> Option<&QueryError> {
+        self.error.as_ref().or_else(|| self.diagnosis.of(&self.query))
+    }
+
+    /// Whether what is wrong with the query offers it a fix
+    #[must_use]
+    pub fn offers_fix(&self) -> bool {
+        self.kind == TabKind::Query && self.wrong().is_some_and(|wrong| wrong.fixed(&self.query).is_some())
+    }
+
+    /// Put the fix that is offered in the query, as one edit that can be undone, or do nothing where none is
+    ///
+    /// Nothing is run: the query is there to be read, and run by whoever asked for it.
+    pub fn apply_fix(&mut self) {
+        if !self.offers_fix() {
+            return;
+        }
+        let fixed = self.wrong().and_then(|wrong| wrong.fixed(&self.query));
+        let Some((fix, fixed)) = fixed else { return };
+        // the cursor stays where it was in the text, so that typing goes on from there, or goes after what took its place
+        let put = fix.start + fix.with.len();
+        let cursor = match self.query_cursor {
+            before if before <= fix.start => before,
+            after if after >= fix.end => put + (after - fix.end),
+            _ => put,
+        };
+        self.undo.record(&self.query, self.query_cursor);
+        self.query = fixed;
+        self.query_cursor = cursor;
+        // the query this error was about has just been edited
+        self.clear_error();
+        // the word at the cursor is whole, so nothing is offered for it, and the key is free for the next fix
+        self.completion.close();
     }
 
     /// Why nothing else can be run here now, if nothing can: something would be lost with what is shown or waited for

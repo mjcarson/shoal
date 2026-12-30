@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]│[Magenta]LIST[White] Posters [DarkGray]│
 [DarkGray]└─┘
 [Magenta]┌Results─┐┌[Magenta BOLD]d[Magenta]─┐
 [Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]││[] [Magenta]│
@@ -40,5 +40,5 @@
 [Magenta]│[] [Magenta]││[] [Magenta]│
 [Magenta]│[DarkGray]d[] [Magenta]││[Red]NotFound: no object is at d[] [Magenta]│
 [Magenta]└─┘└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] open · [Yellow]h[DarkGray] up · [Yellow]x[DarkGray] mark · [Yellow]D[DarkGray] download · [Yellow]U[DarkGray] upload · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

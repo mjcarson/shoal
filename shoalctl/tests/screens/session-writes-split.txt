@@ -36,5 +36,5 @@
 [Magenta]│[DarkGray]ctrl-t counts[] [Magenta]││[] [Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]│[DarkGray]enter opens, right more, esc out[] [Magenta]││[] [Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]└─┘└─┘[DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] open · [Yellow]ctrl-t[DarkGray] count · [Yellow]right[DarkGray] unfold · [Yellow]tab[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

@@ -374,7 +374,7 @@ fn opens_when_the_options_are_known() {
     // AT that names a level
     let mut tab = Tab::<TestDbClient>::new("test");
     tab.refresh_completions(false);
-    assert_eq!(offered(&tab), vec!["SELECT", "INSERT", "UPDATE", "DELETE", "AT"]);
+    assert_eq!(offered(&tab), vec!["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE", "AT"]);
     // and after FROM it knows every table it could read
     let tab = typed("SELECT * FROM ");
     assert!(tab.completion.is_open());
@@ -730,8 +730,11 @@ fn enter_is_only_taken_while_the_menu_is_open() {
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5");
     assert!(!tab.completion.is_open());
     assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
-    // closing a menu that is up frees enter the same way
+    // and so does a statement that runs as it stands, whatever could follow it
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5 ");
+    assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
+    // closing a menu that is up frees enter the same way
+    let mut tab = typed("SELECT * FROM Movie WHERE title = 'a' ");
     assert!(tab.completion.is_open());
     tab.completion.close();
     assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
@@ -947,13 +950,28 @@ fn an_underline_follows_a_wrapped_query_onto_its_next_row() {
 }
 
 #[test]
+/// A missing partition key is underlined under the clause that has to name it, and an unknown keyword under itself (item 49)
+fn a_missing_key_and_an_unknown_keyword_are_underlined() {
+    for (query, from, len) in [
+        ("SELECT * FROM Movie WHERE title = 'a' LIMIT 5", 20, "WHERE title = 'a'".len()),
+        ("PICK * FROM Movie WHERE id = 1", 0, "PICK".len()),
+    ] {
+        let tab = errored(query);
+        let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));
+        // the query is drawn one column in from the border
+        assert_eq!(underlined[1], format!("{}{}", " ".repeat(from + 1), "~".repeat(len)), "{query}: {underlined:#?}");
+    }
+}
+
+#[test]
 /// An error covering the whole query is written out rather than underlined
 ///
 /// Several errors are about a query rather than about a part of one, and underlining every
 /// character of it would say nothing about which of them to change.
 fn a_whole_query_span_is_not_underlined() {
-    // a query with no partition key is blamed on all of itself
-    let tab = errored("SELECT * FROM Movie WHERE title = 'a'");
+    // an error blamed on all of a query
+    let mut tab = typed("SELECT * FROM Movie WHERE id = 1");
+    tab.error = Some(QueryError { message: "This query is too large".to_string(), span: Some((0, tab.query.len())), fix: None });
     // so nothing on the query box is marked
     let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));
     assert!(
@@ -964,7 +982,7 @@ fn a_whole_query_span_is_not_underlined() {
     let height = ErrorBar::height(Some(&tab), 60);
     let rendered = render_error(&tab, (60, height), Rect::new(0, 0, 60, height));
     assert!(
-        rendered.join(" ").contains("Missing partition key"),
+        rendered.join(" ").contains("This query is too large"),
         "the message was not drawn: {rendered:#?}"
     );
     assert!(
@@ -989,6 +1007,7 @@ fn a_span_over_control_characters_is_not_underlined() {
     tab.error = Some(QueryError {
         message: "Unknown field".to_string(),
         span: Some((26, 30)),
+        fix: None,
     });
     // nothing is underlined, because nothing can be underlined honestly
     let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));

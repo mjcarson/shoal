@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ()_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SOURCE '/tmp/shoalctl-screens-#/script/films.shql' [Cyan]│
+[Cyan]│[Magenta]SOURCE[White] '/tmp/shoalctl-screens-#/script/films.shql' [Cyan]│
 [Cyan]└─┘
 [Red]┌[Red BOLD] Error [Red]─┐
 [Red]│/tmp/shoalctl-screens-#/script/films.shql:# the insert was refused, RowExists: a row exists where none was expected │
@@ -36,5 +36,5 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] run · [Yellow]ctrl-space[DarkGray] complete · [Yellow]ctrl-r[DarkGray] history · [Yellow]ctrl-o[DarkGray] saved · [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -36,5 +36,5 @@
 [Magenta]│[White] [Yellow]│… []SCAN Book [Yellow]│[Magenta]│
 [Magenta]│[White] [Yellow]│ # rows so far, more to read[] [Yellow]│[Magenta]│
 [Magenta]└─[Yellow]└─[DarkGray] space j opens it [Yellow]┘[Magenta]┘
-[Magenta]─
+[Magenta]─ [Yellow]space q[DarkGray] query · [Yellow]tab[DarkGray] schema · [Yellow]ctrl-k[DarkGray] find · [Yellow]space t[DarkGray] new tab · [Yellow]q[DarkGray] quit · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

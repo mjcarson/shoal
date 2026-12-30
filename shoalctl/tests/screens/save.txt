@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SCAN Film LIMIT # [Cyan]│
-[Cyan]└─┘
+[Cyan]│[Magenta]SCAN[White] Film [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Cyan]┌ Save to your own queries on this cluster ─┐
 [Cyan]│[DarkGray]name: [] [Cyan]│
 [Cyan]│[DarkGray]in /tmp/shoalctl-screens-#/saved-state/queries/clusters/prod.yml[] [Cyan]│
@@ -36,5 +36,5 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] save · [Yellow]tab[DarkGray] whose · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

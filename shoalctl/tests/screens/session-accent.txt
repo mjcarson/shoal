@@ -36,5 +36,5 @@
 [#FF8800]│[] [#FF8800]│
 [#FF8800]│[] [#FF8800]│
 [#FF8800]└─┘
-[#FF8800]─
+[#FF8800]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[#FF8800] ─
 [Black on #FF8800 BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

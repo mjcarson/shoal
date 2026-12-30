@@ -399,6 +399,12 @@ async fn the_query_box_is_drawn_as_it_was() {
     ui.app.perform(Action::ClearQuery);
     typed(&mut ui, "SELECT * FROM Film WHERE ");
     shot!(ui, "completions-of-fields");
+    // a mistake found as it is typed, judged here as the loop would once the pause is over
+    fill(&mut ui, "SELECT * FROM Flim WHERE id = 1");
+    let (tab, now) = (&mut ui.app.tabs.tabs[0], std::time::Instant::now());
+    tab.diagnosis.follow(&tab.query, tab.query_cursor, now);
+    tab.diagnosis.timed_out::<films::EditDbClient>(now + shoalctl::components::PAUSE);
+    shot!(ui, "query-mistaken");
     fill(&mut ui, "SELECT * FROM Film\nWHERE titel = 'Heat'");
     ui.press(KeyCode::Enter);
     shot!(ui, "query-refused");
@@ -425,6 +431,11 @@ async fn what_is_opened_over_it_is_drawn_as_it_was() {
     ui.press(KeyCode::Esc);
     ui.press(KeyCode::Char(' '));
     shot!(ui, "keys-pending");
+    ui.press(KeyCode::Esc);
+    ui.app.perform(Action::ShowKeys);
+    shot!(ui, "keys");
+    typed(&mut ui, "sort");
+    shot!(ui, "keys-found");
     ui.press(KeyCode::Esc);
     ui.app.perform(Action::OpenPalette);
     shot!(ui, "palette");
@@ -1185,7 +1196,7 @@ async fn the_status_bar_is_drawn_as_it_was() {
             _ => {}
         }
         let said = (Some("level one".to_owned()), Some("3 rows".to_owned()), Some("1 download".to_owned()));
-        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, said.0, said.1, said.2, &link, &Theme::default());
+        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, said.0, said.1, said.2, &link, &[], &Theme::default());
         terminal.draw(draw).expect("it draws");
         shot(&terminal, &format!("link-{name}"));
     }

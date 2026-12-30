@@ -151,7 +151,8 @@ M25.
   `shql_scan_names_filters_and_refuses_a_key` runs.
 - **`scan_once_client` records the time the driver waited for a page**, not a page's own round
   trip, since several streams' pages are in flight at once; and its end's `partitions` counts rows.
-- **shoalctl's completion offers nothing for a `SCAN`.** It completes a `SELECT`'s tables and fields.
+- ~~**shoalctl's completion offers nothing for a `SCAN`.** It completes a `SELECT`'s tables and fields.~~ It completes a `SCAN` and its aggregates
+  [since 2026-12-25](../operations/shoalctl.md#autocompletion).
 - **Keywords are matched as `SELECT`'s are**, and a table's name is case sensitive.
 
 ## Invariants to uphold

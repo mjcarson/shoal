@@ -169,6 +169,11 @@ pub enum AppEvent<S: QuerySupport> {
         /// The watch, which tells it from one the tab has since stopped
         watch: Uuid,
     },
+    /// Nothing may have been typed in a tab's query for a pause, so it is to be judged if nothing was
+    TypingPaused {
+        /// The tab
+        tab_id: Uuid,
+    },
     /// Objects of a bucket a tab browses, or why its listing ended
     BucketPage {
         /// The tab

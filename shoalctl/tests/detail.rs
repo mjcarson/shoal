@@ -547,7 +547,9 @@ async fn a_staged_edit_and_a_deleted_row_are_seen_in_both() {
     assert!(drawn.contains("overview  typed ") && drawn.contains("1 edit staged"), "{drawn}");
     let yellow = |ui: &films::Session| {
         let buffer = ui.terminal.backend().buffer();
-        buffer.content().iter().filter(|cell| cell.fg == Color::Yellow && cell.symbol() == "y").count()
+        // the status bar and the rule over it hint keys in that colour, `y` among them
+        let over_bar = buffer.content().len() - 2 * usize::from(buffer.area.width);
+        buffer.content()[..over_bar].iter().filter(|cell| cell.fg == Color::Yellow && cell.symbol() == "y").count()
     };
     assert_eq!(yellow(&ui), 1);
     // the pane shows it too, beside its cell, which has the cursor's own colours while that is on it

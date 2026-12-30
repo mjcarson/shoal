@@ -36,5 +36,5 @@
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

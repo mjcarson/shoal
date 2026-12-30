@@ -3,7 +3,7 @@
 //! **What is run and what is only judged are parsed here alike**, so a saved query marked broken is one the query box would
 //! refuse, and no other.
 
-use shoal::client::ShqlParseError;
+use shoal::client::{ShqlFix, ShqlParseError};
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::queries::parser::{self, ParsedWrite};
 use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan};
@@ -69,7 +69,7 @@ pub const WATCH_ROWS: u64 = 1_000;
 ///
 /// * `query` - The statement
 /// * `word` - The word, in capitals
-fn after<'a>(query: &'a str, word: &str) -> Option<&'a str> {
+pub(super) fn after<'a>(query: &'a str, word: &str) -> Option<&'a str> {
     let statement = query.trim_start();
     let first = statement.get(..word.len()).filter(|first| first.eq_ignore_ascii_case(word))?;
     let rest = &statement[first.len()..];
@@ -105,6 +105,18 @@ pub(crate) fn found_none<S: QuerySupport>(query: &str, table: &str) -> Grid {
     let columns = S::table_columns(table).filter(|_| whole).unwrap_or_default();
     let names: Vec<&str> = columns.iter().map(|column| column.name).collect();
     Grid::of_rows::<S, _>(table, &names)
+}
+
+/// What a statement another is of was refused for, pointing into the whole of it
+///
+/// # Arguments
+///
+/// * `error` - What it was refused for
+/// * `before` - How much of the whole statement comes before it, in bytes
+/// * `query` - The whole statement
+fn within(error: ShqlParseError, before: usize, query: &str) -> ShqlParseError {
+    let fix = error.fix.map(|fix| fix.after(before));
+    ShqlParseError::new(error.message, before + error.start, before + error.end, query).with_fix(fix)
 }
 
 /// The word a statement that says where another would be sent begins with
@@ -261,8 +273,9 @@ impl<S: QuerySupport> Statement<S> {
             let why = "EXPLAIN takes a SELECT or a write, such as EXPLAIN SELECT * FROM Movie WHERE id = 1";
             return Err(ShqlParseError::new(why, start, before, query));
         }
-        let parsed = Self::parse(of)
-            .map_err(|error| ShqlParseError::new(error.message, before + error.start, before + error.end, query))?;
+        // it takes no scan, so it is offered none in its statement's place
+        let taken = |fix: &ShqlFix| !fix.apply(of).is_some_and(|fixed| parser::is_scan(&fixed));
+        let parsed = Self::parse(of).map_err(|error| within(ShqlParseError { fix: error.fix.filter(taken), ..error }, before, query))?;
         match parsed {
             Statement::Get(bound) | Statement::Write(_, bound) => Ok(Statement::Explain { statement: named.to_owned(), query: bound }),
             Statement::Scan(_) | Statement::List(_) | Statement::Ordered(_) => {
@@ -303,8 +316,7 @@ impl<S: QuerySupport> Statement<S> {
         }
         let of = of.trim_start();
         let before = place(of);
-        let parsed = Self::parse(of)
-            .map_err(|error| ShqlParseError::new(error.message, before + error.start, before + error.end, query))?;
+        let parsed = Self::parse(of).map_err(|error| within(error, before, query))?;
         let endless = match parsed {
             // a select is answered whole, and an aggregate reads to its end for one total
             Statement::Get(_) => false,

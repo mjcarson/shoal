@@ -78,7 +78,7 @@ pub use objects::{BucketHandle, ObjectFile, ObjectInfo, Objects, PutOptions, DEF
 pub use shoal_proto::shared::listing::ListedObject;
 use messages::{BatchStamps, ClientMsg, ClientStamps, Framing};
 pub use shoal_proto::client::{
-    ChannelError, ConnectError, Errors, FromShoal, QuerySuceededOpts, ShqlParseError,
+    ChannelError, ConnectError, Errors, FromShoal, QuerySuceededOpts, ShqlFix, ShqlParseError,
 };
 use shoal_proto::shared::auth::scram::{ClientStep, ScramClient};
 use shoal_proto::shared::auth::{AuthError, Credentials};

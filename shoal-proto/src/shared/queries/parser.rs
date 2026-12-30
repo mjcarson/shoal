@@ -19,7 +19,8 @@
 //! limit      := "LIMIT" ws1 digits
 //! value      := string | float | integer | boolean | null
 //! string     := "'" { any character except "'" | "''" } "'"
-//! float      := ["-" | "+"] digits "." digits
+//! float      := ["-" | "+"] digits ( "." digits [exponent] | exponent )
+//! exponent   := ("e" | "E") ["-" | "+"] digits
 //! integer    := ["-" | "+"] digits
 //! boolean    := "true" | "false"
 //! null       := "null"
@@ -178,7 +179,7 @@
 //!   condition, and an `INSERT` takes one row.
 //! - A `WHERE` clause is mandatory, and it must constrain a partition key.
 //! - A string literal's only escape is a quote written twice.
-//! - Floats need digits on both sides of the point and have no exponent form.
+//! - A float needs digits on both sides of its point: `.5` and `5.` are refused, each with the float it is offered instead.
 
 use serde_json::Value;
 use std::any;
@@ -187,17 +188,23 @@ use winnow::combinator::{alt, opt};
 use winnow::prelude::*;
 use winnow::token::{take_till, take_while};
 
-use crate::client::ShqlParseError;
+use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::levels::LatencyLevel;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+mod fix;
+#[cfg(feature = "shql-complete")]
+mod hint;
+#[cfg(feature = "shql-complete")]
+mod paint;
 mod write;
 
 #[cfg(test)]
 mod tests;
 
-pub use complete::{analyze, CompletionContext, Expecting, ExpectingWrite};
+pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
+pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
 
 pub use write::{
     check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,
@@ -208,6 +215,10 @@ pub use write::{
 
 #[cfg(feature = "shql-complete")]
 pub use complete::{suggest, Completions, Suggestion, SuggestionKind};
+#[cfg(feature = "shql-complete")]
+pub use hint::{schema_hint, HintField, Need, SchemaHint};
+#[cfg(feature = "shql-complete")]
+pub use paint::{paint, Paint, Painted, KEYWORDS};
 
 /// One literal in a where clause, and the span it occupied in the query
 #[derive(Debug, Clone)]
@@ -816,15 +827,16 @@ pub fn check_key_product(
 /// # Arguments
 ///
 /// * `fields` - The key's fields, in declaration order
+/// * `clause` - Where the `WHERE` clause that has to name them was written, which is blamed
 /// * `query` - The original query string, for error reporting
-pub fn missing_partition_key(fields: &[&str], query: &str) -> ShqlParseError {
+pub fn missing_partition_key(fields: &[&str], clause: Span, query: &str) -> ShqlParseError {
     ShqlParseError::new(
         format!(
             "Missing partition key in WHERE clause: name every field of {}",
             composite_key_name(fields)
         ),
-        0,
-        query.len(),
+        clause.0,
+        clause.1,
         query,
     )
 }
@@ -982,10 +994,19 @@ fn null_literal(input: &mut &str) -> winnow::Result<Value> {
         .parse_next(input)
 }
 
+/// Parse the exponent of a float: its `e`, a sign if it has one, and its digits
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+fn exponent(input: &mut &str) -> winnow::Result<()> {
+    (alt(("e", "E")), opt(alt(("-", "+"))), digit1).void().parse_next(input)
+}
+
 /// Parse a floating-point number
 ///
-/// Parses a number with a decimal point (e.g., 3.14, -0.5, +42.0). A literal too large to be
-/// represented as a finite `f64` is a parse error rather than a panic.
+/// Parses a number with a decimal point, an exponent or both (e.g., 3.14, -0.5, 1e9, 2.5e-3). A literal
+/// too large to be represented as a finite `f64` is a parse error rather than a panic.
 ///
 /// # Arguments
 ///
@@ -995,19 +1016,106 @@ fn null_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// A Value::Number containing the parsed float on success, or a parse error
 fn float_number(input: &mut &str) -> winnow::Result<Value> {
-    (opt(alt(("-", "+"))), digit1, ".", digit1)
-        .try_map(
-            |(sign, int_part, _, dec_part): (Option<&str>, &str, &str, &str)| {
-                // rebuild the literal with its sign so we can parse it as one float
-                let float_str = format!("{}{}.{}", sign.unwrap_or(""), int_part, dec_part);
-                // parse the literal, failing this branch if it does not fit in an f64
-                let value: f64 = float_str.parse().map_err(|_| InvalidNumber)?;
-                // json has no representation for infinity or NaN so reject those too
-                let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
-                Ok::<Value, InvalidNumber>(Value::Number(number))
-            },
-        )
+    // a point with digits after it and maybe an exponent, or an exponent alone
+    let fraction = alt(((".", digit1, opt(exponent)).void(), exponent));
+    (opt(alt(("-", "+"))), digit1, fraction)
+        // the literal as written, which is one float as Rust reads one too
+        .take()
+        .try_map(|literal: &str| {
+            // parse the literal, failing this branch if it does not fit in an f64
+            let value: f64 = literal.parse().map_err(|_| InvalidNumber)?;
+            // json has no representation for infinity or NaN so reject those too
+            let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
+            Ok::<Value, InvalidNumber>(Value::Number(number))
+        })
         .parse_next(input)
+}
+
+/// Why a number that was meant as a float is not one
+struct RefusedNumber {
+    /// How long the number is as it was written, in bytes
+    len: usize,
+    /// What is wrong with it, and the form it should have taken
+    why: &'static str,
+    /// The float it was meant as, where only one could have been
+    meant: Option<String>,
+}
+
+impl RefusedNumber {
+    /// Read the number some input begins with, if it is written as a float and is none
+    ///
+    /// [`value`] reads as much of such a number as is an integer, and what is left is then blamed as though it had
+    /// nothing to do with the number, so this is asked first
+    /// ([Resolved #29](../../../../docs/src/appendix/resolved/shql-float-exponent.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The input a value is about to be read from
+    fn read(input: &str) -> Option<Self> {
+        // how many digits are at the front of some text
+        let digits = |text: &str| text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        // the sign, and the digits before the point
+        let unsigned = input.strip_prefix(['-', '+']).unwrap_or(input);
+        let sign = &input[..input.len() - unsigned.len()];
+        let (whole, mut rest) = unsigned.split_at(digits(unsigned));
+        // the point, and the digits after it
+        let mut decimals = None;
+        if let Some(after) = rest.strip_prefix('.') {
+            let (found, left) = after.split_at(digits(after));
+            decimals = Some(found);
+            rest = left;
+        }
+        // what holds no digit is no number, and is refused as whatever else it is
+        if whole.is_empty() && decimals.is_none_or(str::is_empty) {
+            return None;
+        }
+        // the exponent, whose digits may be missing, unless its `e` is the start of a word
+        let mut power = None;
+        let from_exponent = rest;
+        if let Some(after) = rest.strip_prefix(['e', 'E']) {
+            let unsigned = after.strip_prefix(['-', '+']).unwrap_or(after);
+            let found = digits(unsigned);
+            if found > 0 || !after.starts_with(is_ident_continue) {
+                power = Some(found);
+                rest = &unsigned[found..];
+            }
+        }
+        let len = input.len() - rest.len();
+        let exponent = &from_exponent[..from_exponent.len() - rest.len()];
+        // digits missing on either side of the point are the noughts they stand for
+        if let Some(decimals) = decimals.filter(|decimals| whole.is_empty() || decimals.is_empty()) {
+            let or_nought = |digits: &str| if digits.is_empty() { "0".to_owned() } else { digits.to_owned() };
+            let meant = format!("{sign}{}.{}{exponent}", or_nought(whole), or_nought(decimals));
+            // which is what was meant only if nothing else is wrong with it
+            let meant = Some(meant).filter(|meant| RefusedNumber::read(meant).is_none());
+            let why = "a float has digits on both sides of its point, as 0.5 and 2.5e-3 do";
+            return Some(RefusedNumber { len, why, meant });
+        }
+        // an exponent of no digits is no exponent
+        if power == Some(0) {
+            let why = "an exponent has digits after its 'e', as those of 1e9 and 2.5e-3 do";
+            return Some(RefusedNumber { len, why, meant: None });
+        }
+        // and what is a float in form may be past the largest there is
+        let float = decimals.is_some() || power.is_some();
+        if float && input[..len].parse::<f64>().is_ok_and(f64::is_infinite) {
+            return Some(RefusedNumber { len, why: "it is larger than a float can hold", meant: None });
+        }
+        None
+    }
+
+    /// The refusal of the statement this number is in, which blames the number alone
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - What the number was given for
+    /// * `start` - Where the number starts in the statement
+    /// * `original` - The statement
+    fn refuse(self, what: &str, start: usize, original: &str) -> ShqlParseError {
+        let end = start + self.len;
+        let message = format!("Expected a value for {what}, and '{}' is not one: {}", &original[start..end], self.why);
+        ShqlParseError::new(message, start, end, original).with_fix(self.meant.map(|meant| ShqlFix::new(start, end, meant)))
+    }
 }
 
 /// Parse an integer number
@@ -1137,6 +1245,26 @@ fn select_from<'s>(input: &mut &'s str) -> winnow::Result<(Option<String>, Strin
         .parse_next(input)
 }
 
+/// Where the word at the start of some input ends, in bytes
+///
+/// A word is a run of what an identifier may hold, or else whatever there is up to the next whitespace. Input that is over, or
+/// that begins with whitespace, begins with no word.
+///
+/// # Arguments
+///
+/// * `input` - The input the word is at the start of
+fn word_len(input: &str) -> usize {
+    // what is left once each kind of run is taken off the front
+    let after_name = input.trim_start_matches(is_ident_continue);
+    let after_run = input.trim_start_matches(|c: char| !c.is_whitespace());
+    // a name ends where it ends, whatever is written against it
+    if after_name.len() < input.len() {
+        input.len() - after_name.len()
+    } else {
+        input.len() - after_run.len()
+    }
+}
+
 /// The keyword joining one comparison in a WHERE clause to the next
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Connective {
@@ -1179,6 +1307,10 @@ fn where_value<'a>(
 ) -> Result<WhereValue, ShqlParseError> {
     // track the position before and after parsing the value
     let start = original.len() - input.len();
+    // a float written wrong is refused whole, before the integer it begins with is taken for it
+    if let Some(refused) = RefusedNumber::read(input) {
+        return Err(refused.refuse(&format!("field '{field}'"), start, original));
+    }
     // parse the value we are checking
     let literal = value.parse_next(input).map_err(|_| {
         ShqlParseError::at_position(
@@ -1470,6 +1602,14 @@ fn dedup_values(condition: &mut WhereClause) {
     });
 }
 
+/// A comparison, or several joined by `OR`, and where it was written
+struct Written {
+    /// The clause it was parsed to
+    clause: WhereClause,
+    /// Where the last of it ends in the original query string
+    end: usize,
+}
+
 /// Fold the AND joined conditions naming one field into a single clause
 ///
 /// **A field may only be named twice when the two conditions bound opposite ends of one
@@ -1486,14 +1626,23 @@ fn dedup_values(condition: &mut WhereClause) {
 ///
 /// * `conditions` - The conditions in this WHERE clause, in the order they were written
 /// * `original` - The original complete query string (used to build the suggestion)
+///
+/// # Errors
+///
+/// Any other repeat. Two sets of values on one field are offered their `IN` list as the fix.
 fn merge_field_clauses(
-    conditions: Vec<WhereClause>,
+    conditions: Vec<Written>,
     original: &str,
 ) -> Result<Vec<WhereClause>, ShqlParseError> {
     // build the one clause per field this WHERE clause comes down to
     let mut merged: Vec<WhereClause> = Vec::with_capacity(conditions.len());
+    // where the condition that started each clause ends, and where the condition before this one does
+    let mut ends: Vec<usize> = Vec::with_capacity(conditions.len());
+    let mut before = 0;
     // fold each condition into the clause for the field it names, or start that clause
-    for condition in conditions {
+    for Written { clause: condition, end } in conditions {
+        // the AND joining this condition on starts where the one before it ended
+        let joined = std::mem::replace(&mut before, end);
         // take this condition apart so its field can be looked up while its constraint moves
         let WhereClause {
             field,
@@ -1510,6 +1659,7 @@ fn merge_field_clauses(
                 field_end,
                 constraint,
             });
+            ends.push(end);
             continue;
         };
         // decide what naming this field a second time meant
@@ -1526,6 +1676,16 @@ fn merge_field_clauses(
                     .chain(next.iter())
                     .map(|found| &original[found.start..found.end])
                     .collect();
+                // the fix is that list where the field was first named, each value once, and this condition gone
+                let mut once: Vec<&str> = Vec::with_capacity(literals.len());
+                for literal in &literals {
+                    if !once.contains(literal) {
+                        once.push(literal);
+                    }
+                }
+                let between = &original[ends[index]..joined];
+                let with = format!("{field} IN ({}){between}", once.join(", "));
+                let fix = ShqlFix::new(merged[index].field_start, end, with);
                 return Err(ShqlParseError::new(
                     format!(
                         "'{}' is constrained twice by AND. Several values for one field are a \
@@ -1537,7 +1697,8 @@ fn merge_field_clauses(
                     field_start,
                     field_end,
                     original,
-                ));
+                )
+                .with_fix(Some(fix)));
             }
             // a value and a range are two different questions about one field
             _ => {
@@ -1666,21 +1827,25 @@ fn where_conditions<'a>(
         )
     })?;
     // parse the first of any comparisons in this query
-    let mut conditions = vec![comparison(input, original)?];
+    let first = comparison(input, original)?;
+    let mut conditions = vec![Written { clause: first, end: original.len() - input.len() }];
     // continue to parse any comparisons chained onto this clause
     while let Some(joined) = connective(input) {
         // parse the comparison that keyword joined on
         let next = comparison(input, original)?;
+        let end = original.len() - input.len();
         // place this comparison according to the keyword that joined it
         match joined {
             // AND constrains another field, so this is a condition of its own
-            Connective::And => conditions.push(next),
+            Connective::And => conditions.push(Written { clause: next, end }),
             // OR gives the field the previous comparison named another value it may take
             Connective::Or => {
                 // the condition we just parsed is the one this OR extends
-                let previous = conditions
+                let written = conditions
                     .last_mut()
                     .expect("a where clause always has a first condition");
+                written.end = end;
+                let previous = &mut written.clause;
                 // an OR across two fields asks for rows outside any partition we named, and
                 // the only access path is by partition key, so there is nothing to answer
                 // the other side of it with
@@ -1765,10 +1930,14 @@ pub struct ParsedProjection {
 pub struct ParsedSelect {
     /// The name of the table this query is for
     pub table_name: String,
+    /// Where that name was written, for the error the binder raises when no table has it
+    pub table_span: Span,
     /// The projection this query asked for, or None if it wrote a star
     pub projection: Option<ParsedProjection>,
     /// The uncategorized conditions in this query
     pub conditions: Vec<WhereClause>,
+    /// Where the whole `WHERE` clause was written, for the error the binder raises when it names no partition key
+    pub where_span: Span,
     /// Optional limit on the number of results to return
     pub limit: Option<usize>,
 }
@@ -1799,12 +1968,18 @@ impl ParsedSelect {
         let select_start = query.len() - parsable.len();
         // parse the SELECT <projection> FROM <table> clause
         let (projected, table_name) = select_from.parse_next(&mut parsable).map_err(|e| {
-            ShqlParseError::at_position(
+            // what is left begins with the word the clause could not take, so that word alone is blamed
+            let start = query.len() - parsable.len();
+            ShqlParseError::new(
                 format!("Expected SELECT <projection> FROM <table>: {}", e),
-                0,
+                start,
+                start + word_len(parsable),
                 query,
             )
         })?;
+        // the table's name is the last thing that clause consumed, so it ends where parsing has got to
+        let table_end = query.len() - parsable.len();
+        let table_span = (table_end - table_name.len(), table_end);
         // find where a named projection was written, so a name no table declared can be shown
         let projection = projected.map(|name| {
             // the projection follows the SELECT keyword and the whitespace after it
@@ -1826,8 +2001,12 @@ impl ParsedSelect {
                 query,
             ));
         }
+        // remember where the clause starts, at its keyword rather than the whitespace before it
+        let where_start = query.len() - parsable.trim_start().len();
         // parse the conditions making up the WHERE clause
         let conditions = where_conditions(&mut parsable, query)?;
+        // the clause ends with its last comparison, not with any whitespace read looking for another
+        let where_end = query[..query.len() - parsable.len()].trim_end().len();
         // parse any whitespace after the WHERE clause
         ws.parse_next(&mut parsable)
             .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
@@ -1865,8 +2044,10 @@ impl ParsedSelect {
         // return the successfully parsed query structure
         Ok(ParsedSelect {
             table_name,
+            table_span,
             projection,
             conditions,
+            where_span: (where_start, where_end),
             limit,
         })
     }
@@ -1891,6 +2072,8 @@ impl ParsedSelect {
 pub struct ParsedScan {
     /// The name of the table this scan reads
     pub table_name: String,
+    /// Where that name was written, for the error the binder raises when no table has it
+    pub table_span: Span,
     /// The uncategorized conditions of its WHERE clause, none when it has no clause
     pub conditions: Vec<WhereClause>,
     /// Optional limit on the number of rows to hand out
@@ -2107,6 +2290,16 @@ pub enum AggregateFunction {
 }
 
 impl AggregateFunction {
+    /// Every name a function is spelled by, in the order they are offered in
+    pub(crate) const NAMED: [(&'static str, Self); 6] = [
+        ("COUNT", AggregateFunction::Count),
+        ("SUM", AggregateFunction::Sum),
+        ("MIN", AggregateFunction::Min),
+        ("MAX", AggregateFunction::Max),
+        ("AVG", AggregateFunction::Avg),
+        ("APPROX_COUNT_DISTINCT", AggregateFunction::ApproxCountDistinct),
+    ];
+
     /// The function a name spells, ignoring case
     ///
     /// # Arguments
@@ -2114,17 +2307,10 @@ impl AggregateFunction {
     /// * `name` - The name
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [
-            ("COUNT", AggregateFunction::Count),
-            ("APPROX_COUNT_DISTINCT", AggregateFunction::ApproxCountDistinct),
-            ("SUM", AggregateFunction::Sum),
-            ("MIN", AggregateFunction::Min),
-            ("MAX", AggregateFunction::Max),
-            ("AVG", AggregateFunction::Avg),
-        ]
-        .into_iter()
-        .find(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
-        .map(|(_, function)| function)
+        Self::NAMED
+            .iter()
+            .find(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
+            .map(|(_, function)| *function)
     }
 
     /// The function's name, as SHQL spells it
@@ -2455,6 +2641,7 @@ impl ParsedScan {
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
             ShqlParseError::at_position(format!("Expected SCAN <table>: {}", e), table_start, query)
         })?;
+        let table_span = (table_start, query.len() - parsable.len());
         // a declared order's placement value and bounds, which name no filter and no aggregate (F169)
         let ordered = if starts_with_keyword(parsable.trim_start(), "UNDER") {
             let at = query.len() - parsable.len();
@@ -2555,6 +2742,7 @@ impl ParsedScan {
         }
         Ok(ParsedScan {
             table_name,
+            table_span,
             conditions,
             limit,
             aggregates,

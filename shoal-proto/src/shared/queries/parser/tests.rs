@@ -79,6 +79,63 @@ fn parses_a_complete_query() {
 }
 
 #[test]
+/// A statement keeps where its table was named, whatever is written before it (item 49)
+fn a_statement_keeps_where_its_table_was_named() {
+    for query in [
+        "SELECT * FROM Movie WHERE id = 1",
+        " \n select Movies   from\tMovie WHERE id = 1",
+        "SELECT * FROM 映画 WHERE id = 1",
+    ] {
+        let parsed = parse(query);
+        assert_eq!(&query[parsed.table_span.0..parsed.table_span.1], parsed.table_name, "{query}");
+    }
+    for query in ["SCAN Movie", "  scan  COUNT(*), SUM(Movie) FROM  Movie", "SCAN Movie UNDER id = 1"] {
+        let parsed = ParsedScan::new(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(&query[parsed.table_span.0..parsed.table_span.1], "Movie", "{query}");
+        // the last of the name, where it is written twice
+        assert_eq!(parsed.table_span.0, query.rfind("Movie").expect("it is named"), "{query}");
+    }
+}
+
+#[test]
+/// A `SELECT` keeps where its whole `WHERE` clause was written, and none of what is around it (item 49)
+fn a_select_keeps_where_its_where_clause_was_written() {
+    for (query, clause) in [
+        ("SELECT * FROM Movie WHERE id = 1", "WHERE id = 1"),
+        (" SELECT * FROM Movie \n where id = 1  LIMIT 5;", "where id = 1"),
+        ("SELECT * FROM Movie WHERE title = 'a LIMIT 1 ' ;", "WHERE title = 'a LIMIT 1 '"),
+        ("SELECT * FROM Movie WHERE title = '映画' AND id IN (1, 2) ", "WHERE title = '映画' AND id IN (1, 2)"),
+        ("SELECT * FROM Movie WHERE id = 1\n  OR id = 2\nLIMIT 5", "WHERE id = 1\n  OR id = 2"),
+    ] {
+        let parsed = parse(query);
+        assert_eq!(&query[parsed.where_span.0..parsed.where_span.1], clause, "{query}");
+    }
+}
+
+#[test]
+/// A `SELECT` that does not parse blames the word parsing stopped at, and nothing past it (item 49)
+fn a_failed_select_blames_the_word_it_stopped_at() {
+    for (query, at, word) in [
+        // a statement of no kind there is, wherever it begins
+        ("PICK * FROM Movie WHERE id = 1", 0, "PICK"),
+        (" \n PICK * FROM Movie WHERE id = 1", 3, "PICK"),
+        ("映画 * FROM Movie WHERE id = 1", 0, "映画"),
+        // a keyword misspelt further on
+        ("SELECT * FORM Movie WHERE id = 1", 9, "FORM"),
+        // what no word is, up to the next whitespace
+        ("SELECT title, year FROM Movie WHERE id = 1", 12, ","),
+        ("SELECT * FROM 'Movie' WHERE id = 1", 14, "'Movie'"),
+        // and nothing at all where the statement only stops short
+        ("SELECT *", 8, ""),
+        ("SELECT * FROM ", 14, ""),
+        ("", 0, ""),
+    ] {
+        let error = ParsedSelect::new(query).expect_err("a statement that is wrong parsed");
+        assert_eq!((error.start, &query[error.start..error.end]), (at, word), "{query}");
+    }
+}
+
+#[test]
 /// The LIMIT clause and the trailing semicolon are both optional
 fn limit_and_semicolon_are_optional() {
     // parse a query with neither a limit nor a semicolon
@@ -217,6 +274,82 @@ fn parses_float_literals() {
     // a negative float
     let negative = parse_one("SELECT * FROM Movie WHERE rating = -0.5");
     assert_eq!(negative.first().as_f64(), Some(-0.5));
+}
+
+#[test]
+/// A float may be written with an exponent, with a point or without one
+fn parses_floats_with_an_exponent() {
+    for (typed, float) in [
+        ("1e9", 1e9),
+        ("1E9", 1e9),
+        ("1e+9", 1e9),
+        ("2.5e-3", 2.5e-3),
+        ("-1.5E+3", -1500.0),
+        ("+1e0", 1.0),
+        ("1e007", 1e7),
+        ("1.7976931348623157e308", f64::MAX),
+        // too small to be told from nothing, which rounds as any other digit a float cannot hold does
+        ("1e-400", 0.0),
+    ] {
+        let query = format!("SELECT * FROM Movie WHERE rating = {typed} LIMIT 1");
+        let condition = parse_one(&query);
+        // it is a float even where it is whole, and is where it was written
+        assert_eq!(condition.first(), &Value::from(float), "{typed}");
+        let found = &values_of(&condition)[0];
+        assert_eq!(&query[found.start..found.end], typed);
+    }
+    // in a list and at the end of a range
+    let list = parse_one("SELECT * FROM Movie WHERE rating IN (1e1, 2, 3.5e0)");
+    let values: Vec<&Value> = list.values().map(|found| &found.value).collect();
+    assert_eq!(values, [&Value::from(10.0), &Value::from(2), &Value::from(3.5)]);
+    let range = parse_one("SELECT * FROM Movie WHERE rating > 1e-1");
+    assert_eq!(range_of(&range).lower.as_ref().expect("a lower bound").value.value, Value::from(0.1));
+}
+
+#[test]
+/// A number that is no float is blamed whole, by a refusal that says what a float looks like
+fn a_malformed_float_is_refused_by_the_form_it_takes() {
+    let sides = "digits on both sides of its point";
+    let exponent = "digits after its 'e'";
+    let large = "larger than a float can hold";
+    for (typed, says, fixed) in [
+        (".5", sides, Some("0.5")),
+        ("5.", sides, Some("5.0")),
+        ("-.5", sides, Some("-0.5")),
+        ("+5.", sides, Some("+5.0")),
+        (".5e3", sides, Some("0.5e3")),
+        ("5.E-3", sides, Some("5.0E-3")),
+        // more than one thing is wrong with these, so no one rewrite is implied
+        (".5e", sides, None),
+        ("5.e400", sides, None),
+        ("1e", exponent, None),
+        ("1e+", exponent, None),
+        ("2.5E-", exponent, None),
+        ("1e400", large, None),
+        ("-1.5e999", large, None),
+    ] {
+        for (before, after) in [("rating = ", " AND id = 1"), ("rating IN (1, ", ", 2)"), ("rating >= ", ""), ("id = 1 OR id = ", "")] {
+            let query = format!("SELECT * FROM Movie WHERE {before}{typed}{after}");
+            let error = ParsedSelect::new(&query).expect_err("it is refused");
+            assert!(error.message.contains("Expected a value for field") && error.message.contains(says), "{query}: {error}");
+            assert_eq!(&query[error.start..error.end], typed, "{query}: {error}");
+            // and what it offers is that number written right, and nothing else changed
+            let applied = error.fix.map(|fix| fix.apply(&query).expect("it is of this query"));
+            let right = fixed.map(|fixed| format!("SELECT * FROM Movie WHERE {before}{fixed}{after}"));
+            assert_eq!(applied, right, "{query}");
+            if let Some(right) = right {
+                parse(&right);
+            }
+        }
+    }
+    // a word against a number is no exponent, and is still what is left over
+    assert!(parse_err("SELECT * FROM Movie WHERE id = 1else").contains("trailing input: 'else'"));
+    // and what holds no digit is no number at all
+    for typed in [".", "-", "-.", "e9"] {
+        let error = ParsedSelect::new(&format!("SELECT * FROM Movie WHERE id = {typed}")).expect_err("it is refused");
+        assert!(error.message.contains("must be a quoted string"), "{typed}: {error}");
+        assert_eq!(error.fix, None, "{typed}");
+    }
 }
 
 #[test]
@@ -1245,4 +1378,92 @@ fn a_statement_names_its_latency_level_with_at() {
     let error = within(ParsedSelect::new(rest).unwrap_err(), query, rest);
     assert_eq!(error.input, query);
     assert!(error.start >= query.len() - rest.len(), "{error:?}");
+}
+
+/// The nearest name is the one a slip away, in any case, and none where two are as near or none is near
+#[test]
+fn the_nearest_name_is_the_one_meant() {
+    let known = ["Film", "Seat", "Reading", "日本語"];
+    for (written, meant) in [
+        // a letter changed, left out, put in, and two swapped
+        ("Folm", Some("Film")),
+        ("Fil", Some("Film")),
+        ("Filmm", Some("Film")),
+        ("Flim", Some("Film")),
+        // case alone, however much of it
+        ("FILM", Some("Film")),
+        ("reading", Some("Reading")),
+        // two slips in a longer name, and not in a short one
+        ("Raedin", Some("Reading")),
+        ("Fxxm", None),
+        // letters of any width are one each
+        ("日木語", Some("日本語")),
+        ("Movie", None),
+        ("", None),
+    ] {
+        assert_eq!(nearest(written, known), meant, "{written}");
+    }
+    // two as near are none, unless a third is nearer
+    assert_eq!(nearest("cat", ["bat", "hat"]), None);
+    assert_eq!(nearest("cat", ["bat", "hat", "Cat"]), Some("Cat"));
+    // a name of one letter is no misspelling of another
+    assert_eq!(nearest("a", ["b"]), None);
+}
+
+/// A field given twice by `AND` is offered its `IN` list where it was first named, and the rest of the clause as it was
+#[test]
+fn a_field_given_twice_is_offered_its_list() {
+    for (clause, fixed) in [
+        ("id = 1 AND id = 2", "id IN (1, 2)"),
+        ("a = 1 AND b = 2 AND a = 3", "a IN (1, 3) AND b = 2"),
+        ("b = 2 AND a = 1 AND a = 3 AND c = 4 LIMIT 5;", "b = 2 AND a IN (1, 3) AND c = 4 LIMIT 5;"),
+        // whichever way either was written, and each value once
+        ("a IN (1, 2) AND a = 3", "a IN (1, 2, 3)"),
+        ("a = 1 OR a = 2 AND a IN ( 2 , 4 )", "a IN (1, 2, 4)"),
+        ("a = 1 AND a = 1", "a IN (1)"),
+        // a string is as it was typed, and so is a clause of several lines
+        ("a = 'it''s' AND a = 'AND é'", "a IN ('it''s', 'AND é')"),
+        ("a = 1\n  AND b = 2\n  AND a = 3\nLIMIT 1", "a IN (1, 3)\n  AND b = 2\nLIMIT 1"),
+    ] {
+        for before in ["SELECT * FROM T WHERE ", "SCAN T WHERE "] {
+            let query = format!("{before}{clause}");
+            let error = match before.starts_with("SCAN") {
+                true => ParsedScan::new(&query).expect_err("it is refused"),
+                false => ParsedSelect::new(&query).expect_err("it is refused"),
+            };
+            let applied = error.fix.expect("it is offered a fix").apply(&query).expect("it is of this query");
+            assert_eq!(applied, format!("{before}{fixed}"));
+            assert!(ParsedSelect::new(&applied.replacen("SCAN T", "SELECT * FROM T", 1)).is_ok(), "{applied}");
+        }
+    }
+    // three are two fixes, one after the other
+    let query = "SELECT * FROM T WHERE a = 1 AND a = 2 AND a = 3";
+    let once = ParsedSelect::new(query).expect_err("refused").fix.expect("a fix").apply(query).expect("it applies");
+    let twice = ParsedSelect::new(&once).expect_err("refused").fix.expect("a fix").apply(&once).expect("it applies");
+    assert_eq!(twice, "SELECT * FROM T WHERE a IN (1, 2, 3)");
+}
+
+/// A refusal that does not say which of several rewrites was meant offers none
+#[test]
+fn a_refusal_with_no_one_rewrite_offers_none() {
+    for query in [
+        "SELECT * FROM T WHERE a = 1 AND a > 2",
+        "SELECT * FROM T WHERE a > 1 AND a > 2",
+        "SELECT * FROM T WHERE a = 1 OR b = 2",
+        "SELECT * FROM T WHERE a = ",
+        "PICK * FROM T",
+    ] {
+        assert_eq!(ParsedSelect::new(query).expect_err("it is refused").fix, None, "{query}");
+    }
+}
+
+/// A fix is put in no text it is not of
+#[test]
+fn a_fix_of_another_text_does_not_apply() {
+    let fix = crate::client::ShqlFix::new(1, 3, "x");
+    assert_eq!(fix.apply("abcd").as_deref(), Some("axd"));
+    // past its end, and inside a character
+    assert_eq!(fix.apply("ab"), None);
+    assert_eq!(fix.apply("日本"), None);
+    assert_eq!(fix.after(2).apply("__abcd").as_deref(), Some("__axd"));
 }

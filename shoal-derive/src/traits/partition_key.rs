@@ -155,9 +155,11 @@ pub fn add(
             /// # Arguments
             ///
             /// * `conditions` - The where clauses of the query
+            /// * `clause` - Where the whole `WHERE` clause was written, which a missing key is blamed on
             /// * `query` - The original query string, for error reporting
             pub fn shql_build_partition_keys(
                 conditions: &[::shoal::shared::queries::parser::WhereClause],
+                clause: (usize, usize),
                 query: &str,
             ) -> Result<
                 Vec<<Self as ::shoal::shared::traits::PartitionKeySupport>::PartitionKey>,
@@ -186,8 +188,8 @@ fn single_partition_keys(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenS
             .find(|condition| condition.field == #field_name)
             .ok_or_else(|| ::shoal::client::ShqlParseError::new(
                 "Missing partition key in WHERE clause".to_string(),
-                0,
-                query.len(),
+                clause.0,
+                clause.1,
                 query,
             ))?;
         // a partition is located by its exact key, so there is nothing to bound it with
@@ -232,6 +234,6 @@ fn composite_partition_keys(fields: &[(syn::Ident, syn::Type)]) -> proc_macro2::
     quote! {
         #read
         // every query has to say which partitions it reads
-        keys.ok_or_else(|| ::shoal::shared::queries::parser::missing_partition_key(FIELDS, query))
+        keys.ok_or_else(|| ::shoal::shared::queries::parser::missing_partition_key(FIELDS, clause, query))
     }
 }

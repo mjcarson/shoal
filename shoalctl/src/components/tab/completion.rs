@@ -44,7 +44,9 @@ impl CompletionState {
     ///
     /// Anything worth offering is offered, even with nothing typed yet — every position in the
     /// grammar that allows something unbounded, like a number or the body of a string, hands
-    /// back no suggestions at all, so an empty list is the only gate the menu needs.
+    /// back no suggestions at all, so an empty list is one gate the menu needs.
+    /// The other is a statement that runs as it stands: an open menu takes the enter that would run it, so over one it opens
+    /// only when it is asked for.
     ///
     /// # Arguments
     ///
@@ -57,7 +59,7 @@ impl CompletionState {
         }
         self.word_start = completions.word_start;
         self.word_end = completions.word_end;
-        self.items = completions.items;
+        self.items = if completions.whole && !forced { Vec::new() } else { completions.items };
         // preselect the best match so enter always has something to accept
         self.cursor = if self.items.is_empty() { None } else { Some(0) };
         self.scroll = 0;

@@ -213,12 +213,13 @@ fn means(keymap: &Keymap, context: Context, code: KeyCode, modifiers: KeyModifie
 /// * `app` - The UI to draw
 fn overlay(app: &mut App<KeyDbClient>) -> Vec<(String, String)> {
     let mut terminal =
-        Terminal::new(TestBackend::new(100, 40)).expect("failed to build a terminal");
+        Terminal::new(TestBackend::new(100, 60)).expect("failed to build a terminal");
     terminal
         .draw(|frame| app.render(frame))
         .expect("failed to draw the UI");
     let buffer = terminal.backend().buffer().clone();
-    (0..40)
+    // tall enough for every action to have a line of one column
+    (0..60)
         .filter_map(|y| {
             // the overlay is the only thing drawn on its background
             let line: String = (0..100)
@@ -514,6 +515,8 @@ fn no_key_is_handled_outside_the_keymap() {
             );
         }
     }
+    // a directory lists its files in no order
+    naming.sort();
     assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 
@@ -885,15 +888,9 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                 let mut app = over_rows(keymap.clone()).await;
                 app.tabs.act(Action::ToggleSelecting);
                 app.tabs.act(Action::MoveDown);
-                if does.contains("suggestion") {
-                    // the menu's keys are pressed over an open menu
-                    app.query_focused = true;
-                    keys(&mut app, "SELECT * FROM Mov").await;
-                } else {
-                    // a query to clear, and the rest are pressed after the space
-                    app.tabs.tabs[0].query = "SELECT".to_owned();
-                    keys(&mut app, " ").await;
-                }
+                // a query to clear, and the key is pressed after the space
+                app.tabs.tabs[0].query = "SELECT".to_owned();
+                keys(&mut app, " ").await;
                 // a pane has a size to be split once it was drawn
                 overlay(&mut app);
                 let (code, modifiers) = listed_key(key);
@@ -969,15 +966,6 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),
-                    // the one table on offer is selected again, the menu wrapping around to it
-                    "Next suggestion" | "Previous suggestion" => {
-                        tab.completion
-                            .selected()
-                            .is_some_and(|item| item.text == "Movie")
-                            && tab.query.ends_with("Mov")
-                    }
-                    "Accept the suggestion" => tab.query == "SELECT * FROM Movie ",
-                    "Close the suggestions" => !tab.completion.is_open(),
                     "Forget the keys pressed so far" => overlay(&mut app).is_empty(),
                     other => panic!("the overlay lists '{other}', which this test does not check"),
                 };

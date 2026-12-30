@@ -201,6 +201,12 @@ fn client_half_with_a_bucket_links_no_engine() {
             message.contains("bucket Posters generated"),
             "{table} was refused as something else: {message}"
         );
+        // and the table's name alone is blamed, by a scan as by a select (item 49)
+        let scan = format!("SCAN {table}");
+        let scanned = <CheckDbClient as QuerySupport>::parse_scan(&scan).expect_err("a scan of a bucket's table parsed");
+        for error in [refused, scanned] {
+            assert_eq!(&error.input[error.start..error.end], table, "{message}");
+        }
     }
     // a bucket's tables are no benchmark's to load or drive
     use shoal::shared::dataset::DatasetSupport;
@@ -425,8 +431,10 @@ fn shql_refuses_a_composite_key_named_in_part() {
     assert!(message.contains("'year', 'id' are part of the composite partition key"), "{message}");
     assert_eq!(blamed, "month");
     // and a query naming none is told what the key is
-    let (message, _) = refused("SELECT * FROM Release WHERE title = 'The Matrix'");
+    let (message, blamed) = refused("SELECT * FROM Release WHERE title = 'The Matrix' LIMIT 3");
     assert!(message.contains("Missing partition key") && message.contains("(year, month, id)"), "{message}");
+    // the clause that has to name it blamed, and no more of the query (item 49)
+    assert_eq!(blamed, "WHERE title = 'The Matrix'");
     // a partition is found by its exact key, so no field of one is given a range
     let (message, blamed) = refused("SELECT * FROM Release WHERE year = 1999 AND month > 3 AND id = 603");
     assert!(message.contains("'month'") && message.contains("cannot be given a range"), "{message}");
@@ -1121,6 +1129,39 @@ fn a_conditional_write_binds_to_the_typed_query() {
     let twice = vec![WriteField::new("title", "x"), WriteField::new("title", "y")];
     let error = built(twice).expect_err("a field named twice bound");
     assert_eq!((error.message.as_str(), error.span), ("'title' is named twice", None));
+}
+
+/// A float is bound as it is written, its exponent with it, and one that is malformed is refused by the form it takes
+/// ([Resolved #29](../../docs/src/appendix/resolved/shql-float-exponent.md))
+#[test]
+fn a_float_binds_with_its_exponent() {
+    use shoal_client_check::{FilmFilter, FilmGet, WriteCheckDbClient};
+    for (typed, float) in [("1e9", 1e9), ("2.5e-3", 2.5e-3), ("-1.5E+3", -1500.0), ("1e0", 1.0)] {
+        // a read's filter is the typed query's, byte for byte
+        let query = format!("SELECT * FROM Film WHERE id = 1 AND rating = {typed}");
+        let bound = WriteCheckDbClient::parse(&query).unwrap_or_else(|error| panic!("'{query}': {error}"));
+        let filter = FilmFilter {
+            rating: Some(vec![float]),
+            ..FilmFilter::default()
+        };
+        assert_eq!(wire(&bound), wire(&FilmGet::new(vec![1]).filters(filter).into()), "{query}");
+        // and a write's value is
+        let statement = format!("UPDATE Film SET rating = {typed} WHERE id = 1");
+        let bound = WriteCheckDbClient::parse_write(&statement).unwrap_or_else(|error| panic!("'{statement}': {error}"));
+        let plain = format!("UPDATE Film SET rating = {float:?} WHERE id = 1");
+        let plain = WriteCheckDbClient::parse_write(&plain).unwrap_or_else(|error| panic!("'{plain}': {error}"));
+        assert_eq!(wire(&bound), wire(&plain), "{statement}");
+    }
+    // a malformed one says what a float looks like
+    let query = "SELECT * FROM Film WHERE id = 1 AND rating = .5";
+    let error = WriteCheckDbClient::parse(query).expect_err("a float with no digit before its point bound");
+    assert!(error.message.contains("a float has digits on both sides of its point, as 0.5 and 2.5e-3 do"), "{error}");
+    assert_eq!(&query[error.start..error.end], ".5");
+    // and a float is no whole number, however whole it is, which is said of all of it
+    let query = "SELECT * FROM Film WHERE id = 1e9";
+    let error = WriteCheckDbClient::parse(query).expect_err("a float bound to a whole number's field");
+    assert!(error.message.contains("Type mismatch for field 'id'"), "{error}");
+    assert_eq!(&query[error.start..error.end], "1e9");
 }
 
 /// An `IF` names any field but those of the key, which are refused by their role (F190)

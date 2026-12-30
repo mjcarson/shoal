@@ -13,11 +13,14 @@ use ratatui::{
 };
 use rkyv::Archive;
 use shoal::traits::QuerySupport;
+use std::ops::Range;
 use std::time::Instant;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::Tab;
+use super::error::{QueryError, fix_said};
+use super::grid::cut;
 use super::progress::Cost;
+use super::{Tab, TabKind, highlight, schema_hint};
 use crate::app::QueryResult;
 use crate::session::Session;
 use crate::theme::{Role, Theme};
@@ -244,7 +247,11 @@ pub fn layout_query(query: &str, hint: &str, cursor: usize, width: u16) -> Query
 /// The query input component
 ///
 /// Displays a text input box for entering queries.
-pub struct TabQueryBar;
+#[derive(Debug, Clone, Default)]
+pub struct TabQueryBar {
+    /// The key that puts a mistake's fix in the query, where one does now
+    pub fix_key: Option<String>,
+}
 
 impl TabQueryBar {
     /// Create a new query input component
@@ -253,7 +260,7 @@ impl TabQueryBar {
     ///
     /// A new QueryInput instance
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Get the number of columns a query box has for text between its borders
@@ -337,7 +344,7 @@ impl TabQueryBar {
         Some((from, to))
     }
 
-    /// Build the line a row is drawn as, underlining the part of it an error covers
+    /// Build the line a row is drawn as, each part of it in its colour and underlining the part an error covers
     ///
     /// The underline is a style on the cells the query is already drawn into rather than
     /// anything added to the text, so a query drawn under an error is the same characters in
@@ -346,33 +353,72 @@ impl TabQueryBar {
     /// # Arguments
     ///
     /// * `row` - The row being drawn
+    /// * `painted` - The parts of the query that have a colour of their own, in order
     /// * `highlight` - The byte range of the query the error covers
     /// * `theme` - What it is drawn in
-    fn row_line(row: &QueryRow, highlight: Option<(usize, usize)>, theme: &Theme) -> Line<'static> {
+    fn row_line(row: &QueryRow, painted: &[(Range<usize>, Role)], highlight: Option<(usize, usize)>, theme: &Theme) -> Line<'static> {
         // the hint always trails the row dimmed, whatever the query in front of it is doing
         let hint = Span::styled(row.hint.clone(), theme.fg(Role::Muted));
-        // the style a query is drawn in when nothing is wrong with it
-        let plain = theme.fg(Role::Text);
-        // draw the row in one piece when no error lands on it
-        let Some((from, to)) = Self::row_span(row, highlight) else {
-            return Line::from(vec![Span::styled(row.text.clone(), plain), hint]);
-        };
-        // the style the offending part of a query is drawn in
-        let marked = theme.fg(Role::Error)
-            .add_modifier(Modifier::UNDERLINED);
-        // split the row around the part the error covers
-        Line::from(vec![
-            Span::styled(row.text[..from].to_string(), plain),
-            Span::styled(row.text[from..to].to_string(), marked),
-            Span::styled(row.text[to..].to_string(), plain),
-            hint,
-        ])
+        // the parts that land on this row, in its own text
+        let parts: Vec<(usize, usize, Role)> = painted
+            .iter()
+            .filter_map(|(span, role)| Self::row_span(row, Some((span.start, span.end))).map(|(from, to)| (from, to, *role)))
+            .collect();
+        let wrong = Self::row_span(row, highlight);
+        // cut the row wherever a part or the error begins or ends
+        let mut cuts: Vec<usize> = parts.iter().flat_map(|(from, to, _)| [*from, *to]).collect();
+        cuts.extend(wrong.iter().flat_map(|(from, to)| [*from, *to]));
+        cuts.extend([0, row.text.len()]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut spans: Vec<Span> = cuts
+            .windows(2)
+            .map(|cut| {
+                let (from, to) = (cut[0], cut[1]);
+                let style = match wrong {
+                    // what is wrong is marked over whatever colour it has
+                    Some((start, end)) if start <= from && to <= end => theme.fg(Role::Error).add_modifier(Modifier::UNDERLINED),
+                    // and what is between two parts is plain text
+                    _ => {
+                        let part = parts.iter().find(|(start, end, _)| *start <= from && to <= *end);
+                        theme.fg(part.map_or(Role::Text, |(_, _, role)| *role))
+                    }
+                };
+                Span::styled(row.text[from..to].to_string(), style)
+            })
+            .collect();
+        spans.push(hint);
+        Line::from(spans)
+    }
+
+    /// The line that names a mistake in the bottom rule and its fix after it, or nothing where there is no room for any of it
+    ///
+    /// The message is what is cut to the room there is, since the fix says the more of the two. Where a fix would leave the message
+    /// under half of it, the message stands alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `mistake` - The mistake
+    /// * `query` - The query it is in
+    /// * `width` - The columns there are for it
+    /// * `theme` - What it is drawn in
+    /// * `key` - The key that puts its fix in the query, if one does now
+    fn mistake_line(mistake: &QueryError, query: &str, width: usize, theme: &Theme, key: Option<&str>) -> Option<Line<'static>> {
+        // a space at either end keeps it off the rule it is drawn in
+        let room = width.checked_sub(2).filter(|room| *room > 0)?;
+        let message = mistake.line(query);
+        // a rule's own line parts the two
+        let fix = mistake.fixed(query).map(|(fix, _)| format!("─ {} ", fix_said(key, &fix.with)));
+        let fix = fix.filter(|fix| fix.width() * 2 <= room).unwrap_or_default();
+        let message = cut(&message, false, room - fix.width());
+        Some(Line::from(vec![Span::styled(format!(" {message} "), theme.fg(Role::Error)), Span::styled(fix, theme.fg(Role::Text))]))
     }
 
     /// Render the query input to the frame
     ///
-    /// Displays the current query text with a cursor, wrapped to the width of the box. Where an
-    /// error points at part of the query, that part is drawn red and underlined.
+    /// Displays the current query text with a cursor, wrapped to the width of the box, each word in
+    /// the colour of what it is and each field in its role's. Where an error points at part of the
+    /// query, that part is drawn red and underlined over whatever colour it has.
     ///
     /// # Arguments
     ///
@@ -407,29 +453,44 @@ impl TabQueryBar {
         // scroll the box so the row the cursor is on is always in view
         let visible = usize::from(area.height.saturating_sub(2)).max(1);
         let scroll = (layout.cursor_row + 1).saturating_sub(visible);
+        // what is wrong with it as it is typed is said only while nothing else is, such as why it could not be run
+        let mistake = tab.diagnosis.of(&tab.query).filter(|_| tab.error.is_none());
         // work out which part of the query an error is pointing at, if one is
-        let highlight = tab
+        let wrong = tab
             .error
             .as_ref()
+            .or(mistake)
             .and_then(|error| error.highlight_span(&tab.query));
+        // what each part of the query is drawn in, but for a cluster tab's line, which is an operation and no query
+        let painted = match tab.kind {
+            TabKind::Query => highlight::painted::<S>(&tab.query, tab.query_cursor),
+            _ => Vec::new(),
+        };
         // build a line for each visible row, dimming the part that has not been typed yet
         let lines: Vec<Line> = layout
             .rows
             .iter()
             .skip(scroll)
             .take(visible)
-            .map(|row| Self::row_line(row, highlight, theme))
+            .map(|row| Self::row_line(row, &painted, wrong, theme))
             .collect();
+        // the box, which says whose it is
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.fg(border))
+            .title(Line::from(" Query ").style(theme.fg(border).add_modifier(Modifier::BOLD)));
+        // and in its bottom rule the mistake in the query, or what it may say, but for a cluster tab's, whose line is an operation
+        let width = usize::from(Self::inner_width(area.width));
+        let hint = match (tab.kind, mistake) {
+            (TabKind::Query, Some(mistake)) => Self::mistake_line(mistake, &tab.query, width, theme, self.fix_key.as_deref()),
+            (TabKind::Query, None) => schema_hint::line::<S>(&tab.query, width, theme),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            block = block.title_bottom(hint);
+        }
         // build the input widget
-        let input = Paragraph::new(lines)
-            .style(theme.fg(Role::Text))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme.fg(border))
-                    .title(" Query ")
-                    .title_style(theme.fg(border).add_modifier(Modifier::BOLD)),
-            );
+        let input = Paragraph::new(lines).style(theme.fg(Role::Text)).block(block);
         // render the input
         frame.render_widget(input, area);
         // work out where the cursor ended up, accounting for the border and any scrolling

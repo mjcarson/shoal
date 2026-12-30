@@ -30,10 +30,10 @@ use serde_json::{Map, Value};
 use winnow::prelude::*;
 
 use super::{
-    ColumnInfo, ColumnRole, field_roles, identifier, is_ident_continue, starts_with_in, string_literal, value,
-    ws,
+    ColumnInfo, ColumnRole, RefusedNumber, field_roles, identifier, is_ident_continue, rename, starts_with_in,
+    string_literal, value, ws,
 };
-use crate::client::ShqlParseError;
+use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::queries::{Conditional, ConditionalWrite};
 use crate::shared::traits::TableSchemaSupport;
 
@@ -59,6 +59,8 @@ pub struct WriteError {
     pub message: String,
     /// The part of the statement to blame, if it has text and one part of it is
     pub span: Option<Span>,
+    /// The one rewrite this refusal asks for, if it asks for one
+    pub fix: Option<ShqlFix>,
 }
 
 impl WriteError {
@@ -72,7 +74,19 @@ impl WriteError {
         WriteError {
             message: message.into(),
             span,
+            fix: None,
         }
+    }
+
+    /// Offer a fix with this error, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `fix` - The rewrite this refusal asks for, if it asks for one
+    #[must_use]
+    pub fn with_fix(mut self, fix: Option<ShqlFix>) -> Self {
+        self.fix = fix;
+        self
     }
 
     /// Turn this into the error a parse gives, pointing into the text it came from
@@ -86,7 +100,7 @@ impl WriteError {
     pub fn into_parse_error(self, statement: &str) -> ShqlParseError {
         // blame the whole statement when nothing narrower is known
         let (start, end) = self.span.unwrap_or((0, statement.len()));
-        ShqlParseError::new(self.message, start, end, statement)
+        ShqlParseError::new(self.message, start, end, statement).with_fix(self.fix)
     }
 }
 
@@ -451,6 +465,10 @@ impl<'a> Reader<'a> {
         }
         if self.input.starts_with('{') {
             return self.map(what, depth);
+        }
+        // a float written wrong is refused whole, before the integer it begins with is taken for it
+        if let Some(refused) = RefusedNumber::read(self.input) {
+            return Err(refused.refuse(what, self.at(), self.original));
         }
         // remember what is left, so a literal that runs on into a word points at its start
         let before = self.input;
@@ -901,7 +919,7 @@ fn write_literal(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Value::Null => f.write_str("null"),
         Value::Bool(flag) => write!(f, "{flag}"),
         // a float is written with a point, which is what parses it back as a float, and never with the
-        // exponent serde_json would give it, which SHQL has no literal for
+        // exponent serde_json would give it, though SHQL reads one
         Value::Number(number) if number.is_f64() => {
             let digits = number.as_f64().unwrap_or_default().to_string();
             let point = if digits.contains('.') { "" } else { ".0" };
@@ -1079,11 +1097,13 @@ fn refuse_field<T: TableSchemaSupport>(
 ) -> WriteError {
     let name = &field.name;
     // a field is refused by what it was declared to do, and any other name as unknown
-    let message = match field_roles::<T>(table, name) {
-        Some(what) => format!("'{name}' is {what}, {why}. Valid fields are: {valid:?}"),
-        None => format!("Unknown field '{name}'. Valid fields are: {valid:?}"),
+    let Some(what) = field_roles::<T>(table, name) else {
+        // and one that is unknown is offered the nearest the clause may name
+        let fix = field.name_span.and_then(|span| rename(name, span, valid.iter().copied()));
+        let message = format!("Unknown field '{name}'. Valid fields are: {valid:?}");
+        return WriteError::new(message, field.name_span).with_fix(fix);
     };
-    WriteError::new(message, field.name_span)
+    WriteError::new(format!("'{name}' is {what}, {why}. Valid fields are: {valid:?}"), field.name_span)
 }
 
 /// Check the key a write names: every partition and sort field of its table, and nothing else

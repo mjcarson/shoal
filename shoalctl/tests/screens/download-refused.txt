@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]│[Magenta]LIST[White] Posters [DarkGray]│
 [DarkGray]└─┘
 [Magenta]┌Results─┐
 [Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]│
@@ -40,5 +40,5 @@
 [DarkGray]┌Transfers (esc clears them)─┐
 [DarkGray]│[Green]✓ /tmp/shoalctl-screens-#/downloads/a # object downloaded, # B read in #t[] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] download · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

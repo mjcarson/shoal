@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ↻ ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]WATCH #t SELECT * FROM Film WHERE id IN (#, #, #, #, #) [DarkGray]│
-[DarkGray]└─┘
+[DarkGray]│[Magenta]WATCH[White] [LightBlue]#t[White] [Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] Film [Magenta]WHERE[White] [Yellow]id[White] [Magenta]IN[White] [DarkGray]([LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray])[White] [DarkGray]│
+[DarkGray]└ [Cyan BOLD]Film[DarkGray] · partition id u# · filter [Green]title[DarkGray] String ─┘
 [Magenta]┌Results (watching every #t · run #)─┐
 [Magenta]│[DarkGray] # │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
 [Magenta]│[Green BOLD]* [DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [Green BOLD] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
@@ -36,5 +36,5 @@
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -111,19 +111,27 @@ pub enum Role {
     JsonNumber,
     /// `true`, `false` and `null` in JSON
     JsonLiteral,
-    /// A field of a table's partition key, which nothing draws yet
+    /// A field of a table's partition key
     PartitionKey,
-    /// A field of its sort key, which nothing draws yet
+    /// A field of its sort key
     SortKey,
-    /// A field a query may filter by, which nothing draws yet
+    /// A field a query may filter by
     Filter,
+    /// A word of SHQL's or of shoalctl's own in a query
+    Keyword,
+    /// A literal in one
+    Value,
+    /// An operator, a bracket or a separator in one
+    Punctuation,
+    /// A word in one where a field is to be named, that the table has no field of
+    Unknown,
     /// What marks a session that can write
     Writes,
 }
 
 impl Role {
     /// Every role, in the order they are declared in
-    pub const ALL: [Role; 45] = [
+    pub const ALL: [Role; 49] = [
         Role::Background,
         Role::Text,
         Role::Muted,
@@ -168,6 +176,10 @@ impl Role {
         Role::PartitionKey,
         Role::SortKey,
         Role::Filter,
+        Role::Keyword,
+        Role::Value,
+        Role::Punctuation,
+        Role::Unknown,
         Role::Writes,
     ];
 
@@ -219,6 +231,10 @@ impl Role {
             Role::PartitionKey => "partition_key",
             Role::SortKey => "sort_key",
             Role::Filter => "filter",
+            Role::Keyword => "keyword",
+            Role::Value => "value",
+            Role::Punctuation => "punctuation",
+            Role::Unknown => "unknown",
             Role::Writes => "writes",
         }
     }
@@ -280,6 +296,11 @@ impl Role {
             Role::PartitionKey => Color::Yellow,
             Role::SortKey => Color::Cyan,
             Role::Filter => Color::Green,
+            Role::Keyword => Color::Magenta,
+            // the terminal's plain blue is hard to read on black
+            Role::Value => Color::LightBlue,
+            Role::Punctuation => Color::DarkGray,
+            Role::Unknown => Color::Red,
             Role::Writes => Color::Magenta,
         }
     }
@@ -328,8 +349,8 @@ impl Theme {
     #[must_use]
     pub fn fg(&self, role: Role) -> Style {
         let style = Style::new().fg(self.colour(role));
-        // with no colour, what stands out by one is bold: what has the keys, a name, a match and a key
-        let stands_out = matches!(role, Role::Focus | Role::Writes | Role::Typed | Role::Header | Role::Match | Role::Keys);
+        // with no colour, what stands out by one is bold: what has the keys, a name, a match, a key and a query's keywords
+        let stands_out = matches!(role, Role::Focus | Role::Writes | Role::Typed | Role::Header | Role::Match | Role::Keys | Role::Keyword);
         if self.colourless && stands_out { style.add_modifier(Modifier::BOLD) } else { style }
     }
 

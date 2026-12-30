@@ -36,5 +36,5 @@
 [Magenta]│[White] [Red]│✗ []SCAN Book [Red]│[Magenta]│
 [Magenta]│[White] [Red]│ Server { query_id: Some(#…│[Magenta]│
 [Magenta]└─[Red]└─[DarkGray] space j opens it [Red]┘[Magenta]┘
-[Magenta]─
+[Magenta]─ [Yellow]space q[DarkGray] query · [Yellow]tab[DarkGray] schema · [Yellow]ctrl-k[DarkGray] find · [Yellow]space t[DarkGray] new tab · [Yellow]q[DarkGray] quit · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
