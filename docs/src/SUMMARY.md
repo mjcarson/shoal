@@ -246,6 +246,12 @@
   - [F179. The object store's executors by level](features/latency-levels-in-the-object-store.md)
   - [F180. The bench's levels and a node's figures by level](features/bench-latency-levels.md)
   - [F181. A Critical read's completion on the latency ring](features/latency-levels-latency-ring.md)
+  - [F182. A standalone node's figures](features/standalone-stats.md)
+  - [F183. Integers past 64 bits in SHQL](features/shql-wide-integers.md)
+  - [F184. Infinity and NaN in SHQL](features/shql-nonfinite-floats.md)
+  - [F185. A conditional write held to a `NaN`](features/conditions-on-a-nan.md)
+  - [F186. Grid values read back as what they are](features/typed-grid-values.md)
+  - [F187. Tabs named by what they query](features/tab-names.md)
   - [F188. SHQL's INSERT, UPDATE and DELETE](features/shql-writes.md)
   - [F189. Conditional writes in SHQL](features/shql-conditions.md)
   - [F190. A condition on any field of a row](features/conditions-on-any-field.md)
@@ -256,12 +262,6 @@
   - [F195. Totals of a partition, folded on its shard](features/partition-totals.md)
   - [F196. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
   - [F197. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
-  - [F182. A standalone node's figures](features/standalone-stats.md)
-  - [F183. Integers past 64 bits in SHQL](features/shql-wide-integers.md)
-  - [F184. Infinity and NaN in SHQL](features/shql-nonfinite-floats.md)
-  - [F185. A conditional write held to a `NaN`](features/conditions-on-a-nan.md)
-  - [F186. Grid values read back as what they are](features/typed-grid-values.md)
-  - [F187. Tabs named by what they query](features/tab-names.md)
 
 # Direction
 

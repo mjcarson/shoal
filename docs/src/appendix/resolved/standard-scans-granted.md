@@ -69,7 +69,8 @@ settled it with the user on 2026-12-29: **a level above a kind's default takes t
   level down, as a Critical one not admitted waits as Standard ([Resolved #538](critical-judged-by-table.md)), so an
   ungranted page is never taken ahead of Bulk work. A connection's relay admits none, so its fences wait behind Bulk.
 - **Wire 31, `STANDARD_GRANT_WIRE_VERSION`, gates committing it**, one more row in `Privileges::GATED`.
-  `PROTOCOL_VERSION` is 31 and no frame moved. Below 31 a grant or a revoke naming `standard` is refused whole at the
+  `PROTOCOL_VERSION` ~~is~~ went to 31, and to 39 on FileSystemSupport, where ShoalCtlImprovements' gates came after it
+  ([rolling compatibility](../../features/rolling-compatibility.md#clusters-activated-before-the-branches-met)), and no frame moved. Below 31 a grant or a revoke naming `standard` is refused whole at the
   proposer (`Privileges::committed_at`, [Resolved #540](grants-refused-below-their-wire.md)), a bootstrap holds it out
   of its seed, and `shoaladm` grants the inventory's again once an activation crosses 31
   ([Resolved #530](seeded-grants-on-crossing.md)). A standalone node grants it from its file at its start.

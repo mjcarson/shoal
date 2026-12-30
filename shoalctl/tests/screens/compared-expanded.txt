@@ -37,4 +37,4 @@
 [Magenta]│compared with New query (held): # only here, # only there, # differs[DarkGray] · # rows[] [Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]└─┘[DarkGray]└─┘
 [Magenta]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

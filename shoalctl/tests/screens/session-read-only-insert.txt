@@ -37,4 +37,4 @@
 [Cyan]│[] [Cyan]│
 [Cyan]└─┘
 [DarkGray]─ [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys ─
-[Black on Green BOLD] INSERT [] READ-ONLY[DarkGray] # as nobody no TLS schema #
+[Black on Green BOLD] INSERT [] READ-ONLY[White] latency: default [DarkGray] # as nobody no TLS schema #

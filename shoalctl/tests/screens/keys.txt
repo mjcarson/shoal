@@ -37,4 +37,4 @@
 [Cyan]│[DarkGray]lines # to # of # esc closes; a muted key does nothing from here[] [Cyan]│
 [Cyan]└─┘
 [Magenta]─ [Yellow]pagedown[DarkGray] further · [Yellow]pageup[DarkGray] back · [Yellow]esc[DarkGray] close[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

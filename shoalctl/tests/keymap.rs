@@ -11,6 +11,7 @@ use ratatui::backend::TestBackend;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::protocol;
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::traits::QuerySupport;
@@ -982,6 +983,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),
                     "Forget the keys pressed so far" => overlay(&mut app).is_empty(),
+                    // each kind's default moves on to Critical first (F173)
+                    "Move the tab's latency level on" => tab.latency == Some(LatencyLevel::Critical),
                     other => panic!("the overlay lists '{other}', which this test does not check"),
                 };
                 assert!(

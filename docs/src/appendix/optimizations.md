@@ -4,7 +4,9 @@ Work that would make Shoal faster, indexed the same way as [Known Issues](known-
 entry names what the code does, where, and why it costs. Item numbers are prefixed `O` and are
 never reused. O256 to O258 are taken since 2026-12-28 by ShoalCtlImprovements' O243 to O245, renumbered in
 reef since O243 to O245 here are other work, ~~so the next free is O259~~ and O259 since 2026-12-30 by item 547's
-finding, filed as O256 and renumbered as it moved to the filesystem plan, so the next free is O260.
+finding, filed as O256 and renumbered as it moved to the filesystem plan, ~~so the next free is O260~~ and O260 since
+2026-12-30 by ShoalCtlImprovements' O242, renumbered as it was put onto ScanSupport as FileSystemSupport, so the next
+free is O261.
 
 ~~**None of these are measured.** They come from reading the source, and they are ordered by the
 size of the argument for them, not by observed benefit. Anything here should be confirmed against

@@ -37,4 +37,4 @@
 [Magenta]│[DarkGray]tab next screen ← ↑ ↓ → select space f full screen [ ] window p freeze ? help[] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]tab[DarkGray] next screen · [Yellow]p[DarkGray] freeze · [Yellow]][DarkGray] longer · [Yellow]?[DarkGray] explain · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

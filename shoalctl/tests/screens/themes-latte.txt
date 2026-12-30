@@ -37,4 +37,4 @@
 [#8B5E90 on #EFF1F5]│[#4C4F69 on #EFF1F5] [#8B5E90 on #EFF1F5]│
 [#8B5E90 on #EFF1F5]└─┘
 [#8B5E90 on #EFF1F5]─ [#86684A on #EFF1F5]enter[#7B7E92 on #EFF1F5] keep · [#86684A on #EFF1F5]esc[#7B7E92 on #EFF1F5] go back · [#86684A on #EFF1F5]f#[#7B7E92 on #EFF1F5] keys[#8B5E90 on #EFF1F5] ─
-[#EFF1F5 on #8B5E90 BOLD] NORMAL [#7B7E92 on #EFF1F5] # as nobody no TLS schema #
+[#EFF1F5 on #8B5E90 BOLD] NORMAL [#4C4F69 on #EFF1F5] latency: default [#7B7E92 on #EFF1F5] # as nobody no TLS schema #

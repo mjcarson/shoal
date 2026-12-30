@@ -37,4 +37,4 @@
 [Cyan]│[] [Cyan]│
 [Cyan]└─┘
 [DarkGray]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys ─
-[Black on Blue BOLD] NORMAL [] READ-ONLY[DarkGray] # as nobody no TLS schema #
+[Black on Blue BOLD] NORMAL [] READ-ONLY[White] latency: default [DarkGray] # as nobody no TLS schema #

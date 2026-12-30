@@ -37,4 +37,4 @@
 [Yellow]│[DarkGray]enter exports, tab changes the format, esc closes[] [Yellow]│
 [Yellow]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] export · [Yellow]tab[DarkGray] format · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

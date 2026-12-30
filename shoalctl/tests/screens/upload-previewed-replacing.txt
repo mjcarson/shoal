@@ -41,4 +41,4 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] send · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] forget · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

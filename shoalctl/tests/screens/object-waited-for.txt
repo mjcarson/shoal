@@ -41,4 +41,4 @@
 [Magenta]│[DarkGray]d[] [Magenta]││[DarkGray]reading...[] [Magenta]│
 [Magenta]└─┘└─┘
 [Magenta]─ [Yellow]enter[DarkGray] open · [Yellow]h[DarkGray] up · [Yellow]x[DarkGray] mark · [Yellow]D[DarkGray] download · [Yellow]U[DarkGray] upload · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

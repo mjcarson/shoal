@@ -37,4 +37,4 @@
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] run · [Yellow]ctrl-space[DarkGray] complete · [Yellow]ctrl-r[DarkGray] history · [Yellow]ctrl-o[DarkGray] saved · [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [Magenta] ONE[DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [Magenta] ONE[DarkGray] # as nobody no TLS schema #

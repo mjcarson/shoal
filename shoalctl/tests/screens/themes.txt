@@ -37,4 +37,4 @@
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] keep · [Yellow]esc[DarkGray] go back · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

@@ -37,4 +37,4 @@
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]i[DarkGray] edit · [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [] score, all # rows loaded · sum # · mean # · least # · greatest # · # values · # nulls · # distinct[DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [] score, all # rows loaded · sum # · mean # · least # · greatest # · # values · # nulls · # distinct[DarkGray] # as nobody no TLS

@@ -37,4 +37,4 @@
 [#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
 [#B591AF on #2E3440]└─┘
 [#B591AF on #2E3440]─ [#EBCB8B on #2E3440]enter[#858D9E on #2E3440] keep · [#EBCB8B on #2E3440]esc[#858D9E on #2E3440] go back · [#EBCB8B on #2E3440]f#[#858D9E on #2E3440] keys[#B591AF on #2E3440] ─
-[#2E3440 on #B591AF BOLD] NORMAL [#858D9E on #2E3440] # as nobody no TLS schema #
+[#2E3440 on #B591AF BOLD] NORMAL [#D8DEE9 on #2E3440] latency: default [#858D9E on #2E3440] # as nobody no TLS schema #

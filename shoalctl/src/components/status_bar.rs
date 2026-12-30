@@ -319,23 +319,24 @@ mod tests {
         let whole = "10.0.0.1:12000 as admin  TLS  wire 29  schema 3fa9c1d2";
         let line = bar(120, None, &link);
         assert!(line.starts_with(" NORMAL ") && line.ends_with(&format!("  {whole}")), "{line}");
-        // to the column each fits in, and one less
-        let opening = " NORMAL   ".len();
+        // to the column each fits in, and one less, past the mode and the tab's latency level (F173)
+        let opening_text = format!(" NORMAL {}  ", StatusBar::level(None));
+        let opening = opening_text.len();
         let fits = |said: &str| u16::try_from(opening + said.len()).unwrap();
         let shorter = whole.strip_suffix("  schema 3fa9c1d2").unwrap();
         let shortest = shorter.strip_suffix("  wire 29").unwrap();
         assert!(bar(fits(whole), None, &link).ends_with(whole));
         assert!(bar(fits(whole) - 1, None, &link).ends_with(shorter));
         assert!(bar(fits(shorter) - 1, None, &link).ends_with(shortest));
-        assert_eq!(bar(fits(shortest), None, &link), format!(" NORMAL   {shortest}"));
-        assert_eq!(bar(12, None, &link), " NORMAL     ");
+        assert_eq!(bar(fits(shortest), None, &link), format!("{opening_text}{shortest}"));
+        assert_eq!(bar(u16::try_from(opening + 2).unwrap(), None, &link), format!("{opening_text}  "));
         // a selection's summary comes first while the node is there, and leaves room to say that it is not
         let summary = "3 rows · sum 6";
         assert_eq!(StatusBar::kept_for(&link), 0);
-        assert_eq!(bar(30, Some(summary), &link).trim_end(), format!(" NORMAL   {summary}"));
+        assert_eq!(bar(48, Some(summary), &link).trim_end(), format!("{opening_text}{summary}"));
         link.change(Change::Lost { since: Instant::now(), why: Some("connection refused".to_owned()) }, Instant::now());
         assert_eq!(StatusBar::kept_for(&link), "  lost 0s ago".len());
         assert!(bar(120, None, &link).ends_with("  10.0.0.1:12000 lost 0s ago, redialling: connection refused"));
-        assert!(bar(40, Some(summary), &link).ends_with("  lost 0s ago"));
+        assert!(bar(58, Some(summary), &link).ends_with("  lost 0s ago"));
     }
 }

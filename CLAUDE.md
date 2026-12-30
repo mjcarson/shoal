@@ -513,30 +513,23 @@ standalone node always has it.
 
 | Wire | What it gates | Wire | What it gates |
 |---|---|---|---|
-| 7 | conditional and object writes | 16 | chunk files sized by class |
-| 8 | devices committed | 17 | restore drives fenced |
-| 9 | stripes, pinned pools, the object lane | 18 | scans ([`CLIENT_CAP_SCANS`](code:shoal-proto/src/shared/protocol/scan/frames.rs::CLIENT_CAP_SCANS), the `scan` grant) |
-| 10 | moves and rebuilds | 19 | fields records |
-| 11 | scrubs | 20 | aggregates |
-| 12 | erasure coded pools | 21 | bucket listings |
-| 13 | rotational devices | 22 | ordered pages |
-| 14 | reclamation and device verbs | 23 | pieces packed past 128 records |
-| 15 | schema extension | 24 | snapshot format 4, partitions in pieces |
-| | | 25 | updates bounded at apply (`RowTooLarge`) |
-| | | 26 | every table's writes named by their key (item 453) |
-| | | 27 | a sorted partition's live rows in its map (O203) |
-| | | 28 | an archive map's runs paged, a block a step (O214) |
-| | | 29 | a scrub's steps count what they passed over (F172) |
-| | | 30 | the `critical` grant (F173) |
-| | | 31 | the `standard` grant (item 537) |
-| | | 32 | a write held to any field of its row (F190) |
-| | | 33 | an aggregate by group (F191) |
-| | | 34 | what a member runs, listed and stopped (F192) |
-| | | 35 | a table's largest and busiest partitions (F193) |
-| | | 36 | an aggregate by several fields (F194) |
-| | | 37 | a partition's totals (F195) |
-| | | 38 | whether a field has a value (F196) |
-| | | 39 | a write held to a `NaN` (F185) |
+| 7 | conditional and object writes | 24 | snapshot format 4, partitions in pieces |
+| 8 | devices committed | 25 | updates bounded at apply (`RowTooLarge`) |
+| 9 | stripes, pinned pools, the object lane | 26 | every table's writes named by their key (item 453) |
+| 10 | moves and rebuilds | 27 | a sorted partition's live rows in its map (O203) |
+| 11 | scrubs | 28 | an archive map's runs paged, a block a step (O214) |
+| 12 | erasure coded pools | 29 | a scrub's steps count what they passed over (F172) |
+| 13 | rotational devices | 30 | the `critical` grant (F173) |
+| 14 | reclamation and device verbs | 31 | the `standard` grant (item 537) |
+| 15 | schema extension | 32 | a write held to any field of its row (F190) |
+| 16 | chunk files sized by class | 33 | an aggregate by group (F191) |
+| 17 | restore drives fenced | 34 | what a member runs, listed and stopped (F192) |
+| 18 | scans ([`CLIENT_CAP_SCANS`](code:shoal-proto/src/shared/protocol/scan/frames.rs::CLIENT_CAP_SCANS), the `scan` grant) | 35 | a table's largest and busiest partitions (F193) |
+| 19 | fields records | 36 | an aggregate by several fields (F194) |
+| 20 | aggregates | 37 | a partition's totals (F195) |
+| 21 | bucket listings | 38 | whether a field has a value (F196) |
+| 22 | ordered pages | 39 | a write held to a `NaN` (F185) |
+| 23 | pieces packed past 128 records | | |
 
 ### Wire protocol
 

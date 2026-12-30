@@ -37,4 +37,4 @@
 [Magenta]│[] [Magenta]││[DarkGray]# lines[] [Magenta]│
 [Magenta]└─┘└─┘
 [Magenta]─ [Yellow]i[DarkGray] edit · [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [] overview, # of # rows loaded · # value · # nulls · # distinct · least {"cut": "final", "minut… · greatest {"cut": "final", "minut…[DarkGray] #
+[Black on Magenta BOLD] NORMAL [White] latency: default [] overview, # of # rows loaded · # value · # nulls · # distinct · least {"cut": "final", "minut… · greatest {"cut": "final", "minut…

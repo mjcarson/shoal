@@ -210,6 +210,35 @@ activation is asked for once `Members.wire.min_member` is the new version. A pin
 build's range is refused at validation; a pin below the cluster's activated version refuses to
 start.
 
+### Clusters activated before the branches met
+
+Until 2026-12-30 ScanSupport and ShoalCtlImprovements each numbered the wire versions past 27 for
+themselves. ScanSupport's 28 to 31 are [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)'s
+paged runs, [F172](scrub-shortfall.md)'s scrub steps, [F173](latency-levels-on-the-wire.md)'s `critical` grant and
+[Resolved #537](../appendix/resolved/standard-scans-granted.md)'s `standard` grant. ShoalCtlImprovements' 28 to 35 were
+what are now 32 to 39: [F190](conditions-on-any-field.md), [F191](grouped-aggregates.md),
+[F192](running-operations.md), [F193](hot-partitions.md), [F194](group-by-several-fields.md),
+[F195](partition-totals.md), [F196](null-tests.md) and [F185](conditions-on-a-nan.md). FileSystemSupport, the
+branch they met on, keeps ScanSupport's numbers and moves ShoalCtlImprovements' up by four, so `PROTOCOL_VERSION`
+is 39 there. An activated version is a number in the control log, and a build reads it by its own numbering, so what
+a cluster does on FileSystemSupport depends on the branch that activated it:
+
+- **A cluster built on ScanSupport, such as tmdb, upgrades in place**, at any version it activated: each means on
+  FileSystemSupport what it meant when it was activated. It rolls onto FileSystemSupport as onto any later build of
+  its own, and activates 32 to 39 once every member runs it.
+- **A cluster built on ShoalCtlImprovements and activated at 28 or above is destroyed and bootstrapped again**, and
+  its rows loaded or restored by table ([F49](backup-and-recovery.md)). The versions it activated named
+  ShoalCtlImprovements' features, and FileSystemSupport reads them as ScanSupport's: at 28 it would take the cluster
+  for one whose archive maps are paged, and at 32 for one that activated F190 when it had activated F194. Nothing in
+  the log says which branch moved it, so no build can tell the two apart. None such was kept when the branches met
+  (decided with the user on 2026-12-30).
+- **A cluster at 27 or below on either branch upgrades in place**: the branches parted at `86a58ca8`, at 27, so
+  every version to 27 means the same on both.
+
+ShoalCtlImprovements keeps its own numbers, so a cluster that stays on it is unaffected: only its move to
+FileSystemSupport is not rolling past 27. `every_wire_version_gates_one_thing` holds every gate to a version of its
+own and the newest to `PROTOCOL_VERSION`, so a number given twice fails a unit test rather than a cluster.
+
 ### The rollback matrix
 
 What is written by a build at 5 before and after the activation, and what a build at 4 does
@@ -412,6 +441,7 @@ taken and none is claimed; a change that touched the transport's bytes per frame
 | `activation_needs_every_member_at_the_wire` | `shoal-core/src/server/control/types.rs` | An activation applies with a member reported below it or not reported, lowers, re-judges a removed member, does not heal a record, or a member below the activated version is observed or admitted |
 | `the_transport_block_refuses_a_pin_outside_the_range` | `shoal-core/src/server/conf/cluster.rs` | A pin outside the build's range validates |
 | `an_unknown_format_is_refused` | `shoal-core/src/server/meta.rs` | A marker in another format is refused without saying it is never migrated in place and where the way out is |
+| `every_wire_version_gates_one_thing` | `shoal-proto/src/shared/protocol/tests.rs` | Two gates share a wire version, as ScanSupport's and ShoalCtlImprovements' did past 27 before they met, or a gate is past `PROTOCOL_VERSION` |
 
 ## Related
 

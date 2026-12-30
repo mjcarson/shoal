@@ -1617,3 +1617,45 @@ fn read_options_and_tokens_round_trip_on_the_wire() {
     assert_eq!(Flags::READ_OPTIONS.bits(), 1 << 5);
     assert_eq!(Flags::SESSION_TOKEN.bits(), 1 << 6);
 }
+
+/// Every wire version gates one thing, and the newest is the version this build speaks
+///
+/// ScanSupport and ShoalCtlImprovements each numbered the versions past 27 for themselves until they
+/// met as FileSystemSupport, where ShoalCtlImprovements' moved up by four
+/// ([rolling compatibility](../../../../docs/src/features/rolling-compatibility.md#clusters-activated-before-the-branches-met)).
+/// A version given twice, or a gate past `PROTOCOL_VERSION`, fails here rather than in a cluster.
+#[test]
+fn every_wire_version_gates_one_thing() {
+    // every gate the protocol declares, read from its own source so a new one cannot be left out
+    let source = include_str!("../protocol.rs");
+    let mut gates: Vec<(&str, u8)> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub const "))
+        .filter_map(|rest| rest.split_once("_WIRE_VERSION: u8 = "))
+        // the client lane's version is a count of its own, not a gate
+        .filter(|(name, _)| *name != "CLIENT")
+        .map(|(name, value)| (name, value.trim_end_matches(';').parse().expect("a wire version is a number")))
+        .collect();
+    // the source is read rightly only if it found the gates this test can name, the oldest, each
+    // branch's newest before they met, and the newest
+    for (name, value) in [
+        ("CONDITIONAL", super::CONDITIONAL_WIRE_VERSION),
+        ("STANDARD_GRANT", super::STANDARD_GRANT_WIRE_VERSION),
+        ("HELD", super::HELD_WIRE_VERSION),
+        ("NAN_HELD", super::NAN_HELD_WIRE_VERSION),
+    ] {
+        assert!(gates.contains(&(name, value)), "{name}_WIRE_VERSION, {value}, was not read from the source");
+    }
+    // no two gates share a version
+    gates.sort_by_key(|(_, value)| *value);
+    for pair in gates.windows(2) {
+        assert_ne!(
+            pair[0].1, pair[1].1,
+            "{}_WIRE_VERSION and {}_WIRE_VERSION are both {}",
+            pair[0].0, pair[1].0, pair[0].1
+        );
+    }
+    // and the newest is the version this build speaks
+    let (name, newest) = gates.last().copied().expect("the protocol declares gates");
+    assert_eq!(newest, super::PROTOCOL_VERSION, "{name}_WIRE_VERSION is the newest gate");
+}

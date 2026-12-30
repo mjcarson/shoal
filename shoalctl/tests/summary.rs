@@ -342,7 +342,7 @@ async fn an_unchanged_selection_is_folded_once() {
 #[tokio::test]
 async fn figures_that_do_not_fit_are_left_out_whole() {
     let mut ui = scanned("SCAN Film", 1_000, false).await;
-    let head = " NORMAL   runtime, all 1,000 rows loaded, more to read";
+    let head = " NORMAL  latency: default   runtime, all 1,000 rows loaded, more to read";
     let all = " · sum 500500 · mean 500.5 · least 1 · greatest 1000 · 1,000 values · 0 nulls · 1,000 distinct";
     let whole = format!("{head}{all}");
     // to the column it fits in exactly, and one less
@@ -351,10 +351,10 @@ async fn figures_that_do_not_fit_are_left_out_whole() {
     assert_eq!(bar(&mut ui), whole);
     widen(&mut ui, width - 1);
     assert_eq!(bar(&mut ui), whole.replace(" · 1,000 distinct", " · …"));
-    widen(&mut ui, 80);
+    widen(&mut ui, 98);
     assert_eq!(bar(&mut ui), format!("{head} · sum 500500 · …"));
     // with room for no figure, the rows are still said
-    widen(&mut ui, 60);
+    widen(&mut ui, 78);
     assert_eq!(bar(&mut ui), format!("{head} · …"));
     // and in the room a transfer's line leaves, which is there after it
     let bar = shoalctl::components::StatusBar::new(shoalctl::settings::Settings::default().access);

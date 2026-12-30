@@ -41,4 +41,4 @@
 [Yellow]│[DarkGray]a file or a directory; enter previews, esc closes[] [Yellow]│
 [Yellow]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] preview · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] INSERT [White] latency: default [DarkGray] # as nobody no TLS schema #

@@ -37,4 +37,4 @@
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] stage · [Yellow]ctrl-n[DarkGray] null · [Yellow]esc[DarkGray] drop · [Yellow]f#[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] INSERT [White] latency: default [DarkGray] # as nobody no TLS schema #

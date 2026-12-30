@@ -41,4 +41,4 @@
 [DarkGray]│[Green]✓ /tmp/shoalctl-screens-#/downloads/a # object downloaded, # B read in #t[] [DarkGray]│
 [DarkGray]└─┘
 [Magenta]─ [Yellow]enter[DarkGray] send · [Yellow]esc[DarkGray] forget · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

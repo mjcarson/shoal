@@ -37,4 +37,4 @@
 [Magenta]│[White] [Green]│ # rows in #t[] [Green]│[Magenta]│
 [Magenta]└─[Green]└─[DarkGray] space j opens it [Green]┘[Magenta]┘
 [Magenta]─ [Yellow]space q[DarkGray] query · [Yellow]tab[DarkGray] schema · [Yellow]ctrl-k[DarkGray] find · [Yellow]space t[DarkGray] new tab · [Yellow]q[DarkGray] quit · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [DarkGray] # as nobody no TLS schema #

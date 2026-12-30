@@ -37,4 +37,4 @@
 [DarkGray]│[White]↻ /tmp/shoalctl-screens-#/exports/books.csv # rows, # B[] [DarkGray]│
 [DarkGray]└─┘
 [Magenta]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
-[Black on Magenta BOLD] NORMAL [Cyan] # export[DarkGray] # as nobody no TLS schema #
+[Black on Magenta BOLD] NORMAL [White] latency: default [Cyan] # export[DarkGray] # as nobody no TLS schema #
