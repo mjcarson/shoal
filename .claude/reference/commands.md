@@ -280,6 +280,10 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 stalled_copies_of
 # `shoal`'s tests take through a dev-dependency and `shoal-client-check` takes for a time key in a client-only build
 cargo test -p shoal --test sort_key_types --test sort_key_times --test shql
 cargo test -p shoal-proto --lib --features chrono -- sort_key time::
+# a composite partition key named by SHQL (Resolved #41): the parsed get held to the typed get's bytes with no engine, a key
+# in part refused by name, and the same rows off a live node of both table kinds
+cargo test -p shoal-client-check --no-default-features --test client_half -- composite
+cargo test -p shoal --test composite_partition_keys
 # a projection may leave its table's partition key out (Resolved #365): one of a payload alone and one of a sort key
 # alone answer gets in their partitions' order across shards, out of an archive and through SHQL. A projection that
 # marks its key is held to its row's by type, and `ShoalProjection` does not require `PartitionKeySupport`
@@ -2457,6 +2461,10 @@ cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrol
 # shoalctl's grid of cells (2026-12-22): its cursor, selections and keys, what a frame formats, and each kind of
 # answer drawn, with no server
 cargo test -p shoalctl --test grid
+# a row shown whole beside the grid, and every row so (2026-12-23): each field's roles and type, a value of 64 KiB read to its
+# end, what a frame lays out, and edits and deletes seen in both, the last over `shoalctl/tests/films/mod.rs`
+cargo test -p shoalctl --test detail
+cargo test -p shoalctl --lib laid
 # shoalctl's keymap (2026-12-22): what each key does where, a user's own bindings, what the overlay lists, and that no
 # source but `keymap.rs` names a key; item 556's two rows, closing the first tab
 cargo test -p shoalctl --test keymap
@@ -2513,6 +2521,28 @@ cargo test -p tmdb-dataset --test shoalctl_uploads
 cargo test -p shoalctl --test deletes
 cargo test -p shoalctl --lib browser
 cargo test -p tmdb-dataset --test shoalctl_deletes
+# the schema's sidebar (2026-12-23), and a table counted from it: over a listener that answers nothing, and the TMDB schema's, which needs no node. By hand,
+# `space b` in the example above
+cargo test -p shoalctl --test sidebar
+cargo test -p tmdb-dataset --test shoalctl_sidebar
+# what each table and bucket holds, as the sidebar shows it (2026-12-23): its sums are unit tests, and the rest is over stub nodes
+# that answer `Stats`. The fixture row holds that the leader is asked signed in (Resolved #562)
+cargo test -p shoalctl --lib figures
+cargo test -p shoalctl --test figures
+cargo test -p shoal --test cluster_fixture -- a_followers_client_reads_the_leaders_figures_signed_in
+# the queries a cell implies, a count among them (2026-12-23): what each writes and binds to, its `LIMIT`, the tab it runs in, and which cells the
+# overlay offers it on, over a listener that answers nothing
+cargo test -p shoalctl --test drill
+# a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 561), and a
+# tab counting them; and a count's ten pages, each answered when the test lets it, for its running total, its cancel, its refusal
+# and a UI that is behind it
+cargo test -p shoalctl --test scan_pages
+# paging a scan in the grid (2026-12-23): when its next page is asked for, `G`, how it ended, and its progress line, whose
+# parts are unit tests
+cargo test -p shoalctl --test scan_view
+cargo test -p shoalctl --lib progress
+# a selected column's summary (2026-12-23): its folds, and what the status bar says it is of, over the listener of `edits`
+cargo test -p shoalctl --test summary
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

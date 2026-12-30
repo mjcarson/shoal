@@ -136,23 +136,15 @@ where
 /// # Arguments
 ///
 /// * `shoal` - The client to poll through
-/// * `leader` - The leader's client from an earlier poll, by its address
-/// * `dial` - How to reach a node at a client address
-pub async fn poll_with_stats<S, D, F>(
-    shoal: &Arc<Shoal<S>>,
-    leader: &mut Option<(String, Arc<Shoal<S>>)>,
-    dial: D,
-) -> Result<ClusterModel, String>
+pub async fn poll_with_stats<S>(shoal: &Arc<Shoal<S>>) -> Result<ClusterModel, String>
 where
     S: QuerySupport + Send + Sync + 'static,
-    D: FnOnce(String) -> F,
-    F: std::future::Future<Output = Result<Arc<Shoal<S>>, String>>,
 {
     // the model as every build draws it
     let mut model = poll(shoal).await?;
     // and the figures, only from a node that says it answers them
     if model.answers("stats") {
-        model.stats = match stats::leader_stats(shoal, None, leader, dial).await {
+        model.stats = match stats::routed_stats(shoal).await {
             Ok(figures) => figures.compact_lines(),
             Err(error) => vec![String::new(), format!("stats could not be read: {error}")],
         };

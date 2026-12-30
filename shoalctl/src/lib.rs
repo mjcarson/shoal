@@ -59,6 +59,7 @@ pub mod cli;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
+pub mod figures;
 pub mod guard;
 pub mod images;
 pub mod keymap;
@@ -115,8 +116,28 @@ pub enum AppEvent<S: QuerySupport> {
         alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// The page's rows, each as its values, or the refusal that ended the scan
         rows: Result<Vec<Vec<String>>, String>,
+        /// What its node's pages were since the last of these, and what the scan was refused as
+        read: components::ScanRead,
         /// Whether the scan has ended
         done: bool,
+    },
+    /// Pages of a scan that handed out no row, so there is nothing of them to show but how far it has got
+    ScanProgress {
+        /// The tab
+        tab_id: Uuid,
+        /// The scan's own flag
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// What the pages were
+        read: components::ScanRead,
+    },
+    /// An aggregate a tab is showing has a newer total
+    ScanTotal {
+        /// The tab
+        tab_id: Uuid,
+        /// The aggregate's own flag, which tells its totals from those of one the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Where the newest is, which may be newer than when this was sent
+        folded: components::FoldedSlot,
     },
     /// Objects of a bucket a tab browses, or why its listing ended
     BucketPage {
@@ -193,6 +214,11 @@ pub enum AppEvent<S: QuerySupport> {
         row: u64,
         /// Whether it landed, or why it did not
         outcome: Result<(), String>,
+    },
+    /// What each table and bucket holds was read again, or why it could not be
+    Figures {
+        /// The sums, or why there are none
+        read: Result<figures::Read, String>,
     },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))

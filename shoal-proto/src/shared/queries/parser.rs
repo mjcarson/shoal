@@ -572,16 +572,87 @@ pub fn make_validator<T: serde::de::DeserializeOwned + 'static>() -> TypeValidat
 /// A single field's `IN` list is not bounded by it, since it grows only as fast as it is written.
 pub const SORT_KEY_PRODUCT_LIMIT: usize = 10_000;
 
-/// Find the clause naming each field of a composite sort key, in the order the key's fields are
+/// The most keys one query may name a composite partition key by
+///
+/// As a composite sort key's is, each field's values are crossed with the others', here into one
+/// partition to read a key ([item 41](../../../../docs/src/appendix/resolved/shql-composite-partition-key.md)).
+/// It is well under the [`MAX_FORWARD_KEYS`](crate::shared::protocol::peer::MAX_FORWARD_KEYS) one
+/// node may forward another in an entry.
+pub const PARTITION_KEY_PRODUCT_LIMIT: usize = 10_000;
+
+/// Which of a table's keys a composite key is, for what the two do not share
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// The key a partition is located by
+    Partition,
+    /// The key a partition's rows are ordered by
+    Sort,
+}
+
+impl KeyKind {
+    /// What an error calls this key
+    fn name(self) -> &'static str {
+        match self {
+            KeyKind::Partition => "partition key",
+            KeyKind::Sort => "sort key",
+        }
+    }
+
+    /// The most of these keys one query may name
+    fn limit(self) -> usize {
+        match self {
+            KeyKind::Partition => PARTITION_KEY_PRODUCT_LIMIT,
+            KeyKind::Sort => SORT_KEY_PRODUCT_LIMIT,
+        }
+    }
+
+    /// Why this key is never named in part, and what to do instead
+    ///
+    /// # Arguments
+    ///
+    /// * `missing` - The fields the query left out, as an error lists them
+    fn in_part(self, missing: &str) -> String {
+        match self {
+            // a partition is found by the hash of its whole key, so a part of one finds nothing
+            KeyKind::Partition => format!(
+                "which a query names by every one of its fields. A partition is located by its \
+                 whole key: name {missing} too"
+            ),
+            // rows are ordered by their key, so a part of one is a range of them
+            KeyKind::Sort => format!(
+                "which a query names by every one of its fields or by none. A prefix of it is a \
+                 range over the rest, which SHQL cannot write yet: name {missing} too, or leave \
+                 every sort field out to read whole partitions"
+            ),
+        }
+    }
+
+    /// Why no field of this key is given a range, and what to do instead
+    fn no_range(self) -> &'static str {
+        match self {
+            KeyKind::Partition => {
+                "A partition is located by its exact key, so name the ones to read with = or IN"
+            }
+            KeyKind::Sort => {
+                "A range over a composite key bounds every field it orders by, which SHQL cannot \
+                 write yet, so name this field's values with = or IN"
+            }
+        }
+    }
+}
+
+/// Find the clause naming each field of a composite key, in the order the key's fields are
 /// declared
 ///
-/// A composite sort key is named whole or not at all. Named by none of its fields, a query wants
-/// every row of the partitions it reads, and this answers `None`. Named by some but not all of
-/// them, it is refused by name: a prefix of a composite key is a range over the fields it leaves
-/// out, which SHQL cannot write yet.
+/// A composite key is named whole or not at all. Named by none of its fields, this answers
+/// `None`: a query that names no sort key wants every row, and one that names no partition key is
+/// for the caller to refuse. Named by some but not all of them, it is refused by name: a prefix
+/// of a sort key is a range over the fields it leaves out, which SHQL cannot write yet, and a part
+/// of a partition key hashes to no partition.
 ///
 /// # Arguments
 ///
+/// * `kind` - Which of the table's keys this is
 /// * `conditions` - The where clauses of the query
 /// * `fields` - The key's fields, in declaration order
 /// * `query` - The original query string, for error reporting
@@ -589,7 +660,8 @@ pub const SORT_KEY_PRODUCT_LIMIT: usize = 10_000;
 /// # Errors
 ///
 /// Names every field a query that named the key in part left out.
-pub fn composite_sort_clauses<'a>(
+pub fn composite_key_clauses<'a>(
+    kind: KeyKind,
     conditions: &'a [WhereClause],
     fields: &[&str],
     query: &str,
@@ -601,7 +673,7 @@ pub fn composite_sort_clauses<'a>(
         .collect();
     // the first clause that named a field of the key, which is where an error points
     let Some(first) = found.iter().flatten().next() else {
-        // no field of the key was named, so the query wants every row
+        // no field of the key was named
         return Ok(None);
     };
     // every field the query left out, each quoted as it would be typed
@@ -614,13 +686,12 @@ pub fn composite_sort_clauses<'a>(
     if !missing.is_empty() {
         return Err(ShqlParseError::new(
             format!(
-                "{} {} part of the composite sort key {}, which a query names by every one of its \
-                 fields or by none. A prefix of it is a range over the rest, which SHQL cannot write \
-                 yet: name {} too, or leave every sort field out to read whole partitions",
+                "{} {} part of the composite {} {}, {}",
                 missing.join(", "),
                 if missing.len() == 1 { "is" } else { "are" },
-                composite_sort_key_name(fields),
-                missing.join(" and "),
+                kind.name(),
+                composite_key_name(fields),
+                kind.in_part(&missing.join(" and ")),
             ),
             first.field_start,
             first.field_end,
@@ -631,13 +702,15 @@ pub fn composite_sort_clauses<'a>(
     Ok(Some(found.into_iter().flatten().collect()))
 }
 
-/// Read the values one field of a composite sort key was matched against, as the field's type
+/// Read the values one field of a composite key was matched against, as the field's type
 ///
-/// A field of a composite key takes a point or a set of them, never a range: a range over a
-/// composite key is bounded on every field it orders by, which SHQL cannot write yet.
+/// A field of a composite key takes a point or a set of them, never a range: a partition is
+/// located by its exact key, and a range over a composite sort key is bounded on every field it
+/// orders by, which SHQL cannot write yet.
 ///
 /// # Arguments
 ///
+/// * `kind` - Which of the table's keys this is
 /// * `clause` - The clause naming this field
 /// * `fields` - The key's fields, in declaration order, which an error names
 /// * `query` - The original query string, for error reporting
@@ -645,7 +718,8 @@ pub fn composite_sort_clauses<'a>(
 /// # Errors
 ///
 /// Refuses a range by name, and a value the field's type cannot hold.
-pub fn composite_sort_points<T: serde::de::DeserializeOwned>(
+pub fn composite_key_points<T: serde::de::DeserializeOwned>(
+    kind: KeyKind,
     clause: &WhereClause,
     fields: &[&str],
     query: &str,
@@ -654,11 +728,11 @@ pub fn composite_sort_points<T: serde::de::DeserializeOwned>(
     let values = clause.as_values().ok_or_else(|| {
         ShqlParseError::new(
             format!(
-                "'{}' is part of the composite sort key {} and cannot be given a range. A range \
-                 over a composite key bounds every field it orders by, which SHQL cannot write \
-                 yet, so name this field's values with = or IN",
+                "'{}' is part of the composite {} {} and cannot be given a range. {}",
                 clause.field,
-                composite_sort_key_name(fields),
+                kind.name(),
+                composite_key_name(fields),
+                kind.no_range(),
             ),
             clause.field_start,
             clause.field_end,
@@ -671,7 +745,8 @@ pub fn composite_sort_points<T: serde::de::DeserializeOwned>(
         let point = serde_json::from_value::<T>(found.value.clone()).map_err(|error| {
             ShqlParseError::new(
                 format!(
-                    "Failed to deserialize sort key field '{}': {error}",
+                    "Failed to deserialize {} field '{}': {error}",
+                    kind.name(),
                     clause.field
                 ),
                 found.start,
@@ -684,11 +759,12 @@ pub fn composite_sort_points<T: serde::de::DeserializeOwned>(
     Ok(points)
 }
 
-/// Check that the keys a composite sort key's points name together stay within
-/// [`SORT_KEY_PRODUCT_LIMIT`], before any of them is built
+/// Check that the keys a composite key's points name together stay within the most one query may
+/// name, before any of them is built
 ///
 /// # Arguments
 ///
+/// * `kind` - Which of the table's keys this is, which decides the limit
 /// * `counts` - How many points each field of the key was named by, in declaration order
 /// * `fields` - The key's fields, in declaration order, which an error names
 /// * `query` - The original query string, for error reporting
@@ -696,7 +772,8 @@ pub fn composite_sort_points<T: serde::de::DeserializeOwned>(
 /// # Errors
 ///
 /// Refuses a product past the limit, and one too large to count, by name.
-pub fn check_sort_key_product(
+pub fn check_key_product(
+    kind: KeyKind,
     counts: &[usize],
     fields: &[&str],
     query: &str,
@@ -706,7 +783,7 @@ pub fn check_sort_key_product(
         .iter()
         .try_fold(1usize, |product, count| product.checked_mul(*count));
     match product {
-        Some(product) if product <= SORT_KEY_PRODUCT_LIMIT => Ok(product),
+        Some(product) if product <= kind.limit() => Ok(product),
         // past the limit, or too large to count at all, which is past it too
         _ => {
             // the values each field named, so the error says which list to shorten
@@ -717,12 +794,13 @@ pub fn check_sort_key_product(
                 .collect();
             Err(ShqlParseError::new(
                 format!(
-                    "the composite sort key {} is named by every pairing of its fields' values, \
+                    "the composite {} {} is named by every pairing of its fields' values, \
                      here {}, which is more than the {} keys one query may name. Name fewer \
                      values on one of its fields",
-                    composite_sort_key_name(fields),
+                    kind.name(),
+                    composite_key_name(fields),
                     counts.join(" by "),
-                    SORT_KEY_PRODUCT_LIMIT,
+                    kind.limit(),
                 ),
                 0,
                 query.len(),
@@ -732,12 +810,30 @@ pub fn check_sort_key_product(
     }
 }
 
-/// The name of a composite sort key as an error writes it: its fields in declaration order
+/// The refusal of a query that names no field of its table's composite partition key
 ///
 /// # Arguments
 ///
 /// * `fields` - The key's fields, in declaration order
-fn composite_sort_key_name(fields: &[&str]) -> String {
+/// * `query` - The original query string, for error reporting
+pub fn missing_partition_key(fields: &[&str], query: &str) -> ShqlParseError {
+    ShqlParseError::new(
+        format!(
+            "Missing partition key in WHERE clause: name every field of {}",
+            composite_key_name(fields)
+        ),
+        0,
+        query.len(),
+        query,
+    )
+}
+
+/// The name of a composite key as an error writes it: its fields in declaration order
+///
+/// # Arguments
+///
+/// * `fields` - The key's fields, in declaration order
+fn composite_key_name(fields: &[&str]) -> String {
     format!("({})", fields.join(", "))
 }
 

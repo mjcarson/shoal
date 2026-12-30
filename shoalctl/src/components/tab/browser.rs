@@ -39,6 +39,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::grid::{CellKind, cell_style, cut, dim, pad};
 use super::delete_objects::DeletePreview;
 use super::download::{DownloadPrompt, Picked, PickedObject};
+use super::laid::beside;
 use super::preview::Preview;
 use super::upload::{UploadPreview, UploadPrompt};
 use crate::keymap::Action;
@@ -51,9 +52,6 @@ pub const BUCKET_PAUSE: u64 = 1_000_000;
 
 /// The narrowest a name is drawn while there is another column to let go
 const NAME_WIDTH: usize = 24;
-
-/// The narrowest a pane has an object beside its tree, rather than under it
-const BESIDE_WIDTH: u16 = 100;
 
 /// What is drawn before the name of an entry that is marked
 const MARK: &str = "* ";
@@ -971,12 +969,7 @@ impl Browser {
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, border: Color) {
         let mut area = area;
         if let Some(preview) = &mut self.preview {
-            // half each, one under the other where half the width is too narrow for either
-            let halves = [Constraint::Fill(1), Constraint::Fill(1)];
-            let [tree, object] = match area.width >= BESIDE_WIDTH {
-                true => Layout::horizontal(halves).areas(area),
-                false => Layout::vertical(halves).areas(area),
-            };
+            let [tree, object] = beside(area);
             preview.draw(frame, object, border);
             area = tree;
         }

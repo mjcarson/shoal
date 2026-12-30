@@ -322,7 +322,8 @@ the first thing a caller asks.
   every row kept.
 - **A float's sum is not reproducible bit for bit**, its pages folded in the order they arrive.
 - **An aggregate is not resumable by the token alone:** its caller keeps the total beside the checkpoint.
-- **shoalctl folds an aggregate whole before it draws it**, with no running total. Since 2026-12-22 it says how long the
+- ~~**shoalctl folds an aggregate whole before it draws it**, with no running total.~~ Since 2026-12-23 shoalctl folds the pages itself and
+  draws [the total at each](../operations/shoalctl.md#an-aggregates-running-total). Since 2026-12-22 it says how long the
   fold has run, and `Ctrl-c` [stops it](../operations/shoalctl.md#what-a-tab-is-running).
 
 ## Invariants to uphold

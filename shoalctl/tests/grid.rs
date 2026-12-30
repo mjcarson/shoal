@@ -17,7 +17,7 @@ use shoal::shared::responses::{GetRows, Response, ResponseAction};
 use shoal::shared::traits::RkyvSupport;
 use shoal::traits::QuerySupport;
 use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
-use shoalctl::components::{COLUMN_CAP, Grid, Paging, Shape, TabContent, TabState};
+use shoalctl::components::{COLUMN_CAP, End, Grid, Paging, Shape, TabContent, TabState};
 use shoalctl::keymap::{Context, Keymap, Resolved};
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -215,8 +215,8 @@ fn films() -> Vec<Film> {
     ]
 }
 
-/// The cursor sent past the last row loaded asks a running scan for one more page, however often it is sent,
-/// and nothing asks before that nor once the scan has ended
+/// Moving the cursor past the last row there is asks a running scan for its next page, once until it comes, and nothing
+/// asks once the scan has ended. No frame is drawn, so the end is near only at the last row; `scan_view.rs` holds a screen's
 #[test]
 fn the_cursor_past_the_last_row_asks_for_the_next_page() {
     let mut state = TabState::<GridDbClient>::default();
@@ -242,7 +242,7 @@ fn the_cursor_past_the_last_row_asks_for_the_next_page() {
     state.tabs[0].show_scan_page(Ok(Vec::new()), true);
     press(&mut state, "j");
     assert_eq!(wanted.load(Ordering::SeqCst), 2);
-    assert_eq!(state.tabs[0].paging(), Paging::Ended);
+    assert_eq!(state.tabs[0].paging(), Paging::Ended(End::Done));
 }
 
 /// A frame formats the rows on its screen and no others, wherever in 10,000 rows it is
@@ -402,12 +402,12 @@ fn a_scan_draws_into_the_grid() {
     let drawn = lines(&draw(&mut state, (80, 10)));
     assert_eq!(drawn[1], "# │  id │ title        │ tagline │ score");
     assert_eq!(drawn[3], "2 │   7 │ None         │ None    │ NULL");
-    assert_eq!(drawn[4], "2 rows so far, move down past the last for the next page");
+    assert_eq!(drawn[4], "2 rows so far, more as you move down");
     // a second page under the first, and the scan's end
     state.tabs[0].show_scan_page(Ok(rows), true);
     let drawn = lines(&draw(&mut state, (80, 10)));
     assert!(drawn[4].starts_with("3 │ 550 │ Fight"), "{drawn:#?}");
-    assert_eq!(drawn[6], "4 rows, the scan has ended");
+    assert_eq!(drawn[6], "4 rows, everything was read");
     // the next scan leaves these rows up until it answers, and says that it has not
     state.tabs[0].open_scan(&scan);
     let drawn = lines(&draw(&mut state, (80, 10)));
@@ -427,12 +427,12 @@ fn an_aggregate_draws_into_the_grid() {
     let scan = <GridDbClient as QuerySupport>::parse_scan("SCAN COUNT(*), MAX(id) FROM Film").expect("the scan binds");
     let headings = scan.aggregate.as_ref().expect("the scan is an aggregate").headings.clone();
     state.tabs[0].open_scan(&scan);
-    state.tabs[0].show_scan_page(Ok(vec![vec!["0".to_owned(), "NULL".to_owned()]]), true);
+    state.tabs[0].show_total(vec!["0".to_owned(), "NULL".to_owned()], 0, true);
     let buffer = draw(&mut state, (60, 6));
     let drawn = lines(&buffer);
     assert_eq!(drawn[1], format!("# │ {} │ {}", headings[0], headings[1]));
     assert_eq!(drawn[2], format!("1 │ {:>width$} │ NULL", "0", width = headings[0].len()));
-    assert_eq!(drawn[3], "1 row, the scan has ended");
+    assert_eq!(drawn[3], "final total");
     let column = 1 + drawn[2].chars().position(|c| c == 'N').unwrap() as u16;
     assert_eq!(buffer[(column, 2)].fg, Color::DarkGray);
 }

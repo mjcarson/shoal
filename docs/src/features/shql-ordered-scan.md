@@ -49,7 +49,7 @@ and shoalctl so a person can browse a placement value as a program reads one.
 ## Limitations
 
 - **Bounds name every order field**, `FROM` and `TO` alike.
-- **shoalctl completes no ordered clause**, and its paging has not been driven by hand.
+- **shoalctl completes no ordered clause**, ~~and its paging has not been driven by hand~~. Its paging was driven by hand to its end on 2026-12-23, on a standalone node and a cluster of three.
 - **Ascending only.**
 
 ## Invariants to uphold

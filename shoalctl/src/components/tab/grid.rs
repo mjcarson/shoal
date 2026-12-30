@@ -13,15 +13,20 @@ use ratatui::{
 };
 use shoal::serde_json::Value;
 use shoal::shared::queries::ShqlList;
-use shoal::shared::queries::parser::{self, FieldInfo, FieldRole};
+use shoal::shared::queries::parser::{self, ColumnInfo, FieldInfo, FieldRole};
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::deletes::{DeleteState, Deletes};
+use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
+use super::laid::beside;
+use super::progress::{Progress, count};
+use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
+use crate::components::sidebar::described;
 use crate::keymap::Action;
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
@@ -72,6 +77,10 @@ pub struct Column {
     pub written: Written,
     /// How wide it is drawn: the widest of its name and every value so far, up to [`COLUMN_CAP`]
     pub width: usize,
+    /// Its type and its roles, empty for one that is no table's field
+    pub described: String,
+    /// What its values are, by its type where a schema names it
+    pub holds: Holds,
 }
 
 impl Column {
@@ -85,7 +94,7 @@ impl Column {
         // a column starts as wide as its name, up to the cap
         let name = name.into();
         let width = width_of(&name, false).max(1);
-        Column { name, written, width }
+        Column { name, written, width, described: String::new(), holds: Holds::Unknown }
     }
 }
 
@@ -124,17 +133,28 @@ pub struct SelectedRow<'a> {
     pub values: Vec<(&'a str, &'a str)>,
 }
 
+/// Why a scan ended by itself
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// It read everything it was asked to
+    Done,
+    /// It handed out as many rows as its `LIMIT`
+    Limit,
+    /// It was refused, as what this says
+    Refused(String),
+}
+
 /// Where the rows of a grid come from, and whether more will
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Paging {
     /// The rows are the whole of an answer
     Whole,
     /// A scan is running, and has another page to hand out
     Running,
-    /// A scan handed out its last row, or was refused
-    Ended,
-    /// A scan was stopped before its end
-    Stopped,
+    /// A scan ended, and why
+    Ended(End),
+    /// A scan was cancelled before its end
+    Cancelled,
 }
 
 /// Something said under a grid's rows, until the next thing is done to them
@@ -155,6 +175,19 @@ struct Spot {
     column: usize,
 }
 
+/// What a summary was folded from, which it is kept for as long as nothing in this changes
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Folded {
+    /// The rows selected, by their numbers
+    rows: RangeInclusive<u64>,
+    /// The column's place
+    column: usize,
+    /// How many times the text of a row had changed
+    revision: u64,
+    /// How many of the rows held were deleted
+    gone: u64,
+}
+
 /// An answer's rows as cells under a cursor
 ///
 /// Rows are named by their number from the answer's first, let go or not, so a cursor, a selection
@@ -171,6 +204,8 @@ pub struct Grid {
     cap: Option<usize>,
     /// The columns that are the row's key, if the answer holds all of it
     key: Option<Vec<usize>>,
+    /// Whether its one row is an aggregate's total, which the line under it says how far to trust
+    total: bool,
     /// The cell the cursor is on
     cursor: Spot,
     /// The cell a selection was started from
@@ -183,12 +218,26 @@ pub struct Grid {
     top: u64,
     /// The first column drawn
     left: usize,
-    /// How many rows the last frame had room for
+    /// How many rows the last frame had room for, or showed where each took a line a field
     height: usize,
+    /// How many times the text of a row held has changed, which what is laid out of one is held to
+    pub(super) revision: u64,
+    /// How the rows are shown
+    pub rows_as: RowsAs,
+    /// The pane beside the cells, while there is one
+    detail: Detail,
+    /// The rows a field a line, while they are shown so
+    expanded: Expanded,
     /// How many times a row has been formatted, over every frame
     pub formatted: u64,
+    /// The summary of the selection, and what it was folded from
+    summary: Option<(Folded, Summary)>,
+    /// How many times a selection has been folded into a summary, over every frame
+    pub folded: u64,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
+    /// The `LIMIT` of the statement the rows answer, if it had one
+    pub limit: Option<u64>,
     /// The edits staged on the rows, drawn over them
     pub edits: Edits,
     /// What became of the deletes sent for the rows
@@ -215,6 +264,7 @@ impl Grid {
             dropped: 0,
             cap: None,
             key,
+            total: false,
             cursor: start,
             anchor: start,
             shape: Shape::Cell,
@@ -222,8 +272,15 @@ impl Grid {
             top: 1,
             left: 0,
             height: 0,
+            revision: 0,
+            rows_as: RowsAs::default(),
+            detail: Detail::default(),
+            expanded: Expanded::default(),
             formatted: 0,
+            summary: None,
+            folded: 0,
             table: None,
+            limit: None,
             edits: Edits::default(),
             deletes: Deletes::default(),
             editor: None,
@@ -239,6 +296,23 @@ impl Grid {
     #[must_use]
     pub fn named<T: Into<String>>(mut self, table: T) -> Self {
         self.table = Some(table.into());
+        self
+    }
+
+    /// Say of each column what its table's schema does, which is what a row shown whole says of its fields
+    ///
+    /// # Arguments
+    ///
+    /// * `columns` - The table's columns, if the schema has the table
+    #[must_use]
+    pub fn described(mut self, columns: Option<Vec<ColumnInfo>>) -> Self {
+        for info in columns.unwrap_or_default() {
+            // a projection has fewer columns than its table, so each is found by its name
+            if let Some(column) = self.columns.iter_mut().find(|column| column.name == info.name) {
+                column.described = described(&info);
+                column.holds = Holds::of(&info);
+            }
+        }
         self
     }
 
@@ -271,7 +345,7 @@ impl Grid {
     #[must_use]
     pub fn of_aggregate(headings: &[String]) -> Self {
         let columns = headings.iter().map(|heading| Column::new(heading, Written::Number)).collect();
-        Self::new(columns, None)
+        Grid { total: true, ..Self::new(columns, None) }
     }
 
     /// A grid of a bucket's objects, each keyed by its path
@@ -326,6 +400,18 @@ impl Grid {
         self.top = self.top.max(first);
     }
 
+    /// Put an aggregate's total in place of the one before it, or as the first
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The total, a value a column
+    pub fn set_total(&mut self, row: Vec<String>) {
+        // what was laid out of the row is of the total before
+        self.revision += 1;
+        self.rows.clear();
+        self.push(vec![row]);
+    }
+
     /// The number of the first row held
     #[must_use]
     pub fn first(&self) -> u64 {
@@ -349,7 +435,7 @@ impl Grid {
     /// # Arguments
     ///
     /// * `number` - The row's number, from one
-    fn row(&self, number: u64) -> Option<&Vec<String>> {
+    pub(super) fn row(&self, number: u64) -> Option<&Vec<String>> {
         // a number from before the first row held was let go
         let at = number.checked_sub(self.first())?;
         self.rows.get(usize::try_from(at).ok()?)
@@ -396,6 +482,8 @@ impl Grid {
             return;
         };
         let Some(row) = self.rows.get_mut(at) else { return };
+        // what was laid out of the row is of the text it had
+        self.revision += 1;
         for (column, held) in self.columns.iter_mut().zip(row) {
             // a projection has fewer columns than its table, so each is found by its name
             let Some(value) = headers.iter().position(|name| *name == column.name).and_then(|at| values.get(at)) else {
@@ -477,6 +565,44 @@ impl Grid {
         })
     }
 
+    /// What the selected rows come to in the cursor's column, if more than the cell under the cursor is selected
+    ///
+    /// It is folded again only once the selection, a row in it or the rows deleted change, so a frame that changes none
+    /// of them costs nothing for it. An aggregate's total has none, since it is no column of a table's rows.
+    pub fn summary(&mut self) -> Option<&Summary> {
+        let selection = self.selection().filter(|selection| selection.shape != Shape::Cell && !self.total)?;
+        let from = Folded {
+            rows: selection.rows,
+            column: self.cursor.column,
+            revision: self.revision,
+            gone: self.deletes.gone(self.first()),
+        };
+        if self.summary.as_ref().is_none_or(|(of, _)| *of != from) {
+            let column = self.columns.get(from.column)?;
+            // a deleted row is still drawn, and is no longer one of the table's
+            let cells = from
+                .rows
+                .clone()
+                .filter(|number| !self.deletes.deleted(*number))
+                .filter_map(|number| self.row(number)?.get(from.column).map(String::as_str));
+            let summary = Summary::fold(column, cells);
+            self.folded += 1;
+            self.summary = Some((from, summary));
+        }
+        self.summary.as_ref().map(|(_, summary)| summary)
+    }
+
+    /// The rows held, as a summary of some of them says
+    ///
+    /// # Arguments
+    ///
+    /// * `paging` - Whether more rows will come
+    #[must_use]
+    pub fn loaded(&self, paging: Paging) -> Loaded {
+        let rows = (self.rows.len() as u64).saturating_sub(self.deletes.gone(self.first()));
+        Loaded { rows, dropped: self.dropped, paging }
+    }
+
     /// Put the cursor on a cell, growing the selection in select mode and dropping it otherwise
     ///
     /// # Arguments
@@ -499,37 +625,111 @@ impl Grid {
         self.shape = Shape::Cell;
     }
 
-    /// Move the cursor, returning whether it was sent past the last row held
+    /// Whether the last row held is within a screen under a row, or above it
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row's number
+    fn near_end(&self, row: u64) -> bool {
+        row > self.last() || self.last() - row < self.height as u64
+    }
+
+    /// Move the cursor, returning whether it was moved down to within a screen of the last row held, or was sent
+    /// past it
     ///
     /// # Arguments
     ///
     /// * `down` - The rows to move down by, or up if negative
     /// * `right` - The columns to move right by, or left if negative
     pub fn move_cursor(&mut self, down: i64, right: isize) -> bool {
+        // a field a line, the cells are in another order
+        let (down, right) = match self.rows_as {
+            RowsAs::Expanded => self.over_fields(down, right),
+            RowsAs::Grid | RowsAs::Detail => (down, right),
+        };
         // where the cursor would land were there rows and columns enough
         let row = self.cursor.row.saturating_add_signed(down);
         let column = self.cursor.column.saturating_add_signed(right);
-        let past = row > self.last();
+        let near = down > 0 && self.near_end(row);
         // held to the cells there are
         self.move_to(Spot {
             row: row.min(self.last()).max(self.first()),
             column: column.min(self.columns.len().saturating_sub(1)),
         });
-        past
+        near
     }
 
-    /// Move the rows on screen, carrying the cursor along at the edge, and return whether the last
-    /// row held is on screen
+    /// The rows and the columns a move over the fields of expanded rows is, down going on into the next row and right to
+    /// the same field of it
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - The fields to move down by, or up if negative
+    /// * `right` - The rows to move down by, or up if negative
+    fn over_fields(&self, down: i64, right: isize) -> (i64, isize) {
+        let fields = i64::try_from(self.columns.len().max(1)).unwrap_or(i64::MAX);
+        let column = i64::try_from(self.cursor.column).unwrap_or(i64::MAX);
+        let to = column.saturating_add(down);
+        let rows = to.div_euclid(fields).saturating_add(i64::try_from(right).unwrap_or(i64::MAX));
+        // past either end of the rows there is no field to go on to, so the last or the first is where it stops
+        let row = i128::from(self.cursor.row) + i128::from(rows);
+        let field = if down > 0 && row > i128::from(self.last()) {
+            fields - 1
+        } else if down < 0 && row < i128::from(self.first()) {
+            0
+        } else {
+            to.rem_euclid(fields)
+        };
+        (rows, isize::try_from(field - column).unwrap_or(0))
+    }
+
+    /// Move the cursor and the window by whole screens, returning what [`Grid::move_cursor`] does
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - Whether they move down, rather than up
+    pub fn page(&mut self, down: bool) -> bool {
+        // the window goes as far as the cursor, so the cursor stays where it is on the screen
+        let screen = i64::try_from(self.height.max(1)).unwrap_or(i64::MAX);
+        let by = if down { screen } else { -screen };
+        // rows a field a line have no rows of the window's to go by, which follows the cursor
+        if self.rows_as == RowsAs::Expanded {
+            return self.move_cursor(0, isize::try_from(by).unwrap_or(isize::MAX));
+        }
+        self.top = self.top.saturating_add_signed(by).clamp(self.first(), self.furthest());
+        self.move_cursor(by, 0)
+    }
+
+    /// Move the cursor to the last row held
+    pub fn go_to_end(&mut self) {
+        self.move_to(Spot { row: self.last().max(self.first()), ..self.cursor });
+    }
+
+    /// Move the cursor to the first row held
+    pub fn go_to_start(&mut self) {
+        self.move_to(Spot { row: self.first(), ..self.cursor });
+    }
+
+    /// The furthest down the window goes, which has the last row at its foot
+    fn furthest(&self) -> u64 {
+        (self.last() + 1).saturating_sub(self.height.max(1) as u64).max(self.first())
+    }
+
+    /// Move the rows on screen, carrying the cursor along at the edge, and return whether they were moved down to
+    /// within a screen of the last row held
     ///
     /// # Arguments
     ///
     /// * `down` - The rows to move down by, or up if negative
     /// * `right` - The columns to move the cursor right by, or left if negative
     pub fn scroll(&mut self, down: i64, right: isize) -> bool {
-        // the furthest down the window goes is the last row at its foot
+        // rows a field a line are scrolled by their lines, as they are drawn
+        if self.rows_as == RowsAs::Expanded {
+            self.expanded.scroll(isize::try_from(down).unwrap_or(isize::MAX));
+            return down > 0 && self.near_end(self.cursor.row);
+        }
         let height = self.height.max(1) as u64;
-        let furthest = (self.last() + 1).saturating_sub(height).max(self.first());
-        self.top = self.top.saturating_add_signed(down).clamp(self.first(), furthest);
+        self.top = self.top.saturating_add_signed(down).clamp(self.first(), self.furthest());
         // the cursor stays where it is unless its row went off the screen
         let foot = (self.top + height - 1).min(self.last()).max(self.top);
         let row = self.cursor.row.clamp(self.top, foot);
@@ -538,7 +738,56 @@ impl Grid {
         if spot != self.cursor {
             self.move_to(spot);
         }
-        self.top >= furthest
+        down > 0 && self.near_end(foot)
+    }
+
+    /// Show the rows some way, the cursor staying on its cell
+    ///
+    /// # Arguments
+    ///
+    /// * `rows_as` - The way to show them
+    pub fn show_as(&mut self, rows_as: RowsAs) {
+        self.rows_as = rows_as;
+        // the cursor may have moved a long way since they were last a field a line
+        self.expanded.find_cursor();
+    }
+
+    /// Scroll the row shown whole beside the cells, or the rows shown a field a line, by half a screen of it, returning
+    /// what [`Grid::scroll`] does
+    ///
+    /// Rows shown as cells alone have nothing to scroll by this.
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - Whether to scroll down
+    pub fn scroll_half(&mut self, down: bool) -> bool {
+        let signed = |lines: usize| {
+            let lines = isize::try_from(lines).unwrap_or(isize::MAX);
+            if down { lines } else { -lines }
+        };
+        match self.rows_as {
+            RowsAs::Grid => false,
+            RowsAs::Detail => {
+                self.detail.scroll(signed(self.detail.half()));
+                false
+            }
+            RowsAs::Expanded => self.scroll(signed(self.expanded.half()) as i64, 0),
+        }
+    }
+
+    /// Where the row shown whole beside the cells was drawn last, while it is shown
+    #[must_use]
+    pub fn detail_area(&self) -> Option<Rect> {
+        (self.rows_as == RowsAs::Detail).then_some(self.detail.area)
+    }
+
+    /// Scroll the row shown whole beside the cells
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - The lines to scroll down by, or up if negative
+    pub fn scroll_detail(&mut self, down: isize) {
+        self.detail.scroll(down);
     }
 
     /// Select whole rows: those the selection touches, or one more if it is of whole rows already
@@ -642,12 +891,37 @@ impl Grid {
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
     /// * `title` - The pane's title
-    /// * `paging` - Whether more rows will come, which the last line says
+    /// * `paging` - Whether more rows will come, which the line under them says
+    /// * `progress` - How far the scan they come from has got, drawn under that where there is any
     /// * `border` - The colour of the pane's border
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, paging: Paging, border: Color) {
-        // the border takes a line a side, and the header and the last line one each
-        let height = usize::from(area.height.saturating_sub(4));
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        paging: &Paging,
+        progress: &Progress,
+        border: Color,
+    ) {
+        let area = match self.rows_as {
+            RowsAs::Grid => area,
+            RowsAs::Detail => {
+                let [cells, whole] = beside(area);
+                // it reads the grid it is held by, so it is taken out of it for that
+                let mut detail = std::mem::take(&mut self.detail);
+                detail.draw(self, frame, whole, border);
+                self.detail = detail;
+                cells
+            }
+            RowsAs::Expanded => {
+                self.draw_expanded(frame, area, title, paging, progress, border);
+                return;
+            }
+        };
         let inner = usize::from(area.width.saturating_sub(2));
+        let progress = progress.line(inner);
+        // the border takes a line a side, the header and the line under the rows one each, and progress one more
+        let height = usize::from(area.height.saturating_sub(4)).saturating_sub(usize::from(progress.is_some()));
         // the row numbers' column is as wide as the last number
         let gutter = self.last().to_string().len();
         let width = inner.saturating_sub(gutter);
@@ -713,7 +987,71 @@ impl Grid {
         // the header, the rows, and a line saying how many there are under them
         let mut lines = vec![Line::from(head)];
         lines.append(&mut body);
+        self.frame(frame, area, title, lines, paging, progress, border);
+    }
+
+    /// Draw every row a field a line, as many of them as there is room for
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to draw to
+    /// * `area` - The pane to draw in
+    /// * `title` - The pane's title
+    /// * `paging` - Whether more rows will come
+    /// * `progress` - How far the scan they come from has got
+    /// * `border` - The colour of the pane's border
+    fn draw_expanded(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        paging: &Paging,
+        progress: &Progress,
+        border: Color,
+    ) {
+        let inner = usize::from(area.width.saturating_sub(2));
+        let progress = progress.line(inner);
+        // the border takes a line a side, the line under the rows one, and progress one more
+        let height = usize::from(area.height.saturating_sub(3)).saturating_sub(usize::from(progress.is_some()));
+        // they read the grid they are held by, so they are taken out of it for that
+        let mut expanded = std::mem::take(&mut self.expanded);
+        let mut window = expanded.window(self, inner, height);
+        self.formatted += window.formatted;
+        // a cursor a scroll left behind is carried along at the edge, and drawn where it is now
+        if let Some((row, column)) = window.carried {
+            self.move_to(Spot { row, column });
+            window = expanded.window(self, inner, height);
+        }
+        self.expanded = expanded;
+        self.height = window.rows;
+        window.lines.resize(height, Line::default());
+        self.frame(frame, area, title, window.lines, paging, progress, border);
+    }
+
+    /// Draw a pane's border and its lines, what there is to say of the rows under them
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to draw to
+    /// * `area` - The pane to draw in
+    /// * `title` - The pane's title
+    /// * `lines` - The lines of the rows
+    /// * `paging` - Whether more rows will come
+    /// * `progress` - How far the scan they come from has got, if there is any
+    /// * `border` - The colour of the pane's border
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        mut lines: Vec<Line<'static>>,
+        paging: &Paging,
+        progress: Option<String>,
+        border: Color,
+    ) {
         lines.push(self.last_line(paging));
+        lines.extend(progress.map(|progress| Line::styled(progress, dim())));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
@@ -726,7 +1064,7 @@ impl Grid {
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
-    fn last_line(&self, paging: Paging) -> Line<'static> {
+    fn last_line(&self, paging: &Paging) -> Line<'static> {
         let problem = Style::default().fg(Color::Red);
         // a cell being edited says what its field takes, and what is wrong with what was typed
         if let Some(editor) = &self.editor {
@@ -762,26 +1100,35 @@ impl Grid {
         line
     }
 
-    /// The line under the rows: how many there have been, and whether more will come
+    /// The line under the rows: how many there have been, and whether more will come, or whether a total is of the
+    /// whole table
     ///
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
-    fn footer(&self, paging: Paging) -> String {
+    fn footer(&self, paging: &Paging) -> String {
+        // a total is always one row, so what is said is how much it is of
+        if self.total {
+            return match paging {
+                Paging::Running => "running total".to_owned(),
+                Paging::Whole | Paging::Ended(End::Done | End::Limit) => "final total".to_owned(),
+                Paging::Ended(End::Refused(name)) => format!("partial total, refused: {name}"),
+                Paging::Cancelled => "partial total, cancelled".to_owned(),
+            };
+        }
         // every row handed out is counted, held or not
-        let total = match self.last() {
-            1 => "1 row".to_owned(),
-            total => format!("{total} rows"),
-        };
+        let total = count(self.last(), "row");
         let mut footer = match paging {
             Paging::Whole => total,
-            Paging::Running => format!("{total} so far, move down past the last for the next page"),
-            Paging::Ended => format!("{total}, the scan has ended"),
-            Paging::Stopped => format!("{total}, the scan was stopped"),
+            Paging::Running => format!("{total} so far, more as you move down"),
+            Paging::Ended(End::Done) => format!("{total}, everything was read"),
+            Paging::Ended(End::Limit) => format!("{total}, its LIMIT was reached"),
+            Paging::Ended(End::Refused(name)) => format!("{total}, then refused: {name}"),
+            Paging::Cancelled => format!("{total}, then cancelled"),
         };
         // and those let go are said, since the first row drawn is no longer the first
         if self.dropped > 0 {
-            footer.push_str(&format!(" (the first {} are no longer kept)", self.dropped));
+            footer.push_str(&format!(" ({} no longer kept)", count(self.dropped, "earlier row")));
         }
         footer
     }
@@ -823,7 +1170,7 @@ pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Sty
 ///
 /// * `edit` - The edit
 /// * `at_cursor` - Whether the cursor is on it
-fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
+pub(super) fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
     // told from a value that was read by its colour, and from one another
     let colour = match edit.state() {
         EditState::Staged | EditState::Sending => Color::Yellow,
@@ -841,7 +1188,7 @@ fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
 ///
 /// * `style` - The style it would have
 /// * `delete` - What became of its row's delete, if one was sent
-fn delete_style(style: Style, delete: Option<&DeleteState>) -> Style {
+pub(super) fn delete_style(style: Style, delete: Option<&DeleteState>) -> Style {
     match delete {
         None => style,
         // struck through once the row is gone, and never before
@@ -923,7 +1270,7 @@ pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color)
 ///
 /// * `raw` - The value as it arrived
 /// * `written` - How its column's values are written
-fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
+pub(super) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
     match written {
         // bare text is never anything but text
         Written::Text => (CellKind::Text, raw, false),

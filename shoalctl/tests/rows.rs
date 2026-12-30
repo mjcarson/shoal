@@ -13,7 +13,7 @@ use ratatui::style::Modifier;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::shared::protocol::read::ReadLevel;
-use shoal::traits::PartitionKeySupport;
+use shoal::traits::{PartitionKeySupport, QuerySupport};
 use shoalctl::app::App;
 use shoalctl::components::{DeleteState, Tab, TabState};
 use shoalctl::guard::Access;
@@ -321,6 +321,13 @@ async fn an_empty_text_is_a_value() {
 async fn a_key_lets_an_insert_replace_a_row() {
     let films = [film(1, "Heat")];
     let mut ui = Session::over(&films, films.to_vec(), true).await;
+    // the row copied is of a scan held to a limit
+    let limited = EditDbClient::parse_scan("SCAN Film LIMIT 7").expect("the statement binds");
+    let tab = &mut ui.app.tabs.tabs[0];
+    let page = tab.grid.take().expect("the films are shown").rows.into();
+    tab.open_scan(&limited);
+    tab.show_scan_page(Ok(page), true);
+    assert_eq!(tab.grid.as_ref().and_then(|grid| grid.limit), Some(7));
     ui.press(KeyCode::Char('O'));
     ui.control('r');
     assert!(ui.drawn().contains("a row that already has this key is replaced"));
@@ -331,6 +338,8 @@ async fn a_key_lets_an_insert_replace_a_row() {
     let shown = ui.answered().await;
     assert!(shown.contains("inserted one row into Film"), "{shown}");
     assert_eq!(ui.node.asked.lock().unwrap().inserts, [(false, films[0].clone())]);
+    // the row read back answers no statement, so the scan's limit is not its
+    assert_eq!(ui.tab().grid.as_ref().and_then(|grid| grid.limit), None);
     // the next form begins held again
     ui.press(KeyCode::Char('o'));
     assert!(ui.drawn().contains("IF NOT EXISTS: refused"));

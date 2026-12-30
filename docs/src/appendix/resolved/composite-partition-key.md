@@ -146,9 +146,9 @@ a fresh `GxHasher` fed each value's own `Hash` in order (`composite_keys_hash_fi
 
 ## Still open
 
-- **[Item 41](../known-issues.md#41-shql-cannot-express-a-composite-partition-key): SHQL
-  cannot name a composite key.** It used to be unreachable and now is reached:
-  `shql_refuses_a_composite_key` pins that the parse is refused, not panicked on.
+- ~~**Item 41: SHQL cannot name a composite key.** It used to be unreachable and now is reached:
+  `shql_refuses_a_composite_key` pins that the parse is refused, not panicked on.~~ **Resolved** as
+  [Resolved #41](shql-composite-partition-key.md): a query names each field with `=` or `IN`.
 - ~~**[Item 93](archived-partition-hash.md):
   the archived hash of a string.** It is unchanged and still has no caller.~~ Resolved by
   [Resolved #93](archived-partition-hash.md), which deleted it.
@@ -173,7 +173,7 @@ a fresh `GxHasher` fed each value's own `Hash` in order (`composite_keys_hash_fi
 | `shoal` `composite_partition_keys::persistent_rows_are_found_after_a_restart` | Rows compacted to disk under a composite key are not found by it after two restarts |
 | `shoal` `dataset_rows::a_composite_keyed_row_builds_a_get_of_both_fields` | `Stock`, back in the catalog, does not compile, or its dataset read is not a get of the tuple |
 | `shoal-client-check` `client_half::a_composite_key_hashes_the_same_from_a_row_and_from_its_values` | The client-only build of a composite key does not compile, or its row and key disagree |
-| `shoal-client-check` `client_half::shql_refuses_a_composite_key` | Not reverted by this fix: it pins item 41's refusal, and fails when item 41 is fixed, which is when it should be rewritten |
+| `shoal-client-check` `client_half::shql_refuses_a_composite_key` | Not reverted by this fix: it pins item 41's refusal, and fails when item 41 is fixed, which is when it should be rewritten. Rewritten by [Resolved #41](shql-composite-partition-key.md) as `shql_reads_a_composite_key` |
 | `tmdb-dataset` `load::tests::a_release_date_that_will_not_parse_is_zero` | `MovieRelease` does not compile, or a date that will not parse stops filing its movie under zero |
 
 ## Related

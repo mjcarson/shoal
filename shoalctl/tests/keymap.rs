@@ -16,7 +16,7 @@ use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::traits::QuerySupport;
 use shoaladm::cluster::ClusterAction;
 use shoalctl::app::{App, Mode};
-use shoalctl::components::{Grid, Shape, TabKind};
+use shoalctl::components::{Grid, RowsAs, Shape, TabKind};
 use shoalctl::keymap::{Action, Chord, Context, Keymap, KeymapError, KeysConfig, Preset, Resolved};
 use std::collections::HashSet;
 use std::path::Path;
@@ -315,6 +315,17 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char('w'), none, Action::CommitEdits),
         // insert mode's
         (Context::Insert, Esc, none, Action::LeaveInsert),
+        // the schema's sidebar's
+        (Context::Normal, Tab, none, Action::FocusSidebar),
+        (Context::Sidebar, Down, none, Action::MoveDown),
+        (Context::Sidebar, Up, none, Action::MoveUp),
+        (Context::Sidebar, Right, none, Action::UnfoldEntry),
+        (Context::Sidebar, Left, none, Action::FoldEntry),
+        (Context::Sidebar, Enter, none, Action::OpenEntry),
+        (Context::Sidebar, Char('t'), control, Action::CountEntry),
+        (Context::Sidebar, Backspace, none, Action::DeleteBefore),
+        (Context::Sidebar, Esc, none, Action::ClearFilter),
+        (Context::Sidebar, Tab, none, Action::LeaveSidebar),
         // the grid's
         (Context::Grid, Char('j'), none, Action::MoveDown),
         (Context::Grid, Down, none, Action::MoveDown),
@@ -324,6 +335,11 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Left, none, Action::MoveLeft),
         (Context::Grid, Char('l'), none, Action::MoveRight),
         (Context::Grid, Right, none, Action::MoveRight),
+        (Context::Grid, Char('f'), control, Action::PageDown),
+        (Context::Grid, PageDown, none, Action::PageDown),
+        (Context::Grid, Char('b'), control, Action::PageUp),
+        (Context::Grid, PageUp, none, Action::PageUp),
+        (Context::Grid, Char('G'), KeyModifiers::SHIFT, Action::GoToEnd),
         (Context::Grid, Char('v'), none, Action::ToggleSelecting),
         (Context::Grid, Char('x'), none, Action::SelectRow),
         (
@@ -342,6 +358,11 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char(';'), none, Action::DropSelection),
         (Context::Grid, Char(';'), alt, Action::SwapEnds),
         (Context::Grid, Esc, none, Action::ClearSelection),
+        // a row's shown whole, beside the cells or in their place
+        (Context::Grid, Char('r'), none, Action::ToggleDetail),
+        (Context::Grid, Char('R'), KeyModifiers::SHIFT, Action::ToggleExpanded),
+        (Context::Grid, Char('J'), KeyModifiers::SHIFT, Action::DetailDown),
+        (Context::Grid, Char('K'), KeyModifiers::SHIFT, Action::DetailUp),
         // anywhere outside the query box
         (Context::Normal, Char('j'), none, Action::ScrollDown),
         (Context::Normal, Down, none, Action::ScrollDown),
@@ -655,6 +676,12 @@ async fn esc_leaves_one_thing_at_a_time() {
     assert_eq!(shape(&app), Shape::Block);
     press(&mut app, KeyCode::Esc, none).await;
     assert_eq!(shape(&app), Shape::Cell);
+    // then the row shown whole, back to the cells alone
+    keys(&mut app, "r").await;
+    let shown = |app: &App<KeyDbClient>| app.tabs.tabs[0].grid.as_ref().unwrap().rows_as;
+    assert_eq!(shown(&app), RowsAs::Detail);
+    press(&mut app, KeyCode::Esc, none).await;
+    assert_eq!(shown(&app), RowsAs::Grid);
     // insert mode, which `i` enters where there is no cell to edit
     app.tabs.tabs[0].grid = None;
     keys(&mut app, "i").await;
@@ -722,6 +749,34 @@ async fn gn_and_gp_move_between_tabs() {
     // and the key after that is read afresh
     keys(&mut app, "q").await;
     assert!(app.quitting());
+}
+
+/// Over rows, `g g` and `g e` go to the first and the last of them and `g n` still to the next tab, and the plain
+/// preset goes there and a screen at a time by keys of its own
+#[tokio::test]
+async fn the_ends_of_the_rows_are_a_key_away() {
+    let row = |app: &App<KeyDbClient>| app.tabs.tabs[0].grid.as_ref().expect("a tab of rows").cursor().0;
+    let mut app = over_rows(Keymap::default()).await;
+    let last = app.tabs.tabs[0].grid.as_ref().expect("a tab of rows").last();
+    assert!(last > 1);
+    keys(&mut app, "ge").await;
+    assert_eq!(row(&app), last);
+    keys(&mut app, "gg").await;
+    assert_eq!(row(&app), 1);
+    keys(&mut app, "ngp").await;
+    assert_eq!(app.tabs.active, 0);
+    keys(&mut app, "gn").await;
+    assert_eq!(app.tabs.active, 1);
+    let plain = Keymap::new(&KeysConfig { preset: Some(Preset::Plain), ..KeysConfig::default() }).expect("a preset");
+    let mut app = over_rows(plain).await;
+    press(&mut app, KeyCode::End, KeyModifiers::CONTROL).await;
+    assert_eq!(row(&app), last);
+    press(&mut app, KeyCode::Home, KeyModifiers::CONTROL).await;
+    assert_eq!(row(&app), 1);
+    press(&mut app, KeyCode::PageDown, KeyModifiers::NONE).await;
+    assert!(row(&app) > 1);
+    press(&mut app, KeyCode::PageUp, KeyModifiers::NONE).await;
+    assert_eq!(row(&app), 1);
 }
 
 /// The key press a listed key is, by the name the overlay gives it
@@ -803,6 +858,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Clear the query box" => tab.query.is_empty(),
                     "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
+                    "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }
@@ -823,6 +879,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             .shape
                             == Shape::Cell
                     }
+                    "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
+                    "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),
                     // the one table on offer is selected again, the menu wrapping around to it

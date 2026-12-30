@@ -152,7 +152,8 @@ by nothing.
 **SHQL's selection moved to the table's derive** (item 42). `ShoalSortedTable`'s derive generates
 `Row::shql_build_sort_select`, as the filter derive generates `shql_build_filters`. The database's
 sorted arm calls it. A single sort field is read exactly as before, messages included. A composite
-key is read field by field through three parser helpers (`shoal-proto/src/shared/queries/parser.rs`):
+key is read field by field through three parser helpers (`shoal-proto/src/shared/queries/parser.rs`; renamed by
+[Resolved #41](shql-composite-partition-key.md), which serves the partition key by them too):
 
 - `composite_sort_clauses` finds each field's clause in declaration order. A key named by none of
   its fields is `SortSelect::All`, and one named in part is refused by name: a prefix of it is a
@@ -228,8 +229,9 @@ They are [F131](../../features/time-types.md), built in the same change on this 
 
 ## Still open
 
-- **[Item 41](../known-issues.md#41-shql-cannot-express-a-composite-partition-key)**: SHQL cannot
-  name a composite *partition* key. The helpers here are the shape of its fix.
+- ~~**Item 41**: SHQL cannot name a composite *partition* key. The helpers here are the shape of its fix.~~
+  **[Resolved #41](shql-composite-partition-key.md)**: the helpers serve both keys, and are now `composite_key_clauses`,
+  `composite_key_points` and `check_key_product`, told which key by a `KeyKind`. The sort key's messages are unchanged.
 - **Prefix ranges over a composite sort key**, in SHQL and the typed API alike
   ([todos](../todos.md#sort-key-range-predicates--built)). They need the greatest and least values
   of the fields a prefix leaves out.

@@ -196,7 +196,9 @@ open plans
 - **Nothing is committed, and a follower does not forward.** Figures ride the status report
   the leader already receives, the same path capacity took in F46. A follower answers with the
   committed half, meaning standing and plans, plus its own figures. It names the leader and the
-  leader's client address, and the client redials.
+  leader's client address, and ~~the client redials~~ `shoaladm stats` redials there as the admin. Since 2026-12-23
+  shoalctl's cluster tab, and its [sidebar](../operations/shoalctl.md#what-each-table-and-bucket-holds), ask the leader by its id over
+  the connections their client has already ([Resolved #562](../appendix/resolved/cluster-tab-leader-signed-in.md)).
 - **The client checks before asking.** `TopologyView.admin_reads` lists `stats` (and since
   [F77](authorization.md) `grants`, which `shoaladm admin grants` checks the same way). A node from
   before F52 fails to decode an unknown `AdminKind` and closes the connection. That would drop

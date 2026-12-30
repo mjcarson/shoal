@@ -82,18 +82,18 @@ fn an_inventorys_setting_overrides_the_files_for_it_alone() {
          \x20     keys:\n\
          \x20       preset: plain\n\
          \x20       bindings:\n\
-         \x20         grid: {select_row: [R]}\n",
+         \x20         grid: {select_row: [Z]}\n",
     );
     // the cluster has its own key for the row, its own preset, and the file's key for the rest
     let prod = file.clone().for_cluster(Some("prod"));
-    assert_eq!(grid(&prod, 'R'), Resolved::Action(Action::SelectRow));
+    assert_eq!(grid(&prod, 'Z'), Resolved::Action(Action::SelectRow));
     assert_eq!(grid(&prod, 'V'), Resolved::Unbound);
     assert_eq!(grid(&prod, 'j'), Resolved::Unbound);
     assert_eq!(grid(&prod, 'A'), Resolved::Action(Action::SelectAll));
     // any other, and an address, have the file's
     for cluster in [None, Some("lab")] {
         let other = file.clone().for_cluster(cluster);
-        assert_eq!(grid(&other, 'R'), Resolved::Unbound);
+        assert_eq!(grid(&other, 'Z'), Resolved::Unbound);
         assert_eq!(grid(&other, 'V'), Resolved::Action(Action::SelectRow));
         assert_eq!(grid(&other, 'j'), Resolved::Action(Action::MoveDown));
         assert_eq!(grid(&other, 'A'), Resolved::Action(Action::SelectAll));

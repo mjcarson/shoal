@@ -23484,6 +23484,59 @@ fn stats_via(
         .ok_or_else(|| FixtureError::ChildFailed(format!("{verb} answered {reply}")))
 }
 
+/// The leader's figures are read on a cluster that requires authentication, through a client given a follower alone
+///
+/// Only the leader holds every member's figures. A client that dials the address a follower names with no credentials is
+/// refused, which left shoalctl's cluster tab with the reached node's own
+/// ([Resolved #562](../../docs/src/appendix/resolved/cluster-tab-leader-signed-in.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followers_client_reads_the_leaders_figures_signed_in() -> Result<(), FixtureError> {
+    use shoal::server::{AdminKind, AdminRequest};
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::protocol::admin::AdminOutcome;
+    use shoal::shared::protocol::stats::ClusterStatsView;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    let leader = cluster.wait_leader_among(0, &[0, 1, 2], Duration::from_secs(30))?;
+    let follower = (leader + 1) % 3;
+    // a client as the UI's is: signed in, routing by the topology, and given one node that does not lead
+    let shoal = Shoal::<TestDbClient>::builder()
+        .endpoint(cluster.node(follower).endpoints.client)
+        .credentials(Credentials::scram("alice", "alpha"))
+        .build()
+        .await?;
+    let read = AdminRequest { op: uuid::Uuid::new_v4(), expected_version: 0, kind: AdminKind::Stats { table: None } };
+    let view = |outcome| match outcome {
+        Ok(AdminOutcome::Read(value)) => serde_json::from_value::<ClusterStatsView>(value).expect("a stats view"),
+        other => panic!("stats answered {other:?}"),
+    };
+    // the follower holds its own figures, and names the leader
+    let own = view(shoal.admin(&read).await?.outcome);
+    assert!(!own.is_leader_view(), "{}", own.source);
+    let named = own.leader.expect("the follower knows its leader");
+    // whose address refuses a client that proves nothing
+    let addr = own.leader_client.expect("the leader's address");
+    let nameless = Shoal::<TestDbClient>::new(addr.as_str()).await.map(|_| ());
+    println!("the leader answered a client with no credentials: {nameless:?}");
+    assert!(nameless.is_err(), "an anonymous client was accepted");
+    // and answers the same client, over the connections it keeps to each node
+    let whole = view(shoal.admin_on(named, &read).await?.outcome);
+    assert!(whole.is_leader_view(), "{}", whole.source);
+    assert_eq!((whole.answered_by, whole.members.len()), (named, 3));
+    // a node the cluster does not have is refused by name, never asked of another
+    let nobody = shoal::shared::identity::NodeId(uuid::Uuid::new_v4());
+    let refused = shoal.admin_on(nobody, &read).await.map(|_| ()).expect_err("no such member");
+    assert!(format!("{refused:?}").contains(&nobody.0.to_string()), "{refused:?}");
+    // and so is any on a client that sends through its endpoints alone
+    let pinned = pinned_as(cluster.node(follower).endpoints.client, Credentials::scram("alice", "alpha")).await?;
+    assert!(pinned.admin_on(named, &read).await.is_err());
+    Ok(())
+}
+
 /// One figure of a node's total, as a stats view carries it, or zero if it has none
 ///
 /// # Arguments

@@ -629,6 +629,12 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
             stats.asked_again += one.asked_again;
             stats.refused += one.refused;
             stats.dropped += one.dropped;
+            stats.rows_read += one.rows_read;
+            stats.hosted_elsewhere += one.hosted_elsewhere;
+            stats.cut += one.cut;
+            stats.streams += one.streams;
+            // the longest of any of them, not of all together
+            stats.longest_frame = stats.longest_frame.max(one.longest_frame);
         }
         stats
     }

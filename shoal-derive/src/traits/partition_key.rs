@@ -3,6 +3,8 @@
 use quote::quote;
 use syn::Ident;
 
+use crate::composite_key;
+
 /// Extend a token stream with a PartitionKeySuppport for #name implementation
 ///
 /// # Arguments
@@ -91,6 +93,12 @@ pub fn add(
         // every other table's identity is its whole key's hash, as it always was
         None => (quote! { hasher.finish() }, quote! { hasher.finish() }),
     };
+    // build how a SHQL query's where clauses become the partitions it reads
+    let shql_keys_body = if partition_fields.len() == 1 {
+        single_partition_keys(&partition_fields[0])
+    } else {
+        composite_partition_keys(partition_fields)
+    };
     // extend our token stream
     stream.extend(quote! {
         #[automatically_derived]
@@ -137,6 +145,93 @@ pub fn add(
             fn hash_field<H: std::hash::Hasher, T: std::hash::Hash>(hasher: &mut H, value: &T) {
                 value.hash(hasher);
             }
+
+            /// Build the partition keys a SHQL query reads, from its where clauses
+            ///
+            /// Generated here rather than in the database's parse arm, because only this table
+            /// knows its partition fields' names and types: a composite key is built field by
+            /// field, in declaration order (item 41). Every query has to name one.
+            ///
+            /// # Arguments
+            ///
+            /// * `conditions` - The where clauses of the query
+            /// * `query` - The original query string, for error reporting
+            pub fn shql_build_partition_keys(
+                conditions: &[::shoal::shared::queries::parser::WhereClause],
+                query: &str,
+            ) -> Result<
+                Vec<<Self as ::shoal::shared::traits::PartitionKeySupport>::PartitionKey>,
+                ::shoal::client::ShqlParseError,
+            > {
+                #shql_keys_body
+            }
         }
     });
+}
+
+/// Build how a table with one partition field reads its keys from a query's where clauses
+///
+/// The field is named by at most one condition, since the parser rejects a field constrained
+/// twice, so every partition the query reads comes from that one condition.
+///
+/// # Arguments
+///
+/// * `field` - The table's partition field (ident, type)
+fn single_partition_keys(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenStream {
+    let (ident, ty) = field;
+    let field_name = ident.to_string();
+    quote! {
+        let partition_condition = conditions
+            .iter()
+            .find(|condition| condition.field == #field_name)
+            .ok_or_else(|| ::shoal::client::ShqlParseError::new(
+                "Missing partition key in WHERE clause".to_string(),
+                0,
+                query.len(),
+                query,
+            ))?;
+        // a partition is located by its exact key, so there is nothing to bound it with
+        let partition_values = partition_condition.as_values()
+            .ok_or_else(|| ::shoal::client::ShqlParseError::new(
+                format!(
+                    "'{}' is a partition key and cannot be given a range. A partition is \
+                     located by its exact key, so name the ones to read with = or IN",
+                    partition_condition.field,
+                ),
+                partition_condition.field_start,
+                partition_condition.field_end,
+                query,
+            ))?;
+        // convert each literal into the key's type
+        let mut partition_keys = Vec::with_capacity(partition_values.len());
+        for found in partition_values {
+            let value = ::shoal::serde_json::from_value::<#ty>(found.value.clone())
+                .map_err(|e| ::shoal::client::ShqlParseError::new(
+                    format!("Failed to deserialize partition key: {}", e),
+                    found.start,
+                    found.end,
+                    query,
+                ))?;
+            partition_keys.push(value);
+        }
+        Ok(partition_keys)
+    }
+}
+
+/// Build how a table with a composite partition key reads its keys from a query's where clauses
+///
+/// Every field is named by a point or a set of them; the keys they name together are every pairing
+/// of them, in declaration order, counted against the bound before any is built.
+///
+/// # Arguments
+///
+/// * `fields` - The table's partition fields, in declaration order (ident, type)
+fn composite_partition_keys(fields: &[(syn::Ident, syn::Type)]) -> proc_macro2::TokenStream {
+    // find each field's clause, and cross their points into every key they name together
+    let read = composite_key::read(composite_key::Kind::Partition, fields);
+    quote! {
+        #read
+        // every query has to say which partitions it reads
+        keys.ok_or_else(|| ::shoal::shared::queries::parser::missing_partition_key(FIELDS, query))
+    }
 }

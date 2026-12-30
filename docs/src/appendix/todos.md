@@ -1091,7 +1091,7 @@ rather than from the diff:
   `AppendEntries` shows little stream, and a plan's current throughput reads low for it. The
   replication lane's own byte counters per group are the shape.
 - **A standalone node's figures.** A standalone node refuses admin requests, so it has no
-  `Stats`; the counters exist on its shards only when they host groups. Counting at
+  `Stats`, and shoalctl's [sidebar](../operations/shoalctl.md#what-each-table-and-bucket-holds) has nothing to say of its tables; the counters exist on its shards only when they host groups. Counting at
   `tables.handle` and answering a standalone read is the shape. Since
   [F65](../features/query-figures-home-tab.md) a standalone node's shards do count what its
   clients were answered, since the meter sits on every client connection; nothing reads it
@@ -4230,6 +4230,14 @@ that a client folds by key, bounded by the groups a page may carry before it end
 page (HyperLogLog's registers fold by their greatest); and `COUNT(field)`, the rows that had a value for an optional
 field, is already each term's `counted`, which SHQL has no spelling for. None is asked for yet.
 
+## A partition's totals, folded on its shard
+
+`SELECT COUNT(*) FROM t WHERE <partition key>`, and its sums, leasts and greatests. [F156](../features/shard-aggregates.md) folds
+scans alone, so a partition's rows are counted only by reading them all to the client. shoalctl was to do that for its count of a
+partition, and the user chose a statement the server answers instead (2026-12-23), so its
+[`f c`](../operations/shoalctl.md#from-a-value-to-a-query) is offered on a filter field alone until then. A node of an older build
+cannot answer one, so it probably needs a wire of its own.
+
 ## An aggregate's total in its token
 
 Left out of F156. An aggregate's checkpoint covers exactly the pages folded, but its token carries no total, so a
@@ -4238,11 +4246,12 @@ and reserved bytes could carry it, its terms already in the token's digest: a to
 client before it refuses by name. Left out because a caller that writes a checkpoint down can write a total beside
 it, and a token would have to be judged against a total nobody signs.
 
-## shoalctl's running total, and SHQL's completion of `SCAN`
+## ~~shoalctl's running total, and~~ SHQL's completion of `SCAN`
 
-Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows ~~nothing~~ only how
-long it has run (since 2026-12-22) until it ends; a running total redrawn a page at a time would show it moving. And the query box's completion
-(`parser/complete.rs`) knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
+Left out of F156. ~~shoalctl folds an aggregate whole and draws its total once, so a long count shows only how
+long it has run until it ends; a running total redrawn a page at a time would show it moving.~~ shoalctl draws
+[a running total](../operations/shoalctl.md#an-aggregates-running-total) since 2026-12-23. What is left is the query box's completion
+(`parser/complete.rs`), which knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
 
 ## M27: the rest of the order index
 

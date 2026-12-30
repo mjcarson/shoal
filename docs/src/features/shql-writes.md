@@ -46,7 +46,8 @@ table's derive emits `shql_bind_insert`, `shql_bind_update` and `shql_bind_delet
 - A `SET` names update fields alone. Any other is refused by its role:
   `'title' is a filter field of Movie, and SET names update fields alone`.
 - A write's `WHERE` names the whole key: every partition field, and a sorted table's sort fields. One that lacks a
-  field is refused naming it. A composite key is written this way, though a `SELECT` cannot name one.
+  field is refused naming it. A composite key is written this way, ~~though a `SELECT` cannot name one~~ as a
+  `SELECT` names one since [Resolved #41](../appendix/resolved/shql-composite-partition-key.md).
 - A table with no update field refuses `UPDATE` by name, and so does a table a bucket generated refuse every write.
 
 **Completion.** An empty query box offers `SELECT`, `INSERT`, `UPDATE` and `DELETE`. Inside a write the menu offers only

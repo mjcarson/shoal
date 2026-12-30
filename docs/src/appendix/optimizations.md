@@ -8065,3 +8065,15 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 | **Blocks** | Nothing |
 | **Tradeoff** | Eight bytes an entry, and a combine an append |
 | **Benchmark** | None yet: an upload of a directory of large files, run twice, the second's bytes read |
+
+### O256. A page a scan asks ahead is not sent while its reader is paused
+
+| | |
+| --- | --- |
+| **Rank** | **optional**. Found by hand on 2026-12-23, paging a scan in shoalctl on a cluster of three. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** on three nodes on one machine (jove, debug builds, the published `openraft`), 10,000 rows in 68 pages, six in flight, a reader pausing 200 ms after each: the pages were sent six at a time, once the six before were all handed out, and each burst answered 8 to 36 ms later. So one page in six waits for its answer, where every page after the first could be there already. A reader that never pauses is unaffected, as far as this shows. The cause is by reading the source: the scan queues a page as it hands one out, but `FuturesUnordered` returns the pages already answered before it polls the new one, and nothing of a page is sent until it is polled |
+| **Difficulty** | Small to change, and more to judge: poll each new page once as it is queued. A cluster's page carries floors held as it was asked, so sending it at once also shortens the time they wait |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A reader that pauses for good leaves as many answers held for it as it has pages in flight, where now they are often never asked. It changes when every scan's pages are sent, so it wants the lab's before and after |
+| **Benchmark** | None yet: a scan whose reader pauses between pages, the time it waits for each |

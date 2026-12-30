@@ -134,8 +134,9 @@ The cluster tab below is still here, and is the same model those commands wait o
                     ┌────────────┬───┴────────┬────────────────┐
                     ▼            ▼            ▼                ▼
                 tab bar      query bar    error box    ratatui-hypertile panes
-                          └── completion                └── TabState per pane
-                                 menu                       └── content
+                          └── completion                ├── TabState per pane
+                                 menu                       │      └── content
+                                                            └── the schema's sidebar
 ```
 
 The tab bar, query bar, error box, and status bar are fixed chrome laid out by `App::render`;
@@ -257,7 +258,8 @@ runs nothing it cancels the latest [download](#downloading-objects), or does not
   and running another query in it do the same. Before this they were noticed only between a scan's pages, so a `SELECT`, an
   aggregate or a page in flight ran to its end.
 - **What it handed out stays.** A cancelled scan keeps its rows, under `Results (the scan was cancelled after 1.2s)`. Rows
-  of the query before are said to be stale, and a cancelled aggregate shows no total.
+  of the query before are said to be stale, ~~and a cancelled aggregate shows no total~~ and a cancelled aggregate keeps [the total it
+  had got to](#an-aggregates-running-total), said to be partial, since 2026-12-23. One cancelled before its first page shows none.
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
@@ -340,6 +342,7 @@ the only file that names a key.
 - while the files of an upload are previewed: `upload_preview`, then `normal`;
 - while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
+- in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
@@ -363,7 +366,8 @@ Outside the query box:
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc`. ~~Anywhere outside the query box~~ Where no rows are shown: over rows, `i` [edits a cell](#editing-a-cell) |
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
-| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) is beside it |
+| `Tab` | `Tab` | Go to [the schema's sidebar](#the-schemas-sidebar), showing it if it is hidden |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
 | `Space q` | `Space q` | Focus the query box |
@@ -373,6 +377,7 @@ Outside the query box:
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+| `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 ~~`Space l`~~ `Space L` moves the level since ShoalCtlImprovements was put onto ScanSupport (2026-12-30), as `Space l` goes
 to the log. The status bar shows the tab's level (`latency: default`, critical in red, bulk in grey). Every query the tab runs is
@@ -381,7 +386,18 @@ query's own `AT <level>` ([SHQL](../api/shql.md#a-latency-level-at)) wins over t
 unless the principal holds `critical` on what the query names, and Standard on a scan or a listing unless it holds
 `standard` or `critical` there ([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
 
-Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
+Over an answer's rows, these move the cursor further than a cell, or show a row whole:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `Ctrl-f` / `PageDown` | `PageDown` | Down a screen |
+| `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
+| `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
+| `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
+| `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
+| `g g` | `Ctrl-Home` | To the first row held |
+
+And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
 
 | Vim | Plain | Action |
 | --- | --- | --- |
@@ -392,9 +408,22 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `%` | `Ctrl-a` | Select every row held |
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
-| `Esc` | `Esc` | Leave select mode and drop the selection |
+| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole) |
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects).
+What is selected is [summed](#a-selected-columns-summary) in the status bar.
+
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
+and of [the schema's sidebar](#the-schemas-sidebar).
+
+And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `f f` | `Space f f` | Scan for the rows with this value of a filter field |
+| `f c` | `Space f c` | Count the rows with this value of a filter field |
+| `f p` | `Space f p` | Read the partition with this key |
+| `f n` | `Space f n` | Read the partition's rows after this one |
+| `f o` | `Space f o` | Read on from this row in its table's declared order |
 
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
@@ -466,8 +495,10 @@ connection reached and takes the operations an operator runs on it (`shoaladm/sr
 It polls six admin reads a second - `Members`, `Readiness`, `Replication`, `Plans`, `Backups`,
 `Recoveries` - and draws one model from them. Since [F52](../features/cluster-stats.md) a node
 whose `Members` frame lists `stats` in `admin_reads` is asked for a seventh, `Stats`; when the
-node reached is not the control leader, the tab dials the leader's advertised client address
-as nobody (a read needs no principal) and asks there, and draws every member's figures and the
+node reached is not the control leader, ~~the tab dials the leader's advertised client address
+as nobody (a read needs no principal) and asks there~~ the leader is asked over the connections the
+tab's own client keeps to each node, signed in as it is
+([Resolved #562](../appendix/resolved/cluster-tab-leader-signed-in.md)), and the tab draws every member's figures and the
 open plans' pace under the model. Since [F64](../features/stats-tui.md) those figures name each
 member by the hostname it reports, or by its id when it reports none; the tab has no deployment
 record to name it by. A node from before F52 is never sent it, since it would close
@@ -768,14 +799,15 @@ identifier is not, so `from movie` fails while `from Movie` works.
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
-at a time: move the cursor down past the last row, or scroll to it, for the next page. The tab keeps the latest
+at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
+cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
 10,000 rows, the line under them saying how many earlier ones it let go
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
-([F156](../features/shard-aggregates.md)). ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
+([F156](../features/shard-aggregates.md)), [as it runs](#an-aggregates-running-total) since 2026-12-23. ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
 time~~ `LIST Posters` [browses a bucket](#browsing-a-bucket) as a tree since 2026-12-23, and `LIST Posters LIMIT 100` lists its live objects the
 same way as a scan, a page at a time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
 UNDER sensor = 7 FROM day = 100` reads a declared order's placement value in its order the same way, 200 entries a
@@ -932,7 +964,7 @@ answer with no rows in it, is still scrolled by its lines.
   is a dimmed `NULL`, which a string reading `NULL` or `None` is told from by its colour. A control character is
   drawn as its picture (`␊`).
 - **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
-  value is still held, and nothing shows it yet.
+  value is still held, ~~and nothing shows it yet~~ and [a key shows the row whole](#a-row-shown-whole) since 2026-12-23.
 - **A row knows its key**: the values of its partition and sort fields, or an object's path. A
   projection that leaves one out has no key, and neither has an aggregate.
 - **An edit is drawn over its cell**, yellow while it is staged and red once refused, and the line under the rows counts them
@@ -941,6 +973,228 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### A row shown whole
+
+Since 2026-12-23 a row can be read without scrolling sideways, each field on lines of its own with its whole value, as psql's `\x` and
+MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::RowsAs)):
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `r` | `Space i` | Show the row under the cursor beside the rows, or put it away |
+| `R` | `Space x` | Show every row so, in place of the cells, or go back to them |
+| `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll either by half a screen |
+| `Esc` | `Esc` | Drop the selection, or with none go back to the cells |
+
+```text
+┌Row 1───────────────────────────────────────────────┐
+│id        550                         u64  partition│
+│title     Fight "Club"        String  filter, update│
+│overview  A clerk who cannot sleep            String│
+│          meets a man who sells soap.               │
+│genres    ["Drama", "Thriller"]          Vec<String>│
+│6 lines                                             │
+└────────────────────────────────────────────────────┘
+```
+
+- **The pane follows the cursor.** It is on the right half of results 100 columns wide or more, and on the lower half of any narrower. Another
+  row is read from its start, and moving to a column brings its field into view. The wheel scrolls it while it is over it.
+- **Each field says its type and its roles**, a `?` after a type that may hold no value. A projection's fields are its table's. An aggregate's total
+  and a listing are no table's, so theirs say nothing.
+- **A value is all there**, however long. Text keeps its own line ends and is folded after a word. A string that is a JSON object or list is laid out a
+  value a line in colour. A list or a map is on one line if that has room, else an item a line. What cannot be read back, such
+  as a struct, is drawn as it arrived.
+- **In the expanded rows up and down go over the fields**, then into the next row, and left and right go to the same field of the row before or
+  after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
+- **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
+  line, and in its cell while the pane is up.
+- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells.
+- **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
+  down to within a screen of the last row.
+
+### Paging a scan
+
+A `SCAN`, a `LIST` with a `LIMIT` and an ordered `SCAN` are read a page at a time, as far as they are looked at. Since 2026-12-23:
+
+- **The next page is asked for as the cursor or the view moves down to within a screen of the last row held.** Moving up asks for
+  nothing, and neither does a page coming in, so a tab left alone never reads its table to the end.
+- **`G` goes to the last row and on.** It asks for the next page, and the cursor goes to the new last row once that comes. Any
+  other key over the rows, or a scroll, leaves the cursor where it was put.
+
+Under the rows, a line says how many there are and whether more will come, and a second how far the scan has got
+([`Progress`](code:shoalctl/src/components/tab/progress.rs::Progress)):
+
+```text
+801 rows so far, more as you move down
+7% · 801 rows · 5 pages · 12,969 rows/s · 10.0.0.1:12000 ×2, 10.0.0.2:12000 ×2, 10.0.0.3:12000 ×1
+```
+
+- **The percent is of the 4,096 tablets read to their end.** They hold about as many keys each, so it is close to the share of the
+  rows, and not exactly it. An ordered scan has none, since it reads its tablets side by side.
+- **The rows a second are the nodes' and the network's, not yours.** They are the rows the pages handed out over the time any page was being
+  read: two read at once are counted once, and the time you took between pages not at all.
+- **Each node is named by the address clients reach it at**, with the pages that came from it: `this node` for a standalone one. Those there is
+  no room for are counted.
+- **An ordered scan's pages are its tablets' own**, often more rows each than the 200 the grid takes at a time, so it counts fewer pages than were asked for.
+- **Pages that hand out no row are counted too.** A filter that matches little reads many, and until its first row the title says how
+  many were read.
+
+The line above it says why a scan ended: `everything was read`, `its LIMIT was reached`, `then cancelled`, or `then refused:` and the
+refusal's name, whose whole text is by the query box. A page of a cluster holds the tablets one shard leads, so its pages are smaller than a standalone
+node's: 10,000 small rows were 66 pages on three nodes of two shards each and 11 on one of two.
+
+### An aggregate's running total
+
+A `SCAN COUNT(*)`, or a `SUM`, `MIN`, `MAX` or `AVG`, reads its table to the end by itself. ~~Its total was drawn once, when it ended, so a
+long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at each page folded into it
+([`run_total`](code:shoalctl/src/components/tab.rs::run_total)):
+
+```text
+┌Results (reading the table... ⠼ 2.4s)───────────────────────────────
+│# │ COUNT(*) │       AVG(minutes)
+│1 │   852105 │ 119.47839996244595
+│running total
+│56% · 852,105 rows · 13 pages · 342,509 rows/s · 2.4s · this node ×13
+```
+
+- **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
+- **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
+  `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
+- **The line below is [a scan's](#paging-a-scan)**, with how long pages have been read for as well. Its rows are those counted, so with a
+  `WHERE` they are the rows it kept, and its rows a second are of those too.
+- **A running `MIN`, `MAX` or `AVG` is of the pages read so far**, and may still move either way it can. Only a final one answers the statement.
+- **Nothing has to be pressed.** Moving over the total asks for nothing, and the title's time is of the whole count.
+- **A terminal that draws slowly does not slow the count.** The newest total waits for the UI in one place
+  ([`FoldedSlot`](code:shoalctl/src/components/tab.rs::FoldedSlot)), so a UI that is behind draws that one next and skips those it missed, and
+  `Ctrl-c` never waits behind a queue of them.
+
+The figures above are of one shard of a debug build on jove, over 1,500,000 small rows. They show the display and measure nothing.
+
+### A selected column's summary
+
+Since 2026-12-23 a selection of more than the cell under the cursor is summed in the status bar, as a spreadsheet sums one
+([`Summary`](code:shoalctl/src/components/tab/summary.rs::Summary)). `C` selects a column, and `v`, `x` and `%` [the rest](#keys):
+
+```text
+ NORMAL   score, all 1,000 rows loaded, more to read · sum 4071.7 · mean 5.0706102 · least 0.1 · greatest 9.9 · 803 values · 197 nulls · 80 distinct
+ NORMAL   title, all 2,000 rows loaded, more to read · 2,000 values · 0 nulls · 2,000 distinct · least film 0 · greatest film 9995
+```
+
+- **It is of the rows loaded, and says so.** It reads nothing: `more to read` is a running scan's, and `not all read` one's that was
+  cancelled or refused. Rows [a long scan let go](#paging-a-scan) are in no figure and are counted as `let go`. A total of the whole
+  table is [an aggregate's](#an-aggregates-running-total).
+- **A selection over several columns is summed by the one the cursor is in**, which is named. Moving across a block reads each in turn.
+- **The figures go by the column's type.** A number has a sum, a mean, a least and a greatest, a string a least and a greatest,
+  and anything else, such as a time, an enum or a list, only its counts. A null is in none but its own count.
+- **A sum of whole numbers is exact.** One of floats is drawn to 12 digits and a mean to 8. A NaN makes a sum NaN and is neither end,
+  as in [a scan's aggregate](../features/shard-aggregates.md).
+- **It is of the values as they were read.** An edit counts once it is applied, and a deleted row no longer does.
+- **On a narrow terminal the last figures are left out whole**, an ellipsis in their place. Which rows it is of is never one of them.
+- **A frame costs nothing for it** while the selection and its rows are as they were
+  ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
+  0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
+### The schema's sidebar
+
+Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the results
+([`Sidebar`](code:shoalctl/src/components/sidebar.rs::Sidebar)). It is hidden until then.
+
+```text
+┌Schema────────────────────────────┐
+│filter: keyw                      │
+│▸ MovieByKeyword   48.1k  11.2 MiB│
+│▾ Movie             1.2M   3.4 GiB│
+│   keywords              Vec<Strin│
+│48,102 partitions, 11.2 MiB       │
+│read 3s ago                       │
+│ctrl-t counts                     │
+│enter opens, right more, esc out  │
+└──────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| Any character, or a paste | Filter by it |
+| `Up` / `Down` | Move to the previous or next line |
+| `Right` / `Left` | Show or hide what the table holds |
+| `Enter` | Open what is under the cursor |
+| `Ctrl-t` | Count the rows of the table under the cursor |
+| `Backspace` | Delete the filter's last character |
+| `Esc` | Clear the filter, or with none leave the sidebar |
+| `Tab` | Leave the sidebar, its filter kept |
+| `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
+
+The keys are the same in both presets. A click goes to a line, and the wheel moves the cursor.
+
+- **It asks the server nothing for the schema.** It lists what the client was built with, so it cannot disagree with what a query is
+  bound to. The two tables [a bucket generates](../features/bucket-schema.md) are not listed, since no query reaches them.
+- **A table holds** a line for each column, with its type (`?` after it if it is optional) and every role it was declared
+  with, then its projections, then its [declared order](../features/declared-order.md) if it has one. A line too wide for the
+  sidebar has its type and roles in the foot.
+- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table, or a column or a projection
+  of it, and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
+- **`Ctrl-t` counts a table's rows** from any line of it, by the statement `SCAN COUNT(*) FROM <table>`, opened and run the same way
+  ([`Sidebar::count_under_cursor`](code:shoalctl/src/components/sidebar.rs::Sidebar::count_under_cursor)). The total [moves as it
+  runs](#an-aggregates-running-total). A bucket has no such statement, so its line's foot does not name the key.
+- **A declared order's scan is written and not run**, since it needs a value for each field that places a partition:
+  `SCAN Reading UNDER sensor = `, the cursor where the first goes.
+- **It opens in a tab of its own**, named after the table or the bucket, unless nothing was typed or run in the active one yet.
+  So no rows, staged edits or running query are lost to it. The tab keeps that name whatever is run in it next.
+- **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
+  comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
+
+#### What each table and bucket holds
+
+Since 2026-12-23 each table's line has its partitions and bytes at its right, and each bucket's its objects and bytes, from the
+cluster's own figures and with no scan ([`Read::of`](code:shoalctl/src/figures.rs::Read::of)). The foot has them whole for the
+line under the cursor, and under that when they were read.
+
+- **They are the `Stats` read's** ([F52](../features/cluster-stats.md)), summed over the members. Each member's *led* figures are
+  summed, so a partition is counted once and not once a replica.
+- **They are read every 5 s, and only while the sidebar is shown.** A read is one admin request, or two where the node reached does
+  not lead: only the control leader holds every member's figures.
+- **A partition is not a row.** A sorted table holds many rows a partition. `SCAN COUNT(*) FROM <table>` counts rows.
+- **They trail what was written.** A partition is counted once its table's archives hold it, so not until its writes are
+  compacted, and an object at its bucket's next reclamation pass.
+- **A member that cannot be read leaves the last figures of every member**, faint, and the foot says `stale`, how old they are and
+  why. A sum without that member would make a table look smaller than it is. With no read of every member yet, the foot says
+  `partial` over the sum of those that can be read. A member that stays down keeps the figures as they were.
+- **A zero is never drawn**, since a table just written says it as an empty one does. The line has its name alone, and the foot
+  `nothing counted yet`, or the statement that opens it where no member spoke of it.
+- **A standalone node has none**, since it answers no admin read, and the foot says so.
+- **A sidebar too narrow** for both drops the bytes, then the count, and never any of a name.
+
+### From a value to a query
+
+The cell under the cursor can be asked what it implies, with no key or `WHERE` typed
+([`Drill`](code:shoalctl/src/components/tab/drill.rs::Drill)). `f` (`Space f` in the plain preset) waits for a second key, and
+the overlay lists the queries that this cell can be asked. For a row of `Credit`, partitioned by `person` and sorted by `title`:
+
+| Key | On | What it runs |
+| --- | --- | --- |
+| `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
+| `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
+| `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
+| `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
+| `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
+
+- **It runs in a tab of its own**, named after the table, with the statement in its query box to be read, changed and run
+  again. The tab it was asked from keeps its rows, its staged edits and its scan.
+- **`f c` has the nodes count.** Only the total comes back, [drawn as it runs](#an-aggregates-running-total), and the statement can be
+  edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
+  [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
+  [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
+- **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
+  and none where there was none, which reads the rest of the partition.
+- **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
+  `SELECT * FROM MovieRelease WHERE year = 1999 AND month = 3 AND id = 603`. SHQL could name none until
+  [Resolved #41](../appendix/resolved/shql-composite-partition-key.md) (2026-12-23).
+- **`f o` starts at the row itself**, since `FROM` includes it, and hands out the order's entries: its placement, order and
+  covered fields. `ROWS` added to the statement reads whole rows.
+- **The value is the one the row was shown with**, not one staged over it.
+- **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
+  field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: ~~a partition
+  key of several fields,~~ the rows past a sort key of several, and a list or a map in a `WHERE`.
 
 ### Browsing a bucket
 
@@ -1259,9 +1513,9 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1295,15 +1549,19 @@ rows.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
-  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
-  ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
-  driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
-  objects. No `SCAN` or `LIST` is completed. An object is [previewed](#previewing-an-object) since the same day: one stored
+  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. ~~An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
+  ([F156](../features/shard-aggregates.md)).~~ An aggregate's `SCAN` draws [its total as it runs](#an-aggregates-running-total) since
+  2026-12-23. ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
+  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), ~~its paging not
+  driven by hand~~ paged by hand to its limit on 2026-12-23, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
+  objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored
   compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
-  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
+  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
+  to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
+- [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
+  it does.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

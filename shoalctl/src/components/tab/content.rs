@@ -130,7 +130,7 @@ impl TabContent {
             let (title, paging) = (tab.title(), tab.paging());
             // an answer's rows are drawn as a grid of cells
             if let Some(grid) = &mut tab.grid {
-                grid.draw(frame, area, &title, paging, self.border);
+                grid.draw(frame, area, &title, &paging, &tab.scan.progress, self.border);
                 return;
             }
             // and a bucket's objects as a directory of its tree

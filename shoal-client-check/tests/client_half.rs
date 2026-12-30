@@ -354,19 +354,97 @@ fn a_composite_key_hashes_the_same_from_a_row_and_from_its_values() {
     );
 }
 
-/// SHQL cannot name a composite key yet, and says so rather than guessing at one
+/// SHQL names a composite partition key by its fields, and binds to the query a typed get builds
 ///
-/// The table compiles and every typed query reaches it, but the generated parse arm turns one
-/// partition condition's literal into the whole key, and no literal is a tuple
-/// ([item 41](../../docs/src/appendix/known-issues.md)). Until that is fixed the parse is
-/// refused; this pins that it is refused, and that it does not panic.
+/// No literal is a tuple, so each field is named by a clause of its own and the table's derive
+/// builds the keys from them, in the order the fields are declared
+/// ([Resolved #41](../../docs/src/appendix/resolved/shql-composite-partition-key.md)). The two
+/// queries are compared as they go on the wire, so the keys, their hashes, their names and their
+/// order are all held to the typed get's.
 #[test]
-fn shql_refuses_a_composite_key() {
-    // every field of the key named, which is what a fix would accept
-    let parsed = <CheckDbClient as QuerySupport>::parse(
-        "SELECT * FROM Release WHERE year = 1999 AND month = 3 AND id = 603;",
+fn shql_reads_a_composite_key() {
+    use shoal_client_check::{ReleaseGet, SeatGet, WriteCheckDbClient, WriteCheckDbQueryKinds};
+    /// Check that a statement binds to the get of these releases, in this order
+    fn reads(statement: &str, keys: Vec<(u64, u64, u64)>) {
+        let parsed = CheckDbClient::parse(statement)
+            .unwrap_or_else(|error| panic!("'{statement}' was refused: {}", error.message));
+        let typed = CheckDbQueryKinds::from(ReleaseGet::new(keys));
+        assert_eq!(
+            RkyvSupport::serialize(&parsed).expect("a parsed get archives").as_slice(),
+            RkyvSupport::serialize(&typed).expect("a typed get archives").as_slice(),
+            "'{statement}' bound to {parsed:?}"
+        );
+    }
+    // a point on every field is one key, whatever order they are written in
+    reads("SELECT * FROM Release WHERE year = 1999 AND month = 3 AND id = 603", vec![(1999, 3, 603)]);
+    reads("SELECT * FROM Release WHERE id = 603 AND year = 1999 AND month = 3", vec![(1999, 3, 603)]);
+    // sets are crossed in declaration order, the last field first to move and each set as written
+    reads(
+        "SELECT * FROM Release WHERE id IN (604, 603) AND year = 1999 AND month IN (3, 4)",
+        vec![(1999, 3, 604), (1999, 3, 603), (1999, 4, 604), (1999, 4, 603)],
     );
-    assert!(parsed.is_err(), "a composite key parsed: {parsed:?}");
+    // and an OR of one field is the same set as an IN of it
+    reads(
+        "SELECT * FROM Release WHERE year = 1999 OR year = 2003 AND month = 3 AND id = 603",
+        vec![(1999, 3, 603), (2003, 3, 603)],
+    );
+    // a sorted table's partition key is named beside its sort key, two types in one key
+    let parsed = WriteCheckDbClient::parse(
+        "SELECT * FROM Seat WHERE screen IN (2, 1) AND cinema = 7 AND row = 'c' AND number = 3 LIMIT 4",
+    )
+    .expect("a composite partition key and sort key parse together");
+    let mut typed = SeatGet::new(vec![(7, 2), (7, 1)]).sort_keys(vec![("c".to_owned(), 3)]);
+    typed.limit = Some(4);
+    let typed = WriteCheckDbQueryKinds::from(typed);
+    assert_eq!(
+        RkyvSupport::serialize(&parsed).expect("a parsed get archives").as_slice(),
+        RkyvSupport::serialize(&typed).expect("a typed get archives").as_slice(),
+        "bound to {parsed:?}"
+    );
+}
+
+/// A composite partition key named in part is refused naming every field it lacks, as is a range on
+/// one of its fields and more keys than one query may name
+///
+/// A partition is found by the hash of its whole key, so a key missing a field names none
+/// ([Resolved #41](../../docs/src/appendix/resolved/shql-composite-partition-key.md)).
+#[test]
+fn shql_refuses_a_composite_key_named_in_part() {
+    use shoal::shared::queries::parser::PARTITION_KEY_PRODUCT_LIMIT;
+    /// Why a statement was refused, and the part of it that was blamed
+    fn refused(statement: &str) -> (String, String) {
+        let error = CheckDbClient::parse(statement).expect_err("the statement bound");
+        (error.message, statement[error.start..error.end].to_owned())
+    }
+    // one field left out, whichever it is, the clause that named part of the key blamed
+    let (message, blamed) = refused("SELECT * FROM Release WHERE year = 1999 AND id = 603");
+    assert!(message.contains("'month' is part of the composite partition key (year, month, id)"), "{message}");
+    assert_eq!(blamed, "year");
+    // two left out are both named
+    let (message, blamed) = refused("SELECT * FROM Release WHERE month = 3 AND title = 'The Matrix'");
+    assert!(message.contains("'year', 'id' are part of the composite partition key"), "{message}");
+    assert_eq!(blamed, "month");
+    // and a query naming none is told what the key is
+    let (message, _) = refused("SELECT * FROM Release WHERE title = 'The Matrix'");
+    assert!(message.contains("Missing partition key") && message.contains("(year, month, id)"), "{message}");
+    // a partition is found by its exact key, so no field of one is given a range
+    let (message, blamed) = refused("SELECT * FROM Release WHERE year = 1999 AND month > 3 AND id = 603");
+    assert!(message.contains("'month'") && message.contains("cannot be given a range"), "{message}");
+    assert_eq!(blamed, "month");
+    // a value its field cannot hold
+    let (message, _) = refused("SELECT * FROM Release WHERE year = 'x' AND month = 3 AND id = 603");
+    assert!(message.contains("'year'"), "{message}");
+    // the keys are counted before any is built: as many as the bound are taken, and one more field value is not
+    let wide = |ids: usize| {
+        let list = |count: usize| (0..count).map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
+        format!("SELECT * FROM Release WHERE year = 1 AND month IN ({}) AND id IN ({})", list(100), list(ids))
+    };
+    let most = PARTITION_KEY_PRODUCT_LIMIT / 100;
+    let bound = CheckDbClient::parse(&wide(most)).expect("as many keys as the bound parse");
+    assert_eq!(bound.partition_keys().len(), PARTITION_KEY_PRODUCT_LIMIT);
+    let (message, _) = refused(&wide(most + 1));
+    assert!(message.contains(&format!("100 on 'month' by {} on 'id'", most + 1)), "{message}");
+    assert!(message.contains(&PARTITION_KEY_PRODUCT_LIMIT.to_string()), "{message}");
 }
 
 /// A composite sort key whose first field is a time is named by SHQL in a client-only build, a

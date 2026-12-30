@@ -80,6 +80,10 @@ actions! {
     MoveUp, "move_up", "Move up a row";
     MoveLeft, "move_left", "Move left a column";
     MoveRight, "move_right", "Move right a column";
+    PageDown, "page_down", "Move down a screen";
+    PageUp, "page_up", "Move up a screen";
+    GoToEnd, "go_to_end", "Go to the last row, and a scan's next page";
+    GoToStart, "go_to_start", "Go to the first row";
     ToggleSelecting, "toggle_selecting", "Enter or leave select mode";
     SelectRow, "select_row", "Select the row, then the next";
     WidenToRows, "widen_to_rows", "Widen the selection to whole rows";
@@ -87,7 +91,16 @@ actions! {
     SelectAll, "select_all", "Select every row";
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
-    ClearSelection, "clear_selection", "Leave select mode and drop the selection";
+    ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
+    ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
+    ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
+    DetailDown, "detail_down", "Scroll the row shown whole down";
+    DetailUp, "detail_up", "Scroll the row shown whole up";
+    FilterByValue, "filter_by_value", "Scan for the rows with this value";
+    CountByValue, "count_by_value", "Count the rows with this value";
+    ReadPartition, "read_partition", "Read the partition with this key";
+    ReadNextRows, "read_next_rows", "Read the partition's rows after this one";
+    ReadInOrder, "read_in_order", "Read on from this row in its table's order";
     EditCell, "edit_cell", "Edit the cell";
     StageEdit, "stage_edit", "Stage the value typed";
     DropEdit, "drop_edit", "Drop the value typed";
@@ -120,6 +133,14 @@ actions! {
     StartUpload, "start_upload", "Preview the upload";
     CloseUpload, "close_upload", "Put the upload's path away";
     DeleteObjects, "delete_objects", "Preview deleting what is marked, or the entry";
+    ToggleSidebar, "toggle_sidebar", "Show or hide the schema";
+    FocusSidebar, "focus_sidebar", "Go to the schema";
+    LeaveSidebar, "leave_sidebar", "Leave the schema";
+    OpenEntry, "open_entry", "Open the table or the bucket";
+    CountEntry, "count_entry", "Count the table's rows";
+    UnfoldEntry, "unfold_entry", "Show what the table holds";
+    FoldEntry, "fold_entry", "Hide what the table holds";
+    ClearFilter, "clear_filter", "Clear the filter, or leave the schema";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -185,7 +206,7 @@ pub enum Context {
     Bucket,
     /// The tab shows a cluster
     ClusterTab,
-    /// The schema's sidebar is focused. There is no sidebar yet, so this is never active
+    /// The schema's sidebar is focused, where a character is typed into its filter
     Sidebar,
     /// Anywhere outside the query box and insert mode
     Normal,
@@ -248,7 +269,7 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query, a cell or a form, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
@@ -259,6 +280,7 @@ impl Context {
                 | Context::Form
                 | Context::Download
                 | Context::Upload
+                | Context::Sidebar
         )
     }
 }
@@ -557,6 +579,16 @@ const SHARED: &[PresetBinding] = &[
     (Context::Grid, Action::ClearSelection, &["esc"]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    (Context::Sidebar, Action::MoveDown, &["down"]),
+    (Context::Sidebar, Action::MoveUp, &["up"]),
+    (Context::Sidebar, Action::UnfoldEntry, &["right"]),
+    (Context::Sidebar, Action::FoldEntry, &["left"]),
+    (Context::Sidebar, Action::OpenEntry, &["enter"]),
+    (Context::Sidebar, Action::CountEntry, &["ctrl-t"]),
+    (Context::Sidebar, Action::DeleteBefore, &["backspace"]),
+    (Context::Sidebar, Action::ClearFilter, &["esc"]),
+    (Context::Sidebar, Action::LeaveSidebar, &["tab"]),
+    (Context::Sidebar, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::FocusQuery, &["space q"]),
     (Context::Normal, Action::ClearQuery, &["space w"]),
@@ -565,6 +597,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::CycleLatency, &["space L"]),
+    (Context::Normal, Action::ToggleSidebar, &["space b"]),
+    (Context::Normal, Action::FocusSidebar, &["tab"]),
     (Context::Normal, Action::GrowPane, &["]"]),
     (Context::Normal, Action::ShrinkPane, &["["]),
 ];
@@ -575,6 +609,10 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::MoveUp, &["k", "up"]),
     (Context::Grid, Action::MoveLeft, &["h", "left"]),
     (Context::Grid, Action::MoveRight, &["l", "right"]),
+    (Context::Grid, Action::PageDown, &["ctrl-f", "pagedown"]),
+    (Context::Grid, Action::PageUp, &["ctrl-b", "pageup"]),
+    (Context::Grid, Action::GoToEnd, &["G", "g e"]),
+    (Context::Grid, Action::GoToStart, &["g g"]),
     (Context::Grid, Action::ToggleSelecting, &["v"]),
     (Context::Grid, Action::SelectRow, &["x"]),
     (Context::Grid, Action::WidenToRows, &["X"]),
@@ -582,6 +620,15 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::ToggleDetail, &["r"]),
+    (Context::Grid, Action::ToggleExpanded, &["R"]),
+    (Context::Grid, Action::DetailDown, &["J"]),
+    (Context::Grid, Action::DetailUp, &["K"]),
+    (Context::Grid, Action::FilterByValue, &["f f"]),
+    (Context::Grid, Action::CountByValue, &["f c"]),
+    (Context::Grid, Action::ReadPartition, &["f p"]),
+    (Context::Grid, Action::ReadNextRows, &["f n"]),
+    (Context::Grid, Action::ReadInOrder, &["f o"]),
     (Context::Grid, Action::EditCell, &["i", "enter"]),
     (Context::Grid, Action::UndoEdit, &["u"]),
     (Context::Grid, Action::CommitEdits, &["w"]),
@@ -621,6 +668,10 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::MoveUp, &["up"]),
     (Context::Grid, Action::MoveLeft, &["left"]),
     (Context::Grid, Action::MoveRight, &["right"]),
+    (Context::Grid, Action::PageDown, &["pagedown"]),
+    (Context::Grid, Action::PageUp, &["pageup"]),
+    (Context::Grid, Action::GoToEnd, &["ctrl-end"]),
+    (Context::Grid, Action::GoToStart, &["ctrl-home"]),
     (Context::Grid, Action::ToggleSelecting, &["space v"]),
     (Context::Grid, Action::SelectRow, &["space r"]),
     (Context::Grid, Action::WidenToRows, &["space R"]),
@@ -628,6 +679,15 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::ToggleDetail, &["space i"]),
+    (Context::Grid, Action::ToggleExpanded, &["space x"]),
+    (Context::Grid, Action::DetailDown, &["alt-down"]),
+    (Context::Grid, Action::DetailUp, &["alt-up"]),
+    (Context::Grid, Action::FilterByValue, &["space f f"]),
+    (Context::Grid, Action::CountByValue, &["space f c"]),
+    (Context::Grid, Action::ReadPartition, &["space f p"]),
+    (Context::Grid, Action::ReadNextRows, &["space f n"]),
+    (Context::Grid, Action::ReadInOrder, &["space f o"]),
     (Context::Grid, Action::EditCell, &["enter", "f2"]),
     (Context::Grid, Action::UndoEdit, &["ctrl-z"]),
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
@@ -788,7 +848,7 @@ pub enum Resolved {
     Action(Action),
     /// The keys pressed so far begin a binding, so wait for the next
     Pending,
-    /// Type this character into the query box, the cell being edited or the row being filled in
+    /// Type this character into the query box, the cell being edited, the row being filled in or the sidebar's filter
     Typed(char),
     /// Nothing is bound to it
     Unbound,
@@ -923,6 +983,7 @@ impl Keymap {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
                     Context::Download | Context::Upload => "path",
+                    Context::Sidebar => "filter",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))

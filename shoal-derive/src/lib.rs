@@ -6,6 +6,7 @@ use quote::{format_ident, quote};
 use syn::{Data, Fields, Ident};
 
 mod buckets;
+mod composite_key;
 mod order;
 mod projections;
 mod schema;

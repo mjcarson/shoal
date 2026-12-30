@@ -2008,6 +2008,64 @@ impl<S: QuerySupport> Shoal<S> {
     /// answered with a frame level error; a refusal is an `Err` inside the response.
     #[instrument(name = "Shoal::admin", skip_all, err(Debug))]
     pub async fn admin(&self, request: &AdminRequest) -> Result<AdminResponse, Errors> {
+        self.admin_over(&self.pool, request).await
+    }
+
+    /// Send an admin request to one node, over the connections this client keeps to it
+    ///
+    /// Those prove and encrypt what the client's own do, so a node reached so needs no second client: only the control
+    /// leader holds every member's figures, say, and a follower names it
+    /// ([Resolved #562](../../../docs/src/appendix/resolved/cluster-tab-leader-signed-in.md)).
+    ///
+    /// Like [`Shoal::admin`] it has no deadline of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The node to ask, which is never swapped for another
+    /// * `request` - What is asked
+    ///
+    /// # Errors
+    ///
+    /// Fails if this client sends through its endpoints alone ([`Routing::Endpoints`]), if the node is no member it
+    /// knows of or cannot be reached, and as [`Shoal::admin`] does.
+    #[instrument(name = "Shoal::admin_on", skip_all, err(Debug))]
+    pub async fn admin_on(&self, node: NodeId, request: &AdminRequest) -> Result<AdminResponse, Errors> {
+        // only a client that routes by the topology keeps connections to each node
+        let Some(router) = &self.router else {
+            return Err(Errors::Config(format!(
+                "this client sends through its endpoints alone, so it cannot ask node {}",
+                node.0
+            )));
+        };
+        let Some(pools) = router.pools(node).await else {
+            return Err(Errors::ConnectionPool(format!(
+                "node {} is not a member this client can reach",
+                node.0
+            )));
+        };
+        // the one endpoint this client was given is asked over the pool it has already
+        let pool = match &pools {
+            routing::NodePools::Endpoints => &self.pool,
+            routing::NodePools::Own { pool, .. } => pool,
+        };
+        self.admin_over(pool, request).await
+    }
+
+    /// Send an admin request over a pool's connection and wait for the answer
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - The pool whose node is asked
+    /// * `request` - What is asked
+    ///
+    /// # Errors
+    ///
+    /// As [`Shoal::admin`] does.
+    async fn admin_over(
+        &self,
+        pool: &bb8::Pool<ShoalConnectionManager>,
+        request: &AdminRequest,
+    ) -> Result<AdminResponse, Errors> {
         // an id for the answer to come back under, tracked like a query's
         let mut id = Uuid::new_v4();
         let (response_tx, response_rx) = self.track_response(&mut id, false)?;
@@ -2018,7 +2076,7 @@ impl<S: QuerySupport> Shoal<S> {
             protocol::client_preamble(MessageType::Admin, body.len(), self.peer_max_frame_bytes())?;
         // write it over a pooled connection
         let outcome = async {
-            let conn = self.pool.get().await.map_err(|e| {
+            let conn = pool.get().await.map_err(|e| {
                 Errors::ConnectionPool(format!("failed to get connection from pool: {e}"))
             })?;
             // through the connection's shared half, behind any cancel queued on it (F75)
@@ -4404,9 +4462,10 @@ impl TcpProxy {
                 Frame::Object(query_id, answer, bytes) => {
                     (query_id, ClientMsg::Object(answer, bytes))
                 }
-                // a page's answer goes to the scan waiting on its id (F145)
+                // a page's answer goes to the scan waiting on its id (F145), with when it came, since the
+                // scan may be read again only after a pause (Resolved #561)
                 Frame::Scan(query_id, answer, body, longest) => {
-                    (query_id, ClientMsg::Scan(answer, body, longest))
+                    (query_id, ClientMsg::Scan(answer, body, longest, Instant::now()))
                 }
             };
             // get the channel for this query
