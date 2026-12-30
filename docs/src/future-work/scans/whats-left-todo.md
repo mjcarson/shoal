@@ -143,7 +143,7 @@ The full list of what each gate requires is on [the milestones page](milestones.
 the diagrams draw an arrow only where no longer path already implies it.
 
 **Wrapping up, since 2026-12-28.** Decided with the user before moving on to the filesystem plan: what ScanSupport
-must still fix before it merges is drawn in [Before the merge](#before-the-merge), beside M27's delivery. Everything
+must still fix before it merges is drawn in [Before the merge](#before-the-merge), beside M27's delivery (done 2026-12-30). Everything
 else left open, the optimizations, the defects no gate needs and the later features, the ordered listing among them,
 was carried to the filesystem plan, after its gates; that section lists where each went. Each node keeps its number,
 its page and its history.
@@ -1155,7 +1155,10 @@ predictions held, six missed and two held in part.
 - *Whole rows alone after a restart* read 3,513 a second.
 - *Found*: items 467 and 468, in [found on the way](#the-work-beside-the-gates).
 
-M27 stays in progress until the user decides on [its misses](m27-exit-again.md#before-m27-is-delivered).
+~~M27 stays in progress until the user decides on [its misses](m27-exit-again.md#before-m27-is-delivered).~~
+**Delivered 2026-12-30**, the user having decided on [its misses](m27-exit-again.md#decided-with-the-user-2026-12-30): each recorded
+as it is, europa's three to be traced after it as items 553 and 554 and what items 467 and 468 left (498 to 500) fixed
+after it, in the filesystem plan, and a run of the cell beside an ordered read at Bulk filed there as optional.
 
 ```reef
 focus = "m27steps"
@@ -1206,9 +1209,10 @@ page = "whole-plan.md"
 
 Drawn on 2026-12-28 with the user, to wrap the scans plan up before the filesystem plan without losing its open work.
 What stays is what ScanSupport should not merge without, so scans and its latency levels ship mostly ready for
-production: every High and Medium defect of scans and levels, and the small fixes to levels' grants and wire. With
+production: every High and Medium defect of scans and levels, and the small fixes to levels' grants and wire. ~~With
 M27's delivery, which waits on the user's decisions on [its exit run again](m27-exit-again.md#before-m27-is-delivered),
-it is all the work left in this plan.
+it is all the work left in this plan.~~ It is all the work left in this plan since M27 was delivered on 2026-12-30
+([the decisions](m27-exit-again.md#decided-with-the-user-2026-12-30)).
 
 - **Rows and types**: [item 506](../../appendix/resolved/tombstones-swept-under-a-read.md) (a delete of an archived row ~~comes back after a restart on XFS~~ held under a read from before its merge, fixed 2026-12-28) and [item 503](../../appendix/resolved/standalone-table-fingerprints.md) (a standalone node ~~never judges~~ judges the row types its archives were written as, fixed 2026-12-28).
 - **A cluster**: [item 494](../../appendix/resolved/handback-waits-for-apply.md) (a restarted member ~~handed its leads while it still applies~~ handed its leads only once it has applied, fixed 2026-12-28), [item 502](../../appendix/resolved/map-kept-past-a-full-mailbox.md) (a full mailbox ~~drops a map install~~ loses no map install, fixed 2026-12-28),
@@ -1230,8 +1234,8 @@ groups that wait on that plan's M32 and M39:
 
 | Group there | What it holds |
 | --- | --- |
-| *Scan fixes, after the filesystem* | By levels: items 525, 539, 542, 543 and 545. On Zen1: items 495, 498, 499 and 500. In a cluster: items 497, 508 and 510, and a scrub follow read through the leader. Accounting: items 505 and 544. Tests: item 432's cause, items 501 and 507, and the lone-row walk's overlay |
-| *Scan optimizations, after the filesystem* (optional) | By levels: O242 to O245, O253 and O254. Devices: O171, O250 to O252, O255 and X46. Walks: O235 to O237, O241 and O247 to O249. Memory: O238 to O240 and O246 |
+| *Scan fixes, after the filesystem* | By levels: items 525, 539, 542, 543 and 545. On Zen1: items 495, 498, 499 and 500. On europa: items 553 and 554, filed at M27's delivery (2026-12-30). In a cluster: items 497, 508 and 510, and a scrub follow read through the leader. Accounting: items 505 and 544. Tests: item 432's cause, items 501 and 507, and the lone-row walk's overlay |
+| *Scan optimizations, after the filesystem* (optional) | By levels: O242 to O245, O253 and O254, and the cell beside an ordered read at Bulk, filed at M27's delivery. Devices: O171, O250 to O252, O255 and X46. Walks: O235 to O237, O241 and O247 to O249. Memory: O238 to O240 and O246 |
 | *Later scan features* | X22 and M28, the ordered listing; a scan coordinated by a node; YCSB's workload E and a node's scan figures a device at a time, the old *Optional, any time* |
 
 A plan's needs stay inside it, so the arrows that crossed were dropped and each recorded in its node's details, every

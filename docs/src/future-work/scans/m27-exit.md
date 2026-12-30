@@ -35,8 +35,9 @@ first step was ([M27's first step on the lab](m27-index-lab.md)), on X21's legs 
   (item 449).
 - **The reference cell is unchanged by M27** on titan, every figure of three arms within before and after.
 - **Of the fifteen predictions, nine held and six missed** ([below](#the-predictions-judged)), and the exit found
-  nine defects, three of them fixed in the exit's own changes ([below](#what-was-found-on-the-way)). M27 is not
-  delivered until the user has decided on the misses and the open items
+  nine defects, three of them fixed in the exit's own changes ([below](#what-was-found-on-the-way)). ~~M27 is not
+  delivered until the user has decided on the misses and the open items~~ M27 was delivered on 2026-12-30, once the
+  user had decided on the misses of [its exit run again](m27-exit-again.md#decided-with-the-user-2026-12-30)
   ([below](#before-m27-is-delivered)).
 
 ## The question
@@ -383,7 +384,8 @@ is where a read of whole rows would stop paying a read a partition.
 
 **Run again on the fixes** on 2026-11-27 and 28 ([M27's exit again](m27-exit-again.md)): every item below fixed and
 O197 applied, eight of its sixteen predictions held, six missed and two held in part, and it found items 467 and 468.
-Its misses are put to the user [there](m27-exit-again.md#before-m27-is-delivered).
+Its misses were put to the user [there](m27-exit-again.md#before-m27-is-delivered), and decided on 2026-12-30
+([the decisions](m27-exit-again.md#decided-with-the-user-2026-12-30)): M27 is delivered, each miss recorded.
 
 Six predictions missed and the exit left items open, and the plan asks for every miss to be taken to the user before
 M27 is delivered. These are put to the user:

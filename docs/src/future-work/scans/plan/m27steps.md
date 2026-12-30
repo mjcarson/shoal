@@ -556,7 +556,13 @@ nodes:
           after: 0.894
     description:
       why: "The first run missed six predictions and left six items open, which the user decided to fix before M27 is delivered; what the fixes change is measured only by running the exit again."
-      what: "Run and recorded 2026-11-27 and 28 on `f364a106`: X21's legs in process on europa and titan, the pages leg on every layout, the side cluster's four rounds and titan's A/B of the reference cell, judged as the first run was and set beside it. Eight of sixteen predictions held, six missed and two held in part, and it filed items 467 and 468; the misses are put to the user before M27 is delivered."
+      what: "Run and recorded 2026-11-27 and 28 on `f364a106`: X21's legs in process on europa and titan, the pages leg on every layout, the side cluster's four rounds and titan's A/B of the reference cell, judged as the first run was and set beside it. Eight of sixteen predictions held, six missed and two held in part, and it filed items 467 and 468; the misses were put to the user, who decided on 2026-12-30 to deliver M27 with each recorded."
+      details: |
+        Its reports are `shoal-spike-scan/results/m27-exit-again/report.md`, `side-report.md` and `ab/report.md`, and its
+        data `../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/`. Titan and hyperion ran 7.0.0-44 where the first
+        run's ran 7.0.0-34 (X44), which is not a fix.
+
+        Decided with the user 2026-12-30 (docs/src/future-work/scans/m27-exit-again.md, Decided with the user, 2026-12-30): M27 is delivered, each miss recorded as it is. Predictions 1 to 3, europa's, are to be traced after it as items 553 and 554 in the filesystem plan's scans-fixes; prediction 10 is left to the latency levels, a client naming Bulk beside an ordered read, with ordered-bulk-cell filed in the filesystem plan's scans-opts as optional; items 467 and 468 were fixed on 2026-12-11, and what they left, items 498 to 500, is fixed after it; predictions 7, 8, 13 and 14 are recorded as missed.
     acceptance:
       - perf: { text: "W12's declared-order line held on the index's part on europa and titan, titan's `rw50` get p99 among it, the step clause against the longer of the ALU and memory controls: titan held every clause, its get p99 among them; europa missed depth 256's saturation at 0.894 of `off`, `update100`'s p99 by its ranges and `insert100`'s step by 9 µs", status: unmet, test: "shoal-spike-scan/results/m27-exit-again/report.md (Rule 1, judged)" }
       - perf: { text: "The reference cell within W7's budget beside an ordered scan of entries and of whole rows: beside entries in every round; beside whole rows the read p99 1.19 times its before, within in one round of four", status: unmet, test: "shoal-spike-scan/results/m27-exit-again/side-report.md (predictions 8 to 10)" }

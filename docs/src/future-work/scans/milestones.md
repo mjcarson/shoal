@@ -38,7 +38,7 @@ can reach is passed without [W7](isolation.md#the-budget)'s budget measured besi
 | M24 | ✅ Scans on one node: the frames, the client, SHQL, the grant, delivered 2026-11-14 (F140 to F147) | ✅ Q35 and ✅ Q36 (settled 2026-11-06), ✅ X19 (2026-11-07) | ~~Bounded records for large sorted partitions~~ ✅ (F133, 2026-11-07); ~~a walked record handed out uncopied~~ ✅ (F134, 2026-11-07); ~~a scan budget's floor~~ ✅ (F135, 2026-11-08) (X19's decisions) |
 | M25 | Scans across a cluster: copies, floors, refusals, activation | ✅ Q38 (settled 2026-11-14, by design and by X38), ✅ Q39 (settled 2026-11-10, ahead of M24's grant) | — |
 | M26 | Listing a bucket's objects, unordered | ✅ What a listing reads (X19, 2026-11-07) | ✅ A listing's fields kept apart from inline bytes (X19's decision; [F155](../../features/listing-fields-apart.md), 2026-11-17) |
-| M27 | Ordered scans by declared order | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); ~~its stalls inside a unit ([item 434](../../appendix/resolved/memory-wide-stalls.md))~~ ✅ europa's memory's, not the index's ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md), traced 2026-11-22) |
+| M27 | ✅ Ordered scans by declared order, delivered 2026-12-30 (F162 to F169), its exit's misses recorded | ✅ Q40 (settled 2026-11-19, by X21) | ~~The order index redesigned and judged again, its first step (Q40's decision)~~ ✅ ([F162](../../features/order-index-storage.md), [judged](m27-index-lab.md) 2026-11-21); ~~its step's tail ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it))~~ ✅ ([O196](../../appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it), [judged](m27-index-lab.md#o196-on-the-lab) 2026-11-21); ~~its stalls inside a unit ([item 434](../../appendix/resolved/memory-wide-stalls.md))~~ ✅ europa's memory's, not the index's ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md), traced 2026-11-22) |
 | M28 | The ordered listing | Q41 | — |
 | M40 | ✅ Latency levels a request names, proposed 2026-11-22 ([W43](latency-levels.md)), delivered 2026-12-28 (F173 to F181), its exit's row 3 recorded unmet | ✅ Q63 (settled 2026-12-25) | Items 446 and 449, M27's fixes |
 
@@ -496,8 +496,8 @@ stretches over the same rounds: 20 µs of multiplies in registers, and 20 µs of
 europa's memory stalls memory-wide under load and only the second meets that
 ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)).
 
-**The exit was run on 2026-11-22** ([the record](m27-exit.md)), and **M27 is not delivered** until the user has decided
-on its misses. The index held W12's line on its own part on both hosts but for titan's `rw50` get p99, inside its bound
+**The exit was run on 2026-11-22** ([the record](m27-exit.md)), and ~~**M27 is not delivered** until the user has decided
+on its misses~~ M27 was delivered on 2026-12-30, once the user had decided on its misses. The index held W12's line on its own part on both hosts but for titan's `rw50` get p99, inside its bound
 with its range 8 µs above `off`'s, and the reference cell kept W7's budget beside an ordered read of entries. Beside one
 of whole rows the insert clause held and the read p99 rose 1.67 times, in the read's first minutes, while each device's
 scan cost a byte climbed from nothing. Ordered reads are paced as background scans, a read a partition for whole rows
@@ -509,6 +509,13 @@ same day**: every one of those six is fixed and O197 applied before M27 is deliv
 445, [446](../../appendix/resolved/scans-served-in-turn.md), 448, 449, [450](../../appendix/resolved/ordered-index-steps-counted.md) and [451](../../appendix/resolved/ordered-pages-recorded-by-tablet.md) fixed and [O197](../../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone) applied since, a step of an ordered page's partitions one walk in the index's order);
 and a scan's pace is to be replaced by latency levels a request names ([M40](#m40-latency-levels-a-request-names)),
 planned and not yet built.
+
+**The exit was run again on its fixes on 2026-11-27 and 28** ([the record](m27-exit-again.md)): eight of its sixteen
+predictions held, six missed and two held in part, and it filed items 467 and 468, fixed since. **Delivered
+2026-12-30**, as decided with the user ([the decisions](m27-exit-again.md#decided-with-the-user-2026-12-30)): each miss recorded
+as it is; europa's three to be traced after it, items 553 and 554, and what items 467 and 468 left, items 498 to 500,
+fixed after it, all in the filesystem plan; and beside an ordered read a client keeps the foreground's budget by naming
+Bulk ([M40](#m40-latency-levels-a-request-names)), a run of the cell beside one at Bulk filed there as optional.
 
 *Not at this gate*: an ordered listing.
 

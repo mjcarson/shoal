@@ -853,6 +853,60 @@ alone ends at 5.1 to 5.2 s and every pass at 5.5 to 6.0 s, so a failing run is o
 `integrity.quarantined` to stop rising, before it asserts, as item 485's row learned to; if it fails so, log the copy
 still quarantined, its reason and the map version that set it.
 
+### 554. A declared table's index step on europa passes W12's step clause by 9 µs in two rounds of eight
+
+`shoal-core/src/server/tables/storage/fs/order_index/` (a commit's pages, `mod.rs`; a merge's, `merge.rs`) and
+`shoal-core/src/server/tables/storage/fs/compactor.rs` (a merge's following of its partitions in the index); the lab
+branch's long-poll log, [M27's exit again](../future-work/scans/m27-exit-again.md#the-step-clause)
+
+**Low, established by measuring it.** Found by M27's exit run again (2026-11-27 and 28), and filed at M27's delivery
+(2026-12-30), when the user decided its miss is recorded and traced after it. On europa's `insert100` arm of X21's
+writes leg, in process, eight rounds, a declared table's longest index poll was 141 µs, where W12's step clause allows
+the longer of the two controls' longest stretches, 131 µs (the ALU control's 105, the memory control's 131). It passed
+its bound in two rounds of eight, each against its own round's control too: round 5's longest poll 115 µs against 112,
+round 8's 141 against 115. 18 of 244,011 index polls passed 100 µs. The first run held this arm by 37 µs, its longest
+113 µs; every other arm on both hosts held, titan's `insert256` only by one round's ALU stretch.
+
+By the phase of each long poll's longest stretch: 11 unmarked, 5 a commit's pages written, 2 a merge's pages written.
+"Unmarked" is where a merge's following of its partitions runs, since it marks no phase of its own, among whatever else
+of a commit set's polls began before its first mark.
+
+Not established: which work the unmarked polls are, since the following marks no phase; and whether europa's
+memory-wide stalls ([Resolved #434](resolved/memory-wide-stalls.md)), which the memory control is there to meet, are
+inside them.
+
+**Fix direction:** give the following a phase of its own on the lab branch, run europa's `insert100` again on today's
+tree with both controls, and attribute each poll past the clause from the long-poll log; then bound the part that
+holds it, as [O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)
+bounded a step's tail, or record it as europa's with the user.
+
+### 553. A declared table's update p99 and its inserts at depth 256 on europa miss W12's line by a little
+
+`shoal-core/src/server/tables/storage/fs/order_index/` (an entry's work at apply, and a commit's); X21's writes legs,
+[M27's exit again](../future-work/scans/m27-exit-again.md#the-p99-and-saturation-clauses-on-the-indexs-part)
+
+**Low, established by measuring it.** Found by M27's exit run again (2026-11-27 and 28), and filed at M27's delivery
+(2026-12-30), when the user decided its misses are recorded and traced after it. On europa, in process on X21's writes
+legs, a declared table with its index (`on`) against the same table without it (`off`):
+
+- **`update100`'s p99** was 1,124 µs [1,102, 1,195] against `off`'s 1,062 [1,050, 1,089], 1.059: within W12's bound
+  of 1,168 at the median, but the ranges disjoint by 13 µs, which the clause counts as missed. The first run's 1.038
+  held.
+- **`insert256`'s inserts a second** were 106,682 [102,140, 109,934] against `off`'s 119,274 [114,331, 123,964],
+  0.894: past the clause's 10%, the ranges disjoint. The first run's 0.907 held.
+
+Titan held both, at 0.996 and 0.999. Between the runs both declared sides slowed on europa where
+[Resolved #441](resolved/key-named-beside-its-identity.md)'s key names fall: `off`'s `update100` p99 rose from 1,002
+to 1,062 µs and its job cpu a write from 454 to 605 ns. An entry's index work at apply was 1,143 ns, the first run's
+1,197.
+
+Not established: whether the index's part grew or the run moved, which two runs cannot say.
+
+**Fix direction:** run europa's writes legs again on today's tree beside `off` and `placed`, an entry's work at apply
+timed, in enough rounds to tell the run's drift from the index's part; if the index's part is past the line, profile
+`update100`'s and depth 256's job cpu a write `on` against `off` and take what it names, else record the miss as
+europa's with the user.
+
 ### 552. An object device whose media the probe cannot read is served as solid state whatever its class says
 
 `shoal-core/src/server/devices/mod.rs` (`DeviceState::rotational`, the probe's word alone), and every reader of it:

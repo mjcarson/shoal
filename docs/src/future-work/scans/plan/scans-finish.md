@@ -7,7 +7,7 @@ docs: ["../whats-left-todo.md#before-the-merge"]
 description:
   why: "ScanSupport merges into the base the filesystem plan builds on, and scans and its latency levels still have defects that lose data, read the wrong type, stall a cluster or let a request escape its level."
   what: "Every High and Medium defect of scans and levels, and the small fixes to levels' grants and wire, are fixed before the merge, so scans ships mostly ready for production."
-  details: "Drawn 2026-12-28 with the user, wrapping up the scans plan before the filesystem plan. M27's delivery is the other work left in this plan. Everything else unfinished was carried to the filesystem plan's groups scans-fixes, scans-opts and scans-features, after its gates."
+  details: "Drawn 2026-12-28 with the user, wrapping up the scans plan before the filesystem plan. M27's delivery was the other work left in this plan, done 2026-12-30. Everything else unfinished was carried to the filesystem plan's groups scans-fixes, scans-opts and scans-features, after its gates."
 nodes:
   - id: "I506"
     title: "Item 506: a delete of an archived row of a sorted partition in pieces comes back after a restart on XFS"

@@ -302,12 +302,13 @@ nodes:
           after: 0.27
   - id: "M27"
     title: "M27 Ordered scans by declared order"
-    status: in-progress
+    status: done
     needs: ["m27steps"]
     docs: ["../milestones.md#m27-ordered-scans-by-declared-order"]
     description:
       why: "A scan's order across tablets is unspecified, so nothing reads a range of keys, keys in order, or every partition under a prefix of a key of several fields."
       what: "Once delivered, a schema declares an order with `place`, `order`, `cover` and a `spread`, each tablet keeps an order index at apply and compaction, and ordered scans hand its partitions out in order."
+      details: "Delivered 2026-12-30, once the user had decided on the misses of its exit run again (docs/src/future-work/scans/m27-exit-again.md, Decided with the user, 2026-12-30): each miss recorded as it is; europa's predictions 1 to 3 to be traced after it as items 553 and 554, and items 498 to 500, what items 467 and 468 left, fixed after it, all in the filesystem plan's scans-fixes; prediction 10 left to the latency levels, a client naming Bulk beside an ordered read, with ordered-bulk-cell filed in the filesystem plan's scans-opts as optional."
 ---
 # The scans plan
 

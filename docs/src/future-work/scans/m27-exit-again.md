@@ -486,8 +486,34 @@ the user before M27 is delivered. These are put to the user:
 - **Prediction 10, the node's second criterion**: the cell's read p99 beside a read of whole rows at 1.19 times its
   before over the whole read, the scans inside their share. Accept W7's read clause as missed by the share's own cost,
   or take a smaller share beside the foreground, which [W43's latency levels](latency-levels.md) would decide.
-- **Items 467 and 468**: fix them before M27 is delivered, or after it.
+- **Items 467 and 468**: fix them before M27 is delivered, or after it. Both were fixed before it, on 2026-12-11.
 - **Predictions 7, 8, 13 and 14** are ranges the pace and the hosts answered otherwise: record them as missed.
+
+## Decided with the user, 2026-12-30
+
+**M27 is delivered**, each miss recorded as it is:
+
+- **Predictions 1, 2 and 3**, europa's `update100` p99, its depth-256 saturation and its `insert100` step, are recorded
+  as missed, and each is to be traced after the delivery and fixed where it can be, in the filesystem plan's *Scan
+  fixes, after the filesystem*: [item 553](../../appendix/known-issues.md#553-a-declared-tables-update-p99-and-its-inserts-at-depth-256-on-europa-miss-w12s-line-by-a-little) for the
+  first two and [item 554](../../appendix/known-issues.md#554-a-declared-tables-index-step-on-europa-passes-w12s-step-clause-by-9-µs-in-two-rounds-of-eight) for the step.
+- **Prediction 10**, W7's read clause beside an ordered read of whole rows, is recorded as missed under the scan pace
+  this run measured, and the latency levels decide it. Since [M40](milestones.md#m40-latency-levels-a-request-names)
+  an ordered scan is Standard unless it names Bulk
+  ([Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)), so no budget holds the foreground beside one
+  by default; a client that wants the cell's budget kept names Bulk, whose gate kept the cell at 1.02 times its before
+  beside a whole scan on [M40's exit](m40-exit.md). A run of the cell beside an ordered read of whole rows at Bulk is
+  filed as optional, in the filesystem plan's *Scan optimizations, after the filesystem*.
+- **Items 467 and 468** were fixed before the delivery, on 2026-12-11, and items 487 and 488 after them. What they
+  left, items [498](../../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu),
+  [499](../../appendix/known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster) and
+  [500](../../appendix/known-issues.md#500-a-wakes-opening-scan-read-is-judged-by-its-own-bytes-alone-though-the-reads-placed-beside-it-share-its-device), all Low, is fixed after the delivery, in
+  the filesystem plan's *Budgets on Zen1*.
+- **Predictions 7, 8, 13 and 14** are recorded as missed.
+
+The other choices put to the user were to run europa's writes legs again, or trace prediction 3, before delivering; to
+measure an ordered read at Bulk beside the cell first; to fix items 498 and 499 first; and to run the side cluster's
+rounds again.
 
 ## Limitations
 
