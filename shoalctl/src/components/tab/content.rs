@@ -5,7 +5,7 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -14,7 +14,9 @@ use shoal::shared::queries::parser::{ParsedInsert, ParsedWrite};
 use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::Tab;
+use super::{ExportPrompt, Sourced, Tab, count, grouped};
+use crate::guard::WriteKind;
+use crate::imports::Checked;
 
 /// Fold a line to a width, after a space where there is one to fold after
 ///
@@ -116,7 +118,12 @@ impl TabContent {
                 self.render_preview(frame, area, write);
                 return;
             }
-            // and so are the writes of its rows
+            // and so is a script that writes
+            if let Some(sourced) = &tab.script_preview {
+                tab.preview_scroll = self.render_script(frame, area, sourced, tab.preview_scroll);
+                return;
+            }
+            // and the writes of its rows
             if let Some(writes) = &tab.rows_preview {
                 tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll);
                 return;
@@ -128,6 +135,14 @@ impl TabContent {
             }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
+            // where its rows are exported to is typed under them
+            let mut area = area;
+            if let Some(prompt) = &tab.export_prompt {
+                let heights = [Constraint::Fill(1), Constraint::Length(ExportPrompt::HEIGHT)];
+                let [rows, under] = Layout::vertical(heights).areas(area);
+                prompt.draw(frame, under);
+                area = rows;
+            }
             // an answer's rows are drawn as a grid of cells
             if let Some(grid) = &mut tab.grid {
                 grid.draw(frame, area, &title, &paging, &tab.scan.progress, self.border);
@@ -135,7 +150,7 @@ impl TabContent {
             }
             // and a bucket's objects as a directory of its tree
             if let Some(browser) = &mut tab.browser {
-                browser.draw(frame, area, &title, self.border);
+                browser.draw(frame, area, &title, &tab.scan.progress, self.border);
                 return;
             }
             self.render_text(frame, area, Some(tab));
@@ -233,6 +248,54 @@ impl TabContent {
             // a string in a statement may hold lines of its own
             lines.extend(write.to_string().lines().map(str::to_owned));
         }
+        self.render_folded(frame, area, &lines, scroll)
+    }
+
+    /// Draw a script about to be sent, returning how far down it is scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `sourced` - The script
+    /// * `scroll` - How far down to scroll it, held to its last line
+    fn render_script(&self, frame: &mut Frame, area: Rect, sourced: &Sourced, scroll: usize) -> usize {
+        let pieces = sourced.script.pieces();
+        let (all, writes) = (count(pieces.len() as u64, "statement"), sourced.script.writes());
+        let s = if writes == 1 { "s" } else { "" };
+        const ASKS: &str = "--- preview: Enter submits, Esc forgets ---";
+        // an import is said by its file, and its statement is in the box above
+        if sourced.script.kind() == WriteKind::Import {
+            let mut lines = vec![ASKS.to_owned(), String::new()];
+            lines.extend(sourced.script.import(0).map(Checked::lines).unwrap_or_default());
+            return self.render_folded(frame, area, &lines, scroll);
+        }
+        let mut lines = vec![
+            ASKS.to_owned(),
+            String::new(),
+            format!("{} has {all}, {} of which write{s}: they run in order", sourced.name, grouped(writes as u64)),
+            "it stops at the first that fails, and what ran before that stays done".to_owned(),
+        ];
+        for (at, piece) in pieces.iter().enumerate() {
+            // a statement may be written over several lines
+            lines.extend([String::new(), format!("line {}:", piece.line)]);
+            lines.extend(piece.text.lines().map(|line| line.trim_end().to_owned()));
+            // and what an import would send is only in its file
+            let import = sourced.script.import(at).map(Checked::lines).unwrap_or_default();
+            lines.extend(import.into_iter().map(|line| format!("  {line}")));
+        }
+        self.render_folded(frame, area, &lines, scroll)
+    }
+
+    /// Draw the lines of a preview folded to the pane, returning how far down they are scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `lines` - The lines
+    /// * `scroll` - How far down to scroll them, held to their last line
+    fn render_folded(&self, frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) -> usize {
         // fold each to the pane here, so how many lines that makes is known
         let (width, height) = (area.width.saturating_sub(2).max(1), area.height.saturating_sub(2));
         let mut lines: Vec<Line> = lines.iter().flat_map(|line| fold(line, usize::from(width))).collect();

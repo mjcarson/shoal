@@ -295,9 +295,12 @@ async fn a_followed_operation_is_read_off_the_loop() {
     assert!(app.tabs.tabs[0].cluster.reading);
     // the node hangs up on the one read there was, which is said, and the operation is still followed
     let mut terminal = terminal();
-    app.step(&mut terminal).await.expect("failed to draw");
+    // what is posted of the connection meanwhile is no answer to it
+    while app.tabs.tabs[0].cluster.reading {
+        app.step(&mut terminal).await.expect("failed to draw");
+    }
     let cluster = &app.tabs.tabs[0].cluster;
-    assert!(!cluster.reading && cluster.following.is_some());
+    assert!(cluster.following.is_some());
     assert!(cluster.outcome[0].contains(&format!("following {op}")), "{:?}", cluster.outcome);
     // a record of another operation is not this one's
     let stray = AppEvent::Followed {

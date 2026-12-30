@@ -323,7 +323,7 @@ impl Transfers {
         let running = run(shoal.clone(), upload, progress.clone(), self.sends.clone(), ask.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket, target, progress, stop: Stop::Ask(ask, task) });
+        self.begin(Started { id, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
     }
 }
 

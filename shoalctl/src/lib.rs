@@ -59,18 +59,26 @@ pub mod cli;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
+pub mod exports;
 pub mod editor;
 pub mod figures;
 mod files;
 pub mod guard;
 pub mod history;
 pub mod images;
+pub mod imports;
 pub mod keymap;
+pub mod link;
 pub mod log;
+mod password;
+mod reads;
 mod same;
 pub mod saved;
+pub mod script;
+pub mod session;
 pub mod settings;
 mod source;
+pub mod table;
 pub mod tasks;
 pub mod transfers;
 pub mod uploads;
@@ -95,6 +103,7 @@ use history::History;
 use images::Images;
 use log::{Log, LogLines};
 use saved::Files;
+use session::Session;
 use settings::Settings;
 
 /// Events that can be received by the main event loop
@@ -154,6 +163,8 @@ pub enum AppEvent<S: QuerySupport> {
         alive: Arc<std::sync::atomic::AtomicBool>,
         /// The objects read since the last of these, or the refusal that ended the listing
         objects: Result<Vec<shoal::client::ListedObject>, String>,
+        /// What the pages they came in were
+        read: components::ScanRead,
         /// How far the listing has got
         state: components::ListingState,
     },
@@ -165,6 +176,24 @@ pub enum AppEvent<S: QuerySupport> {
         sent: Uuid,
         /// What was read of the object so far, or the refusal of its read
         outcome: Result<components::Previewed, String>,
+    },
+    /// What became of the connection the session sends through
+    Link {
+        /// What it was followed under, which tells it from one no longer sent through
+        sent: Uuid,
+        /// What did
+        change: link::Change,
+    },
+    /// The member a `SET NODE` names was connected to, or why it could not be
+    Pinned {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from one no longer waited for
+        sent: Uuid,
+        /// The statement
+        query: String,
+        /// The member, or why the session is not pinned to it
+        outcome: Result<session::Pinned<S>, String>,
     },
     /// The image of an object a tab previews, or why it could not be drawn
     Drawn {
@@ -198,12 +227,30 @@ pub enum AppEvent<S: QuerySupport> {
         /// What came of it, or why it was not saved
         outcome: Result<saved::Kept, String>,
     },
-    /// A download or an upload ended, whichever tab it was started from
+    /// A download, an upload, a delete of objects or an export ended, whichever tab it was started from
     Transferred {
         /// The transfer
         id: Uuid,
         /// Why it could not go on, if it could not
         outcome: Result<(), String>,
+    },
+    /// The file a `SOURCE` names was read, or why there is nothing in it to run
+    ScriptRead {
+        /// The tab
+        tab_id: Uuid,
+        /// The read's own flag, which tells it from what the tab has since begun
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Its statements, or why there are none
+        read: Result<components::Sourced, String>,
+    },
+    /// A script ran to its end, or stopped at a statement that failed
+    ScriptEnded {
+        /// The tab
+        tab_id: Uuid,
+        /// The script's own flag, which tells it from what the tab has since begun
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Why it stopped, if it did
+        ended: Result<(), String>,
     },
     /// What came of the update an edited row was sent
     EditOutcome {
@@ -277,7 +324,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// # Arguments
 ///
 /// * `terminal` - The terminal backend to render our app on
-/// * `shoal` - The Shoal client to use for queries
+/// * `session` - What to send queries through, and how
 /// * `settings` - The user's settings
 /// * `log` - The lines the log tab shows
 /// * `images` - How images are drawn in the terminal
@@ -290,7 +337,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
 async fn run_app<S>(
     terminal: &mut DefaultTerminal,
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     settings: Settings,
     log: LogLines,
     images: Images,
@@ -318,7 +365,7 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings)
+    let mut app = App::with_session(session, settings)
         .logged(log)
         .drawing(images)
         .remembering(history)
@@ -366,7 +413,18 @@ where
 {
     let settings = Settings::default();
     let log = log::start(settings.log_level);
-    run_with(shoal, settings, &log, History::default(), Files::default()).await
+    let session = Session::new(shoal, settings.reads);
+    run_with(session, settings, &log, History::default(), Files::default()).await
+}
+
+/// Have errors and panics reported with their context, by color-eyre
+///
+/// One that is already installed is no failure: a program may have installed its own, and the first error eyre builds
+/// fixes its default in place for good. So this is called before anything that can build one
+/// ([Resolved #555](../../docs/src/appendix/resolved/shoalctl-starts-with-no-inventory.md)).
+pub(crate) fn report_errors() {
+    // it fails for nothing but a hook that is there already, and errors are then reported by that
+    let _ = color_eyre::install();
 }
 
 /// Run the shoalctl TUI application with a user's settings
@@ -376,9 +434,9 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - An Arc-wrapped Shoal client for the target database
+/// * `session` - What to send queries through, and how, which [`Session::open`] opens
 /// * `settings` - The user's settings
-/// * `log` - The log to show, which [`log::start`] starts, ideally before `shoal` was connected
+/// * `log` - The log to show, which [`log::start`] starts, ideally before anything was connected to
 /// * `history` - The queries run before, which [`History::open`] reads, and which those run now are kept with
 /// * `files` - Where the saved queries are, which [`Files::open`] finds
 ///
@@ -387,7 +445,7 @@ where
 /// * `Ok(())` - The application ran and exited successfully
 /// * `Err(_)` - An error occurred during initialization or execution
 pub async fn run_with<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     settings: Settings,
     log: &Log,
     history: History,
@@ -413,8 +471,8 @@ where
             >,
         >,
 {
-    // setup eyre so it can help us have nice errors
-    color_eyre::install()?;
+    // setup eyre so it can help us have nice errors, where the command line has not already
+    report_errors();
     // initialize the terminal
     let mut terminal = ratatui::init();
     // that restores the terminal on any thread's panic, so keep it to the UI's own
@@ -425,7 +483,7 @@ where
     let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
-        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images, history, files)).await,
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, log.lines(), images, history, files)).await,
         Err(error) => Err(error),
     };
     // restore the terminal to its original state
@@ -442,4 +500,18 @@ where
         eprintln!("{path} was being uploaded, and is left half written");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Errors reported by something else already, a program's own hook or eyre's default, stop nothing
+    #[test]
+    fn a_hook_in_place_stops_nothing() {
+        // the first error built puts eyre's default hook in place, which no other can then replace
+        let error = color_eyre::eyre::eyre!("nothing names an inventory");
+        super::report_errors();
+        super::report_errors();
+        assert_eq!(error.to_string(), "nothing names an inventory");
+        assert!(color_eyre::install().is_err());
+    }
 }

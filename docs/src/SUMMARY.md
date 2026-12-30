@@ -863,6 +863,7 @@
   - [548. A scrub of a pool with nothing placed served at once](appendix/resolved/empty-pool-scrub-served.md)
   - [549. A device's gate kept by its drive](appendix/resolved/device-gate-by-drive.md)
   - [550. A std receive the kanal guard read as kept](appendix/resolved/discarded-std-receive-read-as-kept.md)
+  - [555. shoalctl where nothing names an inventory](appendix/resolved/shoalctl-starts-with-no-inventory.md)
   - [556. Closing the first tab](appendix/resolved/closing-the-first-tab.md)
   - [558. An open object on a task](appendix/resolved/an-open-object-on-a-task.md)
   - [559. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)

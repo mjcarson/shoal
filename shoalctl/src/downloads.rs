@@ -93,7 +93,7 @@ impl Transfers {
         let running = run(shoal.clone(), bucket, wanted, to, progress.clone(), self.reads.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket, target: shown, progress, stop: Stop::Drop(task) });
+        self.begin(Started { id, bucket: Some(bucket), target: shown, progress, stop: Stop::Drop(task) });
     }
 }
 
@@ -277,7 +277,7 @@ where
 /// # Arguments
 ///
 /// * `directory` - The directory
-fn temporary(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+pub(crate) fn temporary(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".shoalctl-").suffix(".part");
     // it becomes the user's own file, so it is as open as any other they make, and not to them alone

@@ -324,6 +324,14 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char('i'), none, Action::EditCell),
         (Context::Grid, Enter, none, Action::EditCell),
         (Context::Grid, Char('u'), none, Action::UndoEdit),
+        // the path of an export, asked for over rows and a tree
+        (Context::Grid, Char('E'), KeyModifiers::SHIFT, Action::Export),
+        (Context::Bucket, Char('E'), KeyModifiers::SHIFT, Action::Export),
+        (Context::Export, Enter, none, Action::StartExport),
+        (Context::Export, Tab, none, Action::NextFormat),
+        (Context::Export, Char('r'), control, Action::ToggleReplace),
+        (Context::Export, Esc, none, Action::CloseExport),
+        (Context::Export, Char('c'), control, Action::CloseExport),
         (Context::Grid, Char('w'), none, Action::CommitEdits),
         // insert mode's
         (Context::Insert, Esc, none, Action::LeaveInsert),
@@ -443,6 +451,22 @@ fn every_key_handled_today_reaches_its_action() {
     );
 }
 
+/// The plain preset asks for an export's path with `Ctrl-e`, and types an `E` in it
+#[tokio::test]
+async fn the_plain_presets_key_exports() {
+    let plain = Keymap::new(&KeysConfig { preset: Some(Preset::Plain), ..KeysConfig::default() }).expect("a preset");
+    for context in [Context::Grid, Context::Bucket] {
+        assert_eq!(means(&plain, context, KeyCode::Char('e'), KeyModifiers::CONTROL), Resolved::Action(Action::Export));
+    }
+    let mut app = over_rows(plain).await;
+    app.tabs.tabs[0].grid.as_mut().expect("rows").statement = Some("SCAN Movie".to_owned());
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL).await;
+    assert!(app.tabs.tabs[0].export_prompt.is_some());
+    assert_eq!(app.contexts()[0], Context::Export);
+    press(&mut app, KeyCode::Char('E'), KeyModifiers::SHIFT).await;
+    assert!(app.tabs.tabs[0].export_prompt.is_some(), "a letter typed closed it");
+}
+
 /// Every source file under a directory
 ///
 /// # Arguments
@@ -461,7 +485,9 @@ fn sources(dir: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// No source but the keymap names a key, so nothing can handle one the keymap does not know of
+/// No source of the UI but the keymap names a key, so nothing can handle one the keymap does not know of
+///
+/// A password is typed before there is a UI, and no key it is typed with can be bound.
 #[test]
 fn no_key_is_handled_outside_the_keymap() {
     let all = sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
@@ -481,7 +507,7 @@ fn no_key_is_handled_outside_the_keymap() {
             );
         }
     }
-    assert_eq!(naming, ["keymap.rs"], "a key is handled outside the keymap");
+    assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 
 /// An action has a name of its own and says what it does, and each preset binds every one
@@ -895,6 +921,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     }
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
                     "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,
+                    "Show where the row is held and the pages came from, or put it away" => grid.rows_as == RowsAs::Route,
                     "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),

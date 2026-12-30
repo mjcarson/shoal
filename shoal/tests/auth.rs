@@ -237,6 +237,25 @@ async fn credentials_against_an_open_server_are_ignored() -> Result<(), TestErro
     Ok(())
 }
 
+/// A client says who the server took it for, which is nobody where it was never asked, whatever it holds
+///
+/// shoalctl's status bar names the principal by it, and one that named the credentials instead would say a session was logged
+/// in to a server that knows nothing of it.
+#[tokio::test]
+async fn a_link_names_who_the_server_asked_for() -> Result<(), TestError> {
+    let (locked_dir, open_dir) = (utils::test_dir(), utils::test_dir());
+    let (locked, _locked_pool) = start_locked(&locked_dir).await?;
+    let (open, _open_pool) = start_open(&open_dir).await?;
+    for (addr, principal) in [(&locked, Some(USER.to_owned())), (&open, None)] {
+        let client = Shoal::<AuthDbClient>::with_credentials(addr, Credentials::scram(USER, PASSWORD)).await?;
+        let link = client.link().borrow().clone();
+        assert!(link.open > 0);
+        let facts = link.latest.expect("a connection was opened");
+        assert_eq!((facts.addr.to_string(), facts.principal, facts.encrypted), (addr.clone(), principal, false));
+    }
+    Ok(())
+}
+
 /// Open a raw socket and shake hands on it, without going through a client
 ///
 /// # Arguments

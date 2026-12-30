@@ -3272,29 +3272,6 @@ program today gets silence unless it calls `setup` itself, and nothing tells it 
 built on it — then a test scopes one for its own duration and the global install stays the binary's
 decision.
 
-### 555. shoalctl does not start where nothing names an inventory
-
-`shoalctl/src/cli.rs`, `run` and `inventory`; `shoalctl/src/lib.rs`, `run`
-
-A schema's UI exits at once, `--addr` given or not, on a machine whose project and config name no inventory:
-
-```text
-Error: cannot install provided ErrorHook, a hook has already been installed
-```
-
-`cli::run` asks `inventory` for a deployed cluster before it looks at `--addr`, and with none to find,
-`config::inventory` answers an error that is turned into `None`. Building an eyre error fixes eyre's default hook in
-place, so the `color_eyre::install()` that `shoalctl::run` makes after it is refused, and the UI returns that. A
-machine with a default inventory builds no such error and starts, which is how it went unseen. The TMDB loader's `tui`
-goes through the same `cli::run`.
-
-**Reproduced** (2026-12-22) with `tmdbctl --addr 127.0.0.1:12741` against a standalone node. The cause is read from the
-source. A program that calls `shoalctl::run` itself, with a client it made, starts.
-
-**Fix direction:** install the hook before anything can build an error, in `cli::run`, and have `shoalctl::run` take one
-already installed as no failure. Not looking for an inventory when `--addr` names a node would leave the default
-address failing.
-
 ### 557. A process's peak memory can be read below what it holds, in a bench's device read
 
 `shoaladm/src/bench/devices.rs`, `devices_script`
@@ -3954,6 +3931,24 @@ established**.
 **Fix direction:** read the round's own timeout in openraft and size it against the heartbeat
 interval the groups run at; failing that, retry a short round once on the leader before refusing,
 since a refusal costs the client a round trip and a retry costs the leader one heartbeat.
+
+### 563. A page of a scan can be judged below a floor its scan did not hold yet
+
+`shoal-client/src/client/scans.rs`, `settle_cluster` and `launch_cluster`; `shoal/tests/cluster_fixture.rs`, `scan_history`
+
+**Low as far as is known: a test that fails about two runs in five on an idle host.**
+`a_scan_never_reads_below_its_groups_floor` fails with *BelowFloor { boundary: 61, floor: 121 }*. The oracle takes a scan's floor as
+the highest boundary of the group's pages `answered` before a page was `asked`. Since
+[Resolved #561](resolved/a-pages-answer-timed-when-read.md) `answered` is when a page's answer came off its connection, where it was
+when the scan took the page in. A scan raises its floors only as it takes a page in, so one that came a moment before another page
+was asked is a floor to the oracle and not yet one to the scan.
+
+**Established by running it**, on 2026-12-24 on jove, alone: 10 of 25 runs failed at `820b1a7a`. In each of the four histories kept from the tree
+after it, the higher answer came 43 to 125 microseconds before the page below it was asked. That the scan never asks below a floor it holds is
+read from the source, and `d6c53cb4` (#561) being where it began is **not established**: the commit before it was not run.
+
+**Fix direction:** have [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts) say when the scan took a page in beside when it
+came, and judge floors by that; or take in every page that has come before another is asked, which would make the oracle's reading true.
 
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 

@@ -140,7 +140,8 @@ M25.
   can still be given `.level()` and `.page()` before `start`.
 - **A parsed scan is answered in rows.** Partitions are a typed scan's.
 - ~~**shoalctl keeps every row it has shown in memory**, and redraws the whole table at each page.~~
-  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`) ~~and draws each once as it
+  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`), and writes all of a scan's to a file since 2026-12-24
+  ([exporting rows](../operations/shoalctl.md#exporting-rows)), ~~and draws each once as it
   comes, a line above them~~, the line under them saying how many earlier ones it let go, since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page). A reader
   cannot scroll back past them; running the `SCAN` again reads them again. Since 2026-12-22 the rows are
   [a grid of cells](../operations/shoalctl.md#the-grid), and only those on screen are drawn, a frame at a time.

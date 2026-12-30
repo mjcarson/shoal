@@ -117,8 +117,9 @@ actions! {
     ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
     ToggleHistogram, "toggle_histogram", "Draw the column's values as a histogram, or put it away";
-    DetailDown, "detail_down", "Scroll the row shown whole, or the histogram, down";
-    DetailUp, "detail_up", "Scroll the row shown whole, or the histogram, up";
+    ToggleRoute, "toggle_route", "Show where the row is held and the pages came from, or put it away";
+    DetailDown, "detail_down", "Scroll the pane beside the rows down";
+    DetailUp, "detail_up", "Scroll the pane beside the rows up";
     FilterByValue, "filter_by_value", "Scan for the rows with this value";
     CountByValue, "count_by_value", "Count the rows with this value";
     GroupByColumn, "group_by_column", "Count the table's rows by this field's values";
@@ -153,6 +154,10 @@ actions! {
     Download, "download", "Download what is marked, or the entry";
     StartDownload, "start_download", "Start the download";
     CloseDownload, "close_download", "Put the download's path away";
+    Export, "export", "Export the rows, or the bucket's listing, to a file";
+    StartExport, "start_export", "Start the export";
+    CloseExport, "close_export", "Put the export's path away";
+    NextFormat, "next_format", "Export in the next format";
     Upload, "upload", "Upload a file or a directory here";
     StartUpload, "start_upload", "Preview the upload";
     CloseUpload, "close_upload", "Put the upload's path away";
@@ -222,6 +227,8 @@ pub enum Context {
     Form,
     /// The path a download goes to is being typed
     Download,
+    /// The path an export goes to is being typed
+    Export,
     /// The path of what is to be uploaded is being typed
     Upload,
     /// The files about to be uploaded are previewed
@@ -258,6 +265,7 @@ impl Context {
         Context::CellEdit,
         Context::Form,
         Context::Download,
+        Context::Export,
         Context::Upload,
         Context::UploadPreview,
         Context::DeletePreview,
@@ -284,6 +292,7 @@ impl Context {
             Context::CellEdit => "cell_edit",
             Context::Form => "form",
             Context::Download => "download",
+            Context::Export => "export",
             Context::Upload => "upload",
             Context::UploadPreview => "upload_preview",
             Context::DeletePreview => "delete_preview",
@@ -323,6 +332,7 @@ impl Context {
                 | Context::CellEdit
                 | Context::Form
                 | Context::Download
+                | Context::Export
                 | Context::Upload
                 | Context::Sidebar
         )
@@ -650,6 +660,16 @@ const SHARED: &[PresetBinding] = &[
     (Context::Download, Action::CursorRight, &["right"]),
     (Context::Download, Action::CursorStart, &["home"]),
     (Context::Download, Action::CursorEnd, &["end"]),
+    (Context::Export, Action::StartExport, &["enter"]),
+    (Context::Export, Action::CloseExport, &["esc", "ctrl-c"]),
+    (Context::Export, Action::NextFormat, &["tab"]),
+    (Context::Export, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Export, Action::DeleteBefore, &["backspace"]),
+    (Context::Export, Action::DeleteAt, &["delete"]),
+    (Context::Export, Action::CursorLeft, &["left"]),
+    (Context::Export, Action::CursorRight, &["right"]),
+    (Context::Export, Action::CursorStart, &["home"]),
+    (Context::Export, Action::CursorEnd, &["end"]),
     (Context::Upload, Action::StartUpload, &["enter"]),
     (Context::Upload, Action::CloseUpload, &["esc", "ctrl-c"]),
     (Context::Upload, Action::ToggleReplace, &["ctrl-r"]),
@@ -716,6 +736,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::ToggleDetail, &["r"]),
     (Context::Grid, Action::ToggleExpanded, &["R"]),
     (Context::Grid, Action::ToggleHistogram, &["H"]),
+    (Context::Grid, Action::ToggleRoute, &["t"]),
     (Context::Grid, Action::DetailDown, &["J"]),
     (Context::Grid, Action::DetailUp, &["K"]),
     (Context::Grid, Action::FilterByValue, &["f f"]),
@@ -729,6 +750,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["w"]),
     (Context::Grid, Action::CopyRow, &["O"]),
     (Context::Grid, Action::DeleteRows, &["d"]),
+    (Context::Grid, Action::Export, &["E"]),
     (Context::Bucket, Action::MoveDown, &["j", "down"]),
     (Context::Bucket, Action::MoveUp, &["k", "up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
@@ -744,6 +766,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Bucket, Action::Download, &["D"]),
     (Context::Bucket, Action::Upload, &["U"]),
     (Context::Bucket, Action::DeleteObjects, &["d"]),
+    (Context::Bucket, Action::Export, &["E"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -777,6 +800,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::ToggleDetail, &["space i"]),
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
     (Context::Grid, Action::ToggleHistogram, &["space h"]),
+    (Context::Grid, Action::ToggleRoute, &["space n"]),
     (Context::Grid, Action::DetailDown, &["alt-down"]),
     (Context::Grid, Action::DetailUp, &["alt-up"]),
     (Context::Grid, Action::FilterByValue, &["space f f"]),
@@ -790,6 +814,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
     (Context::Grid, Action::CopyRow, &["ctrl-d"]),
     (Context::Grid, Action::DeleteRows, &["delete"]),
+    (Context::Grid, Action::Export, &["ctrl-e"]),
     (Context::Bucket, Action::MoveDown, &["down"]),
     (Context::Bucket, Action::MoveUp, &["up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),
@@ -805,6 +830,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Bucket, Action::Download, &["ctrl-d"]),
     (Context::Bucket, Action::Upload, &["ctrl-u"]),
     (Context::Bucket, Action::DeleteObjects, &["delete"]),
+    (Context::Bucket, Action::Export, &["ctrl-e"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
@@ -1079,7 +1105,7 @@ impl Keymap {
                 let into = match context {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
-                    Context::Download | Context::Upload => "path",
+                    Context::Download | Context::Export | Context::Upload => "path",
                     Context::Sidebar => "filter",
                     Context::HistorySearch => "search",
                     _ => "query",

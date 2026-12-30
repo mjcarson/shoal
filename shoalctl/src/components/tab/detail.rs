@@ -50,6 +50,8 @@ pub enum RowsAs {
     Expanded,
     /// As a grid, with the values of the cursor's column counted in a pane beside it
     Histogram,
+    /// As a grid, with where the cursor's row is held and where the pages came from in a pane beside it
+    Route,
 }
 
 /// The room a pane has for the parts of a field

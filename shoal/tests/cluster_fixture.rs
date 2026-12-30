@@ -23537,6 +23537,153 @@ async fn a_followers_client_reads_the_leaders_figures_signed_in() -> Result<(), 
     Ok(())
 }
 
+/// A client pinned from another to one member has every get answered by that member, and holds connections to no other
+///
+/// It is built from a client that signed in and was given another node, so what it proves itself with is that client's own.
+/// This is what shoalctl's `SET NODE` sends through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_pinned_from_another_is_answered_by_that_member() -> Result<(), FixtureError> {
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::identity::NodeId;
+    const GETS: u64 = 12;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .auth("alice", "alpha")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_leader_among(0, &[0, 1, 2], Duration::from_secs(30))?;
+    cluster.settle_leaders(&[0, 1, 2], Duration::from_secs(30));
+    let ids = cluster.node_ids();
+    // a client as shoalctl's is: signed in, routing by the topology, and given the first node
+    let routed = Shoal::<TestDbClient>::builder()
+        .endpoint(cluster.node(0).endpoints.client)
+        .credentials(Credentials::scram("alice", "alpha"))
+        .build()
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while routed.topology().is_none_or(|topology| topology.members.len() < 3) {
+        assert!(Instant::now() < deadline, "the client heard of no cluster of three");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // each member in turn, so none is asked because it happens to lead
+    for (at, id) in ids.iter().enumerate() {
+        let node = NodeId(id.parse().expect("a node's id"));
+        let pinned = routed.pinned(node).await?;
+        assert_eq!(pinned.routing(), Routing::Endpoints);
+        let before: Vec<u64> = own_gets(&mut cluster, &ids)?;
+        for key in 0..GETS {
+            // a key nobody wrote is answered all the same, by whichever node was asked
+            match pinned.send_one(NoteGet::new(vec![61_000 + key])).await {
+                Ok(_) | Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // its own figures count what it answered, once its shards next report them
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = own_gets(&mut cluster, &ids)?;
+            let answered: Vec<u64> = now.iter().zip(&before).map(|(now, before)| now - before).collect();
+            let mut wanted = vec![0; ids.len()];
+            wanted[at] = GETS;
+            if answered == wanted {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pinned to node {at}, the nodes answered {answered:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(pinned.node_connections().is_empty(), "{:?}", pinned.node_connections());
+    }
+    // a node the cluster does not have is refused by name
+    let nobody = NodeId(uuid::Uuid::new_v4());
+    let refused = routed.pinned(nobody).await.map(|_| ()).expect_err("no such member");
+    assert!(format!("{refused:?}").contains(&nobody.0.to_string()), "{refused:?}");
+    Ok(())
+}
+
+/// The member a client says a get would be sent to is the one that answers it, by the nodes' own figures
+///
+/// Three nodes at a factor of two, so a member holds no copy of some keys, and each get is at `Quorum`, so it goes to its
+/// group's leader. This is what shoalctl's `EXPLAIN` and its route pane say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_names_the_member_that_answers() -> Result<(), FixtureError> {
+    use shoal::client::SendOptions;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::identity::TableId;
+    use shoal::shared::protocol::read::ReadLevel;
+    use shoal::shared::routes::RouteTable;
+    use shoal::shared::traits::{QuerySupport, ShoalQuerySupport};
+    const GETS: u64 = 24;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(2)
+        .auth("alice", "alpha")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_leader_among(0, &[0, 1, 2], Duration::from_secs(30))?;
+    cluster.settle_leaders(&[0, 1, 2], Duration::from_secs(30));
+    let ids = cluster.node_ids();
+    let client = Shoal::<TestDbClient>::builder()
+        .endpoint(cluster.node(0).endpoints.client)
+        .credentials(Credentials::scram("alice", "alpha"))
+        .build()
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.topology().is_none_or(|topology| topology.members.len() < 3 || topology.placement.is_empty()) {
+        assert!(Instant::now() < deadline, "the client heard of no cluster of three");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = own_gets(&mut cluster, &ids)?;
+    let mut wanted = vec![0u64; ids.len()];
+    let quorum = SendOptions { read: Some(ReadLevel::Quorum), ..SendOptions::default() };
+    for key in 0..GETS {
+        let query: <TestDbClient as QuerySupport>::QueryKinds = NoteGet::new(vec![62_000 + key]).into();
+        let path = client.route_of(&query, Some(ReadLevel::Quorum)).expect("a placed topology routes it");
+        // what it says of the key is what the topology does
+        let routes = RouteTable::from_frame(&client.topology().expect("a frame")).expect("a placed frame");
+        let [held] = path.tablets.as_slice() else { panic!("one key is in one tablet: {path:?}") };
+        let tablet = usize::from(held.tablet);
+        assert_eq!((held.key, tablet), (query.route_keys()[0], RouteTable::tablet_of(held.key)));
+        assert_eq!(held.group, routes.group(TableId::of("Note"), tablet));
+        let copies: Vec<_> = held.copies.iter().map(|copy| copy.node).collect();
+        assert_eq!(copies, routes.replicas(tablet).iter().map(|copy| copy.node).collect::<Vec<_>>());
+        // it leads its group, so it is where the get goes
+        let target = path.target.expect("a member to send to").to_string();
+        wanted[ids.iter().position(|id| *id == target).expect("one of the three")] += 1;
+        match client.send_one_with(query, &quorum).await {
+            Ok(_) | Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(wanted.iter().filter(|gets| **gets > 0).count() > 1, "every key was routed to one member: {wanted:?}");
+    // its own figures count what each answered, once its shards next report them
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = own_gets(&mut cluster, &ids)?;
+        let answered: Vec<u64> = now.iter().zip(&before).map(|(now, before)| now - before).collect();
+        if answered == wanted {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "routed as {wanted:?}, the nodes answered {answered:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// How many gets each node says it answered, by its own figures
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `ids` - Its nodes' ids, in order
+fn own_gets(cluster: &mut Cluster, ids: &[String]) -> Result<Vec<u64>, FixtureError> {
+    ids.iter()
+        .enumerate()
+        .map(|(at, id)| Ok(member_answers(&stats_via(cluster, at, None)?, id, "get")))
+        .collect()
+}
+
 /// One figure of a node's total, as a stats view carries it, or zero if it has none
 ///
 /// # Arguments
@@ -36041,6 +36188,9 @@ async fn a_scan_reads_every_tablet_once_from_followers_spread_over_nodes() -> Re
     assert_eq!(seen.len(), keys.len(), "the scan missed notes");
     assert!(seen.values().all(|count| *count == 1), "the scan handed a note out twice");
     assert_eq!((stats.refused, stats.dropped), (0, 0), "{stats:?}");
+    // each page's bytes are its own, and all of them the scan's
+    assert_eq!(facts.iter().map(|page| page.bytes).sum::<u64>(), stats.bytes);
+    assert!(facts.iter().filter(|page| page.bytes > 0).count() > 1, "one page held every note");
     // every tablet read once, spread over every member
     let routes = RouteTable::from_frame(&client.topology().expect("a frame")).expect("a placed frame");
     let table = TableId::of("Note");

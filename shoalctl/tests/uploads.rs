@@ -10,7 +10,7 @@ use shoal::shared::checksum::crc64;
 use shoal::shared::objects::MAX_PATH_BYTES;
 use shoal::shared::protocol::object::{ObjectOpKind, ObjectOutcome};
 use shoalctl::AppEvent;
-use shoalctl::components::ListingState;
+use shoalctl::components::{ListingState, ScanRead};
 use shoalctl::guard::Access;
 use shoalctl::keymap::Preset;
 use shoalctl::settings::Settings;
@@ -423,7 +423,7 @@ async fn a_listing_read_beside_an_upload_counts_it_once() {
         content_type: String::new(),
     };
     let (id, alive) = (screen.app.tabs.tabs[0].id, screen.app.tabs.tabs[0].scan.alive.clone());
-    screen.app.handle_bucket_page(id, &alive, Ok(vec![listed("a", 3), listed("b", 1)]), ListingState::Done);
+    screen.app.handle_bucket_page(id, &alive, Ok(vec![listed("a", 3), listed("b", 1)]), ScanRead::default(), ListingState::Done);
     let shown = drawn(&mut screen);
     assert!(shown.contains("Posters/  2 objects, 7 B"), "{shown}");
 }

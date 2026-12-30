@@ -5,8 +5,9 @@
 //! shoalctl:
 //!   keys: {preset: vim, bindings: {grid: {select_row: [x, V]}}}
 //!   log_level: info
+//!   deadline: 30s
 //!   inventories:
-//!     prod: {read_only: true}
+//!     prod: {read_only: true, level: quorum}
 //!     lab: {keys: {preset: plain}, accent: yellow}
 //! ```
 //!
@@ -29,6 +30,7 @@ use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
 use crate::history::HistoryCap;
 use crate::log::LogLevel;
+use crate::session::{Reads, read_copies, read_deadline, read_level, read_page};
 
 /// The settings that can be given for every cluster and for one, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -44,6 +46,16 @@ struct Overrides {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
+    level: Option<String>,
+    /// The most rows a scan's page has
+    page: Option<u32>,
+    /// The copies a scan reads first: `followers`, `leaders`, `any`, or `default`
+    copies: Option<String>,
+    /// How long a query may take, and each page of a scan: `500ms`, `5s`, `2m`, or `default` for the node's own
+    deadline: Option<String>,
+    /// The one member everything is sent to, by its id or its address, or `any`
+    node: Option<String>,
 }
 
 /// The `shoalctl` section of the config file
@@ -63,6 +75,16 @@ struct Section {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
+    level: Option<String>,
+    /// The most rows a scan's page has
+    page: Option<u32>,
+    /// The copies a scan reads first: `followers`, `leaders`, `any`, or `default`
+    copies: Option<String>,
+    /// How long a query may take, and each page of a scan: `500ms`, `5s`, `2m`, or `default` for the node's own
+    deadline: Option<String>,
+    /// The one member everything is sent to, by its id or its address, or `any`
+    node: Option<String>,
     /// What one cluster is given instead, by the cluster's name
     inventories: Option<BTreeMap<String, Option<Overrides>>>,
 }
@@ -88,6 +110,12 @@ pub struct Settings {
     pub log_level: LogLevel,
     /// How many of the queries run are kept
     pub history: HistoryCap,
+    /// How the session's statements are read until a `SET` says otherwise
+    pub reads: Reads,
+    /// The one member the session begins pinned to, by its id or its address
+    pub node: Option<String>,
+    /// Whether an import skips the rows it cannot read, which only an argument says
+    pub skip_bad_rows: bool,
 }
 
 /// The settings a config file gives, for every cluster and for each it names
@@ -138,6 +166,11 @@ impl SettingsFile {
             accent: section.accent,
             log_level: section.log_level,
             history: section.history,
+            level: section.level,
+            page: section.page,
+            copies: section.copies,
+            deadline: section.deadline,
+            node: section.node,
         };
         // each layer goes by where it is written, for a refusal to name
         let place = format!("{}: shoalctl", path.display());
@@ -164,6 +197,35 @@ impl SettingsFile {
     }
 }
 
+/// What the last layer to give a setting says it is, none where that is `default`
+///
+/// # Arguments
+///
+/// * `layers` - The layers and where each is written, each over the ones before it
+/// * `name` - The setting
+/// * `of` - What a layer gives it, if it does
+/// * `read` - What reads that
+///
+/// # Errors
+///
+/// When any layer gives it a value it cannot have.
+fn last<'a, T>(
+    layers: &'a [(&str, &Overrides)],
+    name: &str,
+    of: impl Fn(&'a Overrides) -> Option<&'a str>,
+    read: impl Fn(&str) -> Result<T, String>,
+) -> color_eyre::Result<Option<T>> {
+    let mut said = None;
+    for value in layers.iter().filter_map(|(_, layer)| of(layer)) {
+        // one that means nothing is refused even where a later layer decides
+        said = match value.eq_ignore_ascii_case("default") {
+            true => None,
+            false => Some(read(value).map_err(|why| eyre!("{name}: {why}"))?),
+        };
+    }
+    Ok(said)
+}
+
 impl Settings {
     /// These settings for a session `--read-only` was given to
     ///
@@ -173,6 +235,17 @@ impl Settings {
         self.access = Access::ReadOnly {
             by: "`--read-only` was given".to_owned(),
         };
+        self
+    }
+
+    /// These settings, an import skipping the rows it cannot read if `--skip-bad-rows` was given
+    ///
+    /// # Arguments
+    ///
+    /// * `skip` - Whether it was
+    #[must_use]
+    pub fn skip_bad_rows(mut self, skip: bool) -> Self {
+        self.skip_bad_rows = skip;
         self
     }
 
@@ -215,11 +288,27 @@ impl Settings {
         let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
         // and so does the last that says how many queries are kept
         let history = layers.iter().rev().find_map(|(_, layer)| layer.history);
+        // how the session reads: each checked in every layer that gives it, the last deciding
+        let reads = Reads {
+            level: last(layers, "level", |layer| layer.level.as_deref(), read_level)?,
+            page: layers.iter().filter_map(|(_, layer)| layer.page).try_fold(None, |_, rows| {
+                read_page(&rows.to_string()).map(Some).map_err(|why| eyre!("page: {why}"))
+            })?,
+            copies: last(layers, "copies", |layer| layer.copies.as_deref(), read_copies)?,
+            deadline: last(layers, "deadline", |layer| layer.deadline.as_deref(), read_deadline)?,
+        };
+        // whether a member is there to be pinned to is found once one is connected to
+        let node = last(layers, "node", |layer| layer.node.as_deref(), |name| Ok(name.to_owned()))?;
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
             access,
             log_level: log_level.unwrap_or_default(),
             history: history.unwrap_or_default(),
+            reads,
+            // any member is none in particular
+            node: node.filter(|name| !name.eq_ignore_ascii_case("any")),
+            // no config says this, since a file's bad rows are for whoever imports it to judge
+            skip_bad_rows: false,
         })
     }
 }

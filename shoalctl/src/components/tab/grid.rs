@@ -12,8 +12,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::serde_json::Value;
-use shoal::shared::queries::ShqlList;
+use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan};
 use shoal::shared::queries::parser::{self, ColumnInfo, FieldInfo, FieldRole};
+use shoal::traits::QuerySupport;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::time::Instant;
@@ -24,10 +25,12 @@ use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
 use super::histogram::{Chart, Histogram, Unheld};
 use super::laid::beside;
-use super::progress::{Progress, count, grouped};
+use super::progress::{BETWEEN, Cost, Progress, count, grouped};
+use super::route::RoutePane;
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
+use crate::exports::Field;
 use crate::keymap::Action;
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
@@ -239,6 +242,8 @@ pub struct Grid {
     pub folded: u64,
     /// The pane that draws the cursor's column as a histogram, while there is one
     chart: Chart,
+    /// The pane that says where the cursor's row is held and the pages came from, while there is one
+    pub(super) route: RoutePane,
     /// The histogram drawn last, and what it was folded from
     histogram: Option<(Folded, Histogram)>,
     /// How many times a column has been folded into a histogram, over every frame
@@ -247,6 +252,12 @@ pub struct Grid {
     counts: Option<usize>,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
+    /// The statement the rows answer, if one that can be run again does
+    pub statement: Option<String>,
+    /// When the rows came, or the total they are was final, which how old they are is told by
+    pub answered: Instant,
+    /// What the rows cost, for an answer that came whole
+    pub cost: Option<Cost>,
     /// The `LIMIT` of the statement the rows answer, if it had one
     pub limit: Option<u64>,
     /// The edits staged on the rows, drawn over them
@@ -292,10 +303,14 @@ impl Grid {
             summary: None,
             folded: 0,
             chart: Chart::default(),
+            route: RoutePane::default(),
             histogram: None,
             charted: 0,
             counts: None,
             table: None,
+            statement: None,
+            answered: Instant::now(),
+            cost: None,
             limit: None,
             edits: Edits::default(),
             deletes: Deletes::default(),
@@ -412,6 +427,48 @@ impl Grid {
         Self::new(columns, key)
     }
 
+    /// A grid of what a `SCAN` answers: a table's rows, or an aggregate's total
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The scan, as SHQL bound it
+    #[must_use]
+    pub fn of_scan<S: QuerySupport>(scan: &ShqlScan) -> Self {
+        // an aggregate's columns are its statement's, a scan's of rows its table's fields
+        match &scan.aggregate {
+            // by group its rows are its groups', their value first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
+                // what the groups' values are goes by the type of the field they are of
+                let field = aggregate.headings.first();
+                let info = S::table_columns(scan.table_name)
+                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
+                Self::of_groups(&aggregate.headings).counted(counts, info.as_ref())
+            }
+            Some(aggregate) => Self::of_aggregate(&aggregate.headings),
+            None => Self::of_rows::<S, _>(scan.table_name, &scan.headers),
+        }
+    }
+
+    /// A grid of rows of a table the schema describes, named for it
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table's name
+    /// * `headers` - The name of each column
+    #[must_use]
+    pub fn of_rows<S: QuerySupport, T: AsRef<str>>(table: &str, headers: &[T]) -> Self {
+        Self::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table))
+    }
+
+    /// The columns, as what writes rows takes them, each with what judges its values where it is a table's field
+    #[must_use]
+    pub fn fields<S: QuerySupport>(&self) -> Vec<Field> {
+        let judge = |name: &str| S::table_field_validator(self.table.as_deref()?, name);
+        let columns = self.columns.iter();
+        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
+    }
+
     /// Hold at most [`SCAN_VIEW_ROWS`] rows, letting the earliest go
     ///
     /// A total is held whole: its rows are not read on past, and its earliest are its largest groups.
@@ -474,6 +531,18 @@ impl Grid {
         self.rows.clear();
         self.push(rows);
         self.groups = Some(groups);
+    }
+
+    /// Whether its rows are an aggregate's total
+    #[must_use]
+    pub fn is_total(&self) -> bool {
+        self.total
+    }
+
+    /// Whether more than the cell under the cursor is selected, or would be by moving
+    #[must_use]
+    pub fn selects(&self) -> bool {
+        self.selecting || self.shape != Shape::Cell
     }
 
     /// The number of the first row held
@@ -783,7 +852,7 @@ impl Grid {
         // a field a line, the cells are in another order
         let (down, right) = match self.rows_as {
             RowsAs::Expanded => self.over_fields(down, right),
-            RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram => (down, right),
+            RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram | RowsAs::Route => (down, right),
         };
         // where the cursor would land were there rows and columns enough
         let row = self.cursor.row.saturating_add_signed(down);
@@ -913,21 +982,26 @@ impl Grid {
                 self.chart.scroll(signed(self.chart.half()));
                 false
             }
+            RowsAs::Route => {
+                self.route.scroll(signed(self.route.half()));
+                false
+            }
             RowsAs::Expanded => self.scroll(signed(self.expanded.half()) as i64, 0),
         }
     }
 
-    /// Where the row shown whole, or the histogram, beside the cells was drawn last, while it is shown
+    /// Where the pane beside the cells was drawn last, while it is shown
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         match self.rows_as {
             RowsAs::Detail => Some(self.detail.area),
             RowsAs::Histogram => Some(self.chart.area),
+            RowsAs::Route => Some(self.route.area),
             RowsAs::Grid | RowsAs::Expanded => None,
         }
     }
 
-    /// Scroll the row shown whole, or the histogram, beside the cells
+    /// Scroll the pane beside the cells
     ///
     /// # Arguments
     ///
@@ -935,6 +1009,7 @@ impl Grid {
     pub fn scroll_detail(&mut self, down: isize) {
         match self.rows_as {
             RowsAs::Histogram => self.chart.scroll(down),
+            RowsAs::Route => self.route.scroll(down),
             _ => self.detail.scroll(down),
         }
     }
@@ -972,7 +1047,7 @@ impl Grid {
 
     /// Leave select mode and drop the selection, returning whether there was either
     pub fn clear_selection(&mut self) -> bool {
-        let had = self.selecting || self.shape != Shape::Cell;
+        let had = self.selects();
         self.selecting = false;
         self.collapse();
         had
@@ -1065,6 +1140,11 @@ impl Grid {
             RowsAs::Histogram => {
                 let [cells, chart] = beside(area);
                 self.draw_histogram(frame, chart, paging, progress.rows, border);
+                cells
+            }
+            RowsAs::Route => {
+                let [cells, route] = beside(area);
+                self.route.draw(frame, route, progress, border);
                 cells
             }
             RowsAs::Expanded => {
@@ -1280,7 +1360,11 @@ impl Grid {
         // every row handed out is counted, held or not
         let total = count(self.last(), "row");
         let mut footer = match paging {
-            Paging::Whole => total,
+            // an answer that came whole says here what it cost, and a scan's pages in a line of their own
+            Paging::Whole => match &self.cost {
+                Some(cost) => format!("{total}{BETWEEN}{}", cost.said()),
+                None => total,
+            },
             Paging::Running => format!("{total} so far, more as you move down"),
             Paging::Ended(End::Done) => format!("{total}, everything was read"),
             Paging::Ended(End::Limit) => format!("{total}, its LIMIT was reached"),
@@ -1431,7 +1515,7 @@ pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color)
 ///
 /// * `raw` - The value as it arrived
 /// * `written` - How its column's values are written
-pub(super) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
+pub(crate) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
     match written {
         // bare text is never anything but text
         Written::Text => (CellKind::Text, raw, false),
@@ -1467,7 +1551,7 @@ pub(super) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) 
 ///
 /// * `text` - The text
 /// * `quoted` - Whether it is the inside of a quoted string
-pub(super) fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
     std::iter::from_fn(move || {
         let next = chars.next()?;
@@ -1548,7 +1632,7 @@ pub(super) fn cut(text: &str, quoted: bool, width: usize) -> String {
 /// * `text` - The value, no wider than the column
 /// * `width` - The column's width
 /// * `right` - Whether it is drawn against the right of its column
-pub(super) fn pad(text: String, width: usize, right: bool) -> String {
+pub(crate) fn pad(text: String, width: usize, right: bool) -> String {
     // measured as the terminal will draw it, so the next column starts where it should
     let spare = " ".repeat(width.saturating_sub(text.width()));
     if right { spare + &text } else { text + &spare }

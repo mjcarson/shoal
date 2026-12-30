@@ -7,8 +7,12 @@
 //! it as a preview, a second on the same one hands it back to be sent, and a read-only session refuses
 //! it before either. What sends a write keeps the `Option` its preview is held in, draws it, and
 //! empties it when `Esc` forgets it. Nothing here draws or sends anything.
+//!
+//! A [script](crate::script) named on the command line is the one write nobody previews, since naming it is what a second `Enter` is.
+//! It is still held to [`Access::check`], as a whole and before any of it is sent.
 
 use ratatui::style::Color;
+use shoal::shared::queries::parser::ParsedWrite;
 use std::fmt;
 
 /// The colour a session that can write is marked in, unless its settings name another
@@ -83,6 +87,10 @@ pub enum WriteKind {
     DeleteObject,
     /// An operation that changes the cluster
     Operation,
+    /// A script that holds any write
+    Script,
+    /// A file's rows inserted
+    Import,
 }
 
 impl WriteKind {
@@ -94,7 +102,23 @@ impl WriteKind {
         WriteKind::Upload,
         WriteKind::DeleteObject,
         WriteKind::Operation,
+        WriteKind::Script,
+        WriteKind::Import,
     ];
+
+    /// What a statement of SHQL's writes is
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - The statement
+    #[must_use]
+    pub fn of(write: &ParsedWrite) -> Self {
+        match write {
+            ParsedWrite::Insert(_) => WriteKind::Insert,
+            ParsedWrite::Update(_) => WriteKind::Update,
+            ParsedWrite::Delete(_) => WriteKind::Delete,
+        }
+    }
 
     /// What a refusal calls it
     #[must_use]
@@ -106,6 +130,8 @@ impl WriteKind {
             WriteKind::Upload => "upload",
             WriteKind::DeleteObject => "object delete",
             WriteKind::Operation => "operation",
+            WriteKind::Script => "script",
+            WriteKind::Import => "import",
         }
     }
 }

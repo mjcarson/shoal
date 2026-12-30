@@ -85,7 +85,7 @@ impl Transfers {
             answered(outcome).await;
         };
         let task = tasks::spawn(work, move |said| post(Err(said)));
-        self.begin(Started { id, bucket, target, progress, stop: Stop::Ask(ask, task) });
+        self.begin(Started { id, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
     }
 }
 

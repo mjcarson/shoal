@@ -63,7 +63,7 @@ use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::client::ShqlParseError;
 use shoal_proto::shared::levels::LatencyLevel;
-use shoal_proto::shared::queries::parser::{latency_prefix, within};
+use shoal_proto::shared::queries::parser::{self, latency_prefix};
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::listing::{listing_fingerprint, ListedObject};
 use shoal_proto::shared::ordered::OrderedSpec;
@@ -108,6 +108,10 @@ const CLUSTER_PAGE_DEADLINE: Duration = Duration::from_secs(5);
 /// How much longer than its deadline a cluster's page is waited for before its tablets are asked of
 /// another copy: its wait for a place in its shard's class and its body's way across the network
 const CLUSTER_PAGE_MARGIN: Duration = Duration::from_secs(10);
+
+/// How long a page asks its shard for, of the time its scan gives it: the rest is for its place in a queue and its way
+/// back, so a slow page comes back with what it read rather than being cancelled
+const PAGE_DEADLINE_ASKED: u32 = 2;
 
 /// How long a scan waits at its start to hear what its node pushes, past which it takes the node to
 /// be one that pushes nothing, as a standalone node of a build before maps
@@ -495,7 +499,7 @@ pub(crate) fn leveled_statement<T>(
 ) -> Result<(Option<LatencyLevel>, T), ShqlParseError> {
     // the level, then the statement it names, every refusal of which is moved past the prefix
     let (latency, rest) = latency_prefix(query)?;
-    let parsed = parse(rest).map_err(|error| within(error, query, rest))?;
+    let parsed = parse(rest).map_err(|error| parser::within(error, query, rest))?;
     Ok((latency, parsed))
 }
 
@@ -646,6 +650,8 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
+    /// How long any one page may take before it is cancelled and ends the scan, if that was said
+    page_deadline: Option<Duration>,
     /// The floors it begins with, a token's when it goes on from one
     floors: Vec<ScanFloor>,
     /// The writes it is held after, each by its session token
@@ -939,6 +945,8 @@ pub struct PageFacts {
     pub sent: Instant,
     /// When its whole answer was in, however long after that its scan's reader came for it
     pub answered: Instant,
+    /// The bytes its answer's body held, as [`ScanStats::bytes`] counts them
+    pub bytes: u64,
     /// The floors it carried
     pub floors: Vec<ScanFloor>,
     /// Each group it read and the boundary it read it at, none on a standalone node
@@ -1006,6 +1014,8 @@ struct Asked {
     at: Instant,
     /// Its whole answer, or its failure
     outcome: Result<Answered, Errors>,
+    /// Whether it was given up at the deadline its scan gives each page
+    overdue: bool,
 }
 
 /// A page being asked, which the scan waits on beside the others
@@ -1062,6 +1072,8 @@ pub struct Scan<'a, S: QuerySupport, T> {
     per_shard: usize,
     /// How long it goes on asking with no page answered
     patience: Duration,
+    /// How long any one page may take, if that was said
+    page_deadline: Option<Duration>,
     /// When a page last moved the scan on, or its caller last began to wait for one, if later
     progressed: Instant,
     /// What it has done
@@ -1616,6 +1628,7 @@ impl<S: QuerySupport> Shoal<S> {
             id: Uuid::now_v7(),
             per_shard: DEFAULT_STREAMS_PER_SHARD,
             patience: DEFAULT_SCAN_PATIENCE,
+            page_deadline: None,
             floors: Vec::new(),
             tokens: Vec::new(),
             prefer: Prefer::default(),
@@ -1812,6 +1825,24 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         self
     }
 
+    /// Give each page this long, however long the whole scan takes
+    ///
+    /// A page still out when its time is up is cancelled there and then, and ends the scan `Timeout` by name: it is
+    /// never waited for past that and asked again, as one of a scan given no deadline is. The clock is each page's own,
+    /// so a scan whose pages come runs to its end. A page asks its shard for half of the time, and one that spends it
+    /// answers with what it read. The scan is held to the same time with no page moving it on, its
+    /// [patience](ScanBuilder::patience).
+    ///
+    /// # Arguments
+    ///
+    /// * `deadline` - How long
+    #[must_use]
+    pub fn deadline(mut self, deadline: Duration) -> Self {
+        self.page_deadline = Some(deadline);
+        self.patience = deadline;
+        self
+    }
+
     /// Cut the scan into parts over disjoint ranges of tablets, each started by a worker of its
     /// own: together they read every tablet this scan would, each once
     ///
@@ -1852,6 +1883,7 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                     id: Uuid::now_v7(),
                     per_shard: self.per_shard,
                     patience: self.patience,
+                    page_deadline: self.page_deadline,
                     floors: self.floors.clone(),
                     tokens: self.tokens.clone(),
                     prefer: self.prefer,
@@ -2086,6 +2118,7 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
             limit: self.what.limit,
             per_shard: self.per_shard,
             patience: self.patience,
+            page_deadline: self.page_deadline,
             progressed: Instant::now(),
             stats: ScanStats {
                 streams: idle.len() as u64,
@@ -2422,19 +2455,20 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
                 continue;
             }
             let page = self.page_of(&stream);
-            let client = self.client;
+            let (client, deadline) = (self.client, self.page_deadline);
             self.flight.push(Box::pin(async move {
                 // a stream whose last page was shed or moved nothing waits before it asks again
                 if !stream.wait.is_zero() {
                     tokio::time::sleep(stream.wait).await;
                 }
                 let at = Instant::now();
-                let outcome = ask(client, &page).await;
+                let (outcome, overdue) = within(deadline, &page, ask(client, &page)).await;
                 Asked {
                     origin: Origin::Stream(stream),
                     page,
                     at,
                     outcome,
+                    overdue,
                 }
             }));
         }
@@ -2461,19 +2495,28 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         self.stats.streams = state.streams();
         for ask in asks {
             let page = self.cluster_page(&ask);
-            let client = self.client;
+            let (client, deadline) = (self.client, self.page_deadline);
             self.flight.push(Box::pin(async move {
                 let at = Instant::now();
-                let outcome = ask_on(client, &page, Some(ask.node), CLUSTER_PAGE_DEADLINE + CLUSTER_PAGE_MARGIN).await;
+                let asking = ask_on(client, &page, Some(ask.node), CLUSTER_PAGE_DEADLINE + CLUSTER_PAGE_MARGIN);
+                let (outcome, overdue) = within(deadline, &page, asking).await;
                 Asked {
                     origin: Origin::Cluster(ask),
                     page,
                     at,
                     outcome,
+                    overdue,
                 }
             }));
         }
         Ok(())
+    }
+
+    /// What a page asks of its shard's time where its scan gives each page a deadline: half of it, a cluster's
+    /// default at most
+    fn page_time(&self) -> Option<Duration> {
+        self.page_deadline
+            .map(|deadline| (deadline / PAGE_DEADLINE_ASKED).clamp(Duration::from_millis(1), CLUSTER_PAGE_DEADLINE))
     }
 
     /// The page a cluster's stream asks: its tablets, where the scan stands in each read part way,
@@ -2510,7 +2553,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             work: self.bounds.2,
             // truncation cannot happen: the deadline is seconds
             #[allow(clippy::cast_possible_truncation)]
-            deadline_ms: CLUSTER_PAGE_DEADLINE.as_millis() as u32,
+            deadline_ms: self.page_time().unwrap_or(CLUSTER_PAGE_DEADLINE).as_millis() as u32,
             tablets: ask.tablets.clone(),
             cursors,
             floors: ask.floors.clone(),
@@ -2558,7 +2601,9 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             rows: self.bounds.0,
             answer_bytes: self.bounds.1,
             work: self.bounds.2,
-            deadline_ms: 0,
+            // none named is the node's own default; truncation cannot happen: it is seconds at most
+            #[allow(clippy::cast_possible_truncation)]
+            deadline_ms: self.page_time().map_or(0, |time| time.as_millis() as u32),
             tablets,
             cursors,
             floors: Vec::new(),
@@ -2578,9 +2623,13 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// # Errors
     ///
     /// What ends the scan: a refusal no later ask would be answered differently, an answer that
-    /// cannot be right, or no page answered for the scan's patience.
+    /// cannot be right, a page given up at its deadline, or no page answered for the scan's patience.
     fn settle(&mut self, asked: Asked) -> Result<(), Errors> {
-        let Asked { origin, page, at, outcome } = asked;
+        let Asked { origin, page, at, outcome, overdue } = asked;
+        // a page past the deadline its scan gives each is what the caller asked not to wait past, so it is not asked again
+        if overdue {
+            return outcome.map(drop);
+        }
         match origin {
             Origin::Stream(stream) => self.settle_stream(stream, page, at, outcome),
             Origin::Cluster(ask) => self.settle_cluster(&ask, page, at, outcome),
@@ -2715,7 +2764,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.cursors.remove(&tablet);
         }
         // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
-        let facts = facts_of(&page, &answer, (ask.asked, sent), answered, Some((ask.node, ask.slot)), ask.taken, |tablet| {
+        let facts = facts_of(&page, &answer, (ask.asked, sent), answered, bytes, Some((ask.node, ask.slot)), ask.taken, |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {
@@ -2830,7 +2879,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        let facts = facts_of(&page, &answer, (at, at), answered, None, 0, |_| None);
+        let facts = facts_of(&page, &answer, (at, at), answered, bytes, None, 0, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -2886,14 +2935,17 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
 /// * `answer` - Its answer
 /// * `asked` - When it was asked, and when it began to be sent
 /// * `answered` - When its whole answer was in
+/// * `bytes` - The bytes its body held
 /// * `place` - The node and slot it was asked of, on a cluster
 /// * `taken` - How many of its tablets its stream took from another member's lane
 /// * `group_of` - The group each tablet was read in, as the scan knows it
+#[allow(clippy::too_many_arguments)]
 fn facts_of(
     page: &ScanPage,
     answer: &ScanAnswer,
     (asked, sent): (Instant, Instant),
     answered: Instant,
+    bytes: u64,
     place: Option<(NodeId, u16)>,
     taken: usize,
     group_of: impl Fn(u16) -> Option<u64>,
@@ -2926,6 +2978,7 @@ fn facts_of(
         asked,
         sent,
         answered,
+        bytes,
         floors: page.floors.clone(),
         groups: answer.groups.clone(),
         tablets,
@@ -3034,6 +3087,37 @@ fn page_body_reserve(page: &ScanPage) -> u64 {
 /// is cancelled on the connection that owes it.
 async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<Answered, Errors> {
     ask_on(client, page, None, PAGE_WAIT).await
+}
+
+/// Wait for a page's answer no longer than its scan gives a page, saying whether that ran out
+///
+/// A page given up is dropped here, which cancels it on the connection that owes it.
+///
+/// # Arguments
+///
+/// * `deadline` - How long the page has, or none for as long as its own waits allow
+/// * `page` - The page
+/// * `asking` - The ask of it
+async fn within(
+    deadline: Option<Duration>,
+    page: &ScanPage,
+    asking: impl Future<Output = Result<Answered, Errors>>,
+) -> (Result<Answered, Errors>, bool) {
+    let Some(deadline) = deadline else {
+        return (asking.await, false);
+    };
+    match tokio::time::timeout(deadline, asking).await {
+        Ok(outcome) => (outcome, false),
+        Err(_) => {
+            let refused = Errors::Server {
+                query_id: Some(page.page),
+                index: None,
+                code: ErrorCode::Timeout,
+                msg: format!("a page of this scan was not answered within its deadline of {deadline:?}, and was cancelled"),
+            };
+            (Err(refused), true)
+        }
+    }
 }
 
 /// Ask one page once of a node, or of the client's endpoints, and wait for its whole answer

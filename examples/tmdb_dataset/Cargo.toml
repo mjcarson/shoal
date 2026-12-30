@@ -66,5 +66,7 @@ ratatui = "0.30.0"
 tempfile = "3"
 # the images its bucket's samples have, which the UI draws
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# the certificate of a node a test logs in to
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 # another edits a row keyed by a time, which the dataset's own tables have none of
 shoal = { version = "0.1.0", path = "../../shoal", features = ["chrono"] }

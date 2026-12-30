@@ -178,7 +178,7 @@ impl Drill {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
             Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
             Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {cell}"),
-            Drill::Partition => format!("SELECT * FROM {table} WHERE {}", partition()?),
+            Drill::Partition => partition_of::<S>(grid, number)?,
             Drill::NextRows => {
                 // the row's partition, then the end of what was read of it
                 let limit = grid.limit.map_or_else(String::new, |limit| format!(" LIMIT {limit}"));
@@ -198,6 +198,27 @@ impl Drill {
         bound.map_err(|error| format!("SHQL refuses {query}: {}", error.message))?;
         Ok(Opened { label: table.to_owned(), cursor: query.len(), query, runs: true })
     }
+}
+
+/// The `SELECT` of the partition a shown row is in, whichever cell the cursor is on
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `number` - The row's number
+///
+/// # Errors
+///
+/// Why it cannot be named: the row is no table's, or the answer lacks a field of its key.
+pub(super) fn partition_of<S: QuerySupport>(grid: &Grid, number: u64) -> Result<String, String> {
+    let described = grid.table.as_deref().and_then(|table| Some((table, S::table_columns(table)?)));
+    let Some((table, columns)) = described else {
+        return Err("these are no table's rows, so no key of theirs is held anywhere".to_owned());
+    };
+    let key = columns.iter().filter(|info| info.has_role(ColumnRole::Partition));
+    let fields: Result<Vec<_>, _> =
+        key.map(|info| Ok::<_, String>(format!("{} = {}", info.name, shown_literal::<S>(grid, number, table, info.name)?))).collect();
+    Ok(format!("SELECT * FROM {table} WHERE {}", fields?.join(" AND ")))
 }
 
 /// A field of a shown row as the literal that a `WHERE` names its value by

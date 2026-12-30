@@ -17,7 +17,10 @@ cd my-database          # a project with `#[shoal::db] pub struct MyDb`
 shoalctl                # builds my-database-MyDb-ctl once, then opens it
 shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
+shoalctl --addr 10.0.0.1:12000 --user admin --ca ca.pem   # logged in to over TLS, its password asked for
 shoalctl --read-only    # any of them, with every write refused
+shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
+shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
 ```
 
 With nothing named it opens the inventory the operator is working with - `inventory.yml` in
@@ -26,6 +29,95 @@ the project, else `default_inventory` in `~/.config/shoal/config.yaml`
 every program built against `shoalctl::run` did before it had a command line. Run from a
 directory that is not a project it opens the UI a previous build installed for the cluster the
 inventory names, and says so.
+
+## Logging in to an address
+
+An inventory says how its cluster is logged in to. Since 2026-12-24 a node named by `--addr` can be logged in to as well, by the UI and by
+[a script](#running-a-script), in every program that opens the UI:
+
+| Argument | What it does |
+| --- | --- |
+| `--user <NAME>` | Logs in as this user. Without it the session is nobody's |
+| `--ca <PEM>` | Connects over TLS, trusting the certificates this file's authority signed. Without it nothing is encrypted |
+| `--server-name <NAME>` | The name the certificate is for, where that is not the address. Only with `--ca` |
+
+- **Each goes with `--addr` alone.** Beside an inventory, or with neither, it is refused by name.
+- **There is no flag for a password**, since a flag shows in the process list. It is read from `SHOAL_PASSWORD`, and asked for on the terminal
+  where that is not set or is empty ([`password`](code:shoalctl/src/password.rs::password)). Nothing typed is shown, and `Ctrl-c` gives up.
+- **The question is on stderr and its answer comes from the terminal**, so `-f -` can read a script from a pipe and `-e` can write to
+  one while a password is typed. With no terminal and no variable the login is refused, naming the variable.
+- **A connection that is refused says what would let it**: `it asks for a login: name a user with --user`, or that it was hung up on, as a
+  node that serves TLS does, and to name its authority with `--ca`. The process exits 1.
+
+```bash
+SHOAL_PASSWORD="$(pass show shoal/admin)" shoalctl --addr 10.0.0.1:12000 --user admin -e 'SCAN COUNT(*) FROM Movie'
+```
+
+## What the session is connected to
+
+Since 2026-12-24 the right end of the status bar says so, in every tab ([`Link`](code:shoalctl/src/link.rs::Link)):
+
+```text
+ NORMAL                                      10.0.0.1:12000 as admin  TLS  wire 29  schema c1c9ea6e
+ NORMAL                          10.0.0.1:12000 lost 4s ago, redialling: connection refused
+ NORMAL                                                         10.0.0.1:12000 back after 4s
+```
+
+- **It is what the handshake settled**, not what was asked for: `as nobody` where the node asked for no login, whichever user was named, and
+  `no TLS` where nothing is encrypted. A node in no cluster says `standalone` where another says its wire.
+- **A narrow terminal drops the schema, then the wire.** [A selection's summary](#a-selected-columns-summary) goes before it while the
+  connection is up. A lost one keeps its room.
+- **A lost connection is said within a second, with no query running**, and dialled again each second until the node answers. The next
+  query is answered with nothing restarted. That it is back is said for ten seconds.
+- **Nothing is sent again.** A query that was running as the node went fails, and is yours to run again.
+- **A refusal only a person can mend is dialled every 30 s**: a login, a certificate or a schema the node does not take.
+- **It is told by the connections closing.** A host that loses its power, or a cable, closes none, so that is said only once the
+  connection gives up on it. A server that exits inside a process that lives on leaves its connections open too
+  ([item 62](../appendix/known-issues.md#62-a-server-that-has-exited-leaves-its-client-connections-open)).
+
+## Running a script
+
+Since 2026-12-24 `-e` and `-f` run statements with no UI, for a shell script, cron or CI
+([`script::run`](code:shoalctl/src/script.rs::run)). Every program that opens the UI takes them, the TMDB loader's `tui` too:
+
+```bash
+shoalctl -e 'SELECT * FROM Movie WHERE id = 603' > matrix.csv
+shoalctl -e 'SCAN Movie LIMIT 10; SCAN COUNT(*) FROM Movie'
+generate | shoalctl --format ndjson -f - | jq .title
+```
+
+| Argument | What it does |
+| --- | --- |
+| `-e`, `--execute <STATEMENTS>` | Runs these, a `;` between each. It may be given more than once |
+| `-f`, `--file <FILE>` | Runs a file's, or stdin's for `-`. Not with `-e` |
+| `--format <FORMAT>` | `table`, `csv`, `json` or `ndjson`. If not given, a table to a terminal and CSV to anything else |
+| `--skip-bad-rows` | An [`IMPORT`](#importing-rows) sends the rows it can read, rather than refusing the file. It holds in the UI too |
+
+- **Every statement is parsed before any is sent**, and before a node is connected to. A mistyped word on the last line refuses the file,
+  naming that line, with nothing written.
+- **It stops at the first statement that fails**, and what ran before that stays done: a file is no transaction. The process exits 1 (2 for
+  arguments that make no sense), having said where, why and which:
+
+  ```text
+  nightly.shql:5: the insert was refused, RowExists: a row exists where none was expected
+      INSERT INTO Movie (id, title, ..
+  ```
+
+  A `SELECT` that finds no row is no failure. An `UPDATE` or a `DELETE` of a row that is not there is one, as in the UI.
+- **stdout has results alone.** What each write did, `inserted one row into Movie`, and every failure are on stderr.
+- **Results follow one another**, each with its own line of names in CSV and its own array in JSON. One that fails part way has its rows so
+  far, and a JSON array left open. Values are written as [an export's](#exporting-rows) are.
+- **A scan of any length is written as it is read.** A table's columns are as wide as its first 1,000 rows need, and a wider value after
+  those pushes out its own line. If what reads stdout goes away, as `head` does, the script stops, sends nothing more, and exits 1 without a word.
+- **A write is sent with no preview**, since naming it is what a second `Enter` is. A [read-only session](#a-session-that-may-not-write)
+  refuses a script that holds any write, before any of it is sent.
+- **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
+
+- **A [`SET`](#how-a-session-reads) holds for what is after it.** The config's settings hold from the start.
+- **An [`IMPORT`](#importing-rows) is a statement here too.** Its file is read with the script, so one that cannot be imported refuses the
+  script before anything is sent. One of whose rows a node refused any fails, once every row was tried.
+
+`SOURCE <file>` runs such a file [in the UI](#running-a-file-in-the-ui).
 
 ## Compiling it for your schema by hand
 
@@ -46,7 +138,7 @@ fn main() -> shoalctl::Result<()> {
 ```
 
 `shoalctl::run(Arc<Shoal<S>>)` is still there for a program that builds its own client - with
-TLS, say, which the command line does not take - and `shoalctl::cli::run::<S>(&project, TuiArgs)`
+a pool of another size, say, which the command line does not take - and `shoalctl::cli::run::<S>(&project, TuiArgs)`
 for one that takes the UI as a subcommand beside others, as the TMDB dataset loader does with
 its `tui` ([F54](../features/tmdb-dataset-deployment.md)).
 
@@ -164,6 +256,8 @@ pub enum AppEvent<S: QuerySupport> {
     InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
     DeleteOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: Result<(), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
+    ScriptRead { tab_id: Uuid, alive: Arc<AtomicBool>, read: Result<Sourced, String> },
+    ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
 }
 ```
 
@@ -173,7 +267,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects) or a [delete of objects](#deleting-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -198,6 +292,8 @@ shoalctl:
     prod:                          # the cluster's name, as its inventory gives it
       keys: {preset: plain}
       read_only: true              # every write refused
+      level: quorum                # how its statements are read until a SET says otherwise
+      deadline: 30s
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
@@ -212,6 +308,7 @@ shoalctl:
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
+| `level`, `page`, `copies`, `deadline`, `node` | [How a session reads](#how-a-session-reads) until a `SET` says otherwise, each with the values its `SET` takes; but for `page`, `default` lifts the section's for one cluster. A `node` that is no member stops shoalctl, naming those that are |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -237,7 +334,8 @@ Caused by:
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
 no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
 with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
-[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`.
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`, with
+the [`Session`](code:shoalctl/src/session.rs::Session) that [`Session::open`](code:shoalctl/src/session.rs::Session::open) made of its client.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
@@ -255,7 +353,7 @@ background is seen:
 
 **`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
 completion menu takes the first `Ctrl-c` to close. It never quits, and ~~does nothing in a tab that runs nothing~~ in a tab that
-runs nothing it cancels the latest [download](#downloading-objects), or does nothing if there is none.
+runs nothing it cancels the latest [download](#downloading-objects) or [export](#exporting-rows), or does nothing if there is none.
 
 - **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
   the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
@@ -269,6 +367,8 @@ runs nothing it cancels the latest [download](#downloading-objects), or does not
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
   [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
+- **An export is cancelled before the scan it is of**, if that scan is only waiting for you. A page being waited for is
+  cancelled first.
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
   already entered is sent even if its tab is closed, and until it answers `Enter` is refused. The same goes for
@@ -416,6 +516,32 @@ Since 2026-12-23 a query is saved under a name, to your own list or to the proje
   loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
 - `shoalctl::run`, which reads no config, has no saved queries.
 
+## How a session reads
+
+`SET` chooses how the statements after it are read. It is shoalctl's own and never reaches a node:
+
+| Statement | Values | What it holds for |
+| --- | --- | --- |
+| `SET LEVEL` | `ONE`, `QUORUM` | `SELECT`, `SCAN` and `LIST` |
+| `SET PAGE` | 1 to 10,000 rows | A scan's pages, and an ordered scan's page of the view |
+| `SET COPIES` | `FOLLOWERS`, `LEADERS`, `ANY` | Which copies a scan reads first |
+| `SET DEADLINE` | `500ms`, `5s`, `2m` | A `SELECT` or a write in all, and each page of a scan |
+| `SET NODE` | A member's address or id, or `ANY` | `SELECT`, writes, edits, scripts and imports |
+
+`DEFAULT` puts any of them back, and `SET` alone shows all five. The status bar says what is set in every tab. A `SET` leaves the rows below
+it, and a scan that is running, as they are. It lasts until shoalctl exits; the [config](#settings) says what a session begins with.
+
+- **A deadline is each page's, never the whole scan's.** A scan runs as long as its pages come. A page still out at the deadline is cancelled
+  there and then, and ends the scan. The time you take to scroll is no part of it.
+- **A `SELECT` is given up on at its deadline and cancelled.** A write is told its deadline and still waited for, since one given up on may land
+  all the same.
+- **`SET NODE` sends everything to one member**, which forwards what it holds no copy for. It holds once that member is connected to, and what is
+  sent before then goes as it did. A name that is no member's is refused with those that are.
+- **A scan is refused while a node is set**, since it reads every member's copies. `SET NODE ANY` lifts it.
+- **In a script a `SET` holds for the rest of that script**, a `SOURCE`d one's too, and never changes the session.
+- **What it does not reach:** previewing and transferring objects, the sidebar's figures and the cluster tab. An import takes the node and not
+  the deadline, having retries of its own, and the read back after an edit stays at `ONE`, held after its write.
+
 ## A session that may not write
 
 Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
@@ -436,11 +562,12 @@ What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's op
 [F188](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
 edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
 deletes](#inserting-and-deleting-rows), whose form does not open in one either, and the [upload](#uploading-objects) and
-[delete](#deleting-objects) of a bucket's objects. Every operation that is previewed is refused, `backup` and
+[delete](#deleting-objects) of a bucket's objects, and a [script](#running-a-script) that holds any write, refused whole, and an [import](#importing-rows). Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
-previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules.
+previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules, but one that
+`-e` or `-f` names, which has no `Enter` and is held to the first alone.
 This guards against a mistake, and is no access control: what a principal may write is the cluster's
 [grants](../features/authorization.md).
 
@@ -457,7 +584,7 @@ the only file that names a key.
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
-- while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
+- while the path of a [download](#downloading-objects) is typed: `download`, of an [upload](#uploading-objects): `upload`, and of an [export](#exporting-rows): `export`;
 - while the files of an upload are previewed: `upload_preview`, then `normal`;
 - while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
@@ -514,7 +641,9 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
+| `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
+| `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
 | `g g` | `Ctrl-Home` | To the first row held |
 
@@ -529,11 +658,11 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `%` | `Ctrl-a` | Select every row held |
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
-| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole) |
+| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole), then clear the [exports](#exporting-rows) that ended |
 
 What is selected is [summed](#a-selected-columns-summary) in the status bar.
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects), [an export's](#exporting-rows)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
 And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
@@ -764,7 +893,7 @@ What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`; after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -957,6 +1086,22 @@ DELETE FROM Film WHERE id = 2 IF title = 'Ronin'
 
 `shoalctl/src/components/tab/form.rs`, `shoalctl/src/components/tab/deletes.rs`
 
+### Running a file in the UI
+
+`SOURCE nightly.shql` in the query box runs a [file of statements](#running-a-script) since 2026-12-24. The path is all there is after the
+word, `~` for the home directory, or is quoted as a string is. It is shoalctl's own statement and never reaches a node.
+
+- **A file that only reads runs at the first `Enter`.** One that writes is previewed, every statement with its line, and is sent by the
+  second. **What was previewed is what is sent**, whatever the file holds by then.
+- **What comes of it is a transcript**: each statement after a `>`, then its rows as a table or what the write did. It is text, so it
+  has no cursor, no paging and no export, and it keeps the latest 10,000 lines
+  ([`Transcript`](code:shoalctl/src/script.rs::Transcript)). It follows its end until it is scrolled up.
+- **It stops at the first statement that fails**, which the error box names by its line.
+- **`Ctrl-c` stops it** in the middle of a read, or once the write it is at is answered. Nothing after that is sent.
+- **A script holds no `SOURCE`**, so none can run itself. It may hold an [`IMPORT`](#importing-rows), whose preview says what the file has.
+
+It is one query of the [history](#the-query-history), and may be [saved](#saved-queries) under a name.
+
 ### Five rules that catch people out
 
 **The name after `FROM` is the Rust struct name.** It is `Movie`, not the `movies` field on the
@@ -968,7 +1113,7 @@ locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` c
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
 at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
 cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
-10,000 rows, the line under them saying how many earlier ones it let go
+10,000 rows, the line under them saying how many earlier ones it let go, and an [export](#exporting-rows) writes them all
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
@@ -1123,6 +1268,8 @@ answer with no rows in it, is still scrolled by its lines.
 2 rows
 ```
 
+- **The line under the rows of a `SELECT` says what they cost** beside how many there are, since 2026-12-24
+  ([below](#what-a-query-cost-and-where-it-went)).
 - **Only what is on screen is formatted.** The rows are held as the values they came as, and a frame
   formats the rows and columns it shows, however many are held.
 - **The header and the row numbers stay in view** as the cursor moves down and right. The columns move a
@@ -1140,6 +1287,125 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### Exporting rows
+
+Since 2026-12-24 `E` (`Ctrl-e` in the plain preset) over an answer's rows or a bucket's tree writes them to a file, as CSV, JSON or
+newline-delimited JSON ([`Transfers::export`](code:shoalctl/src/exports.rs::Transfers::export)). It asks where to, and lists what is
+running or has ended under the rows:
+
+```text
+┌Export Movie to───────────────────────────────────────────────────────────────────┐
+│./Movie.ndjson                                                                    │
+│run again to its end: SCAN Movie                                                  │
+│a file there is refused, ctrl-r replaces it                                       │
+│enter exports, tab changes the format, esc closes                                 │
+└──────────────────────────────────────────────────────────────────────────────────┘
+┌Transfers (ctrl-c cancels the latest)─────────────────────────────────────────────┐
+│⠸ ./Movie.ndjson  35,000 rows, 17.2 MiB, 34% read, 26,676 rows/s                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+While the path is typed, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Export |
+| `Tab` | The next format, changing the path's extension |
+| `Ctrl-r` | Replace a file that is there, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and export nothing |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+**The path's extension is the format**: `.csv`, `.json`, and `.ndjson` or `.jsonl`. Any other is refused.
+
+- **A scan is run again to its end**, so the 10,000 rows its grid keeps do not cut it. So are a `LIST` and an ordered `SCAN`, each held
+  to its own `LIMIT`. It is the statement that was run, whatever the query box holds by now.
+- **An answer that came whole is written as it is shown for ten minutes**, and run again after
+  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)): a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
+  since are left out, and staged edits are not in the file. A `SELECT` that finds no row when it is run again writes no file.
+- **Over a bucket's tree it is the whole bucket's listing**, a row an object, whichever directory is shown.
+- **It is never held whole.** A page is written before the next is asked for. 100,000 rows held at most 0.9 MB at once, as 10,000 did, in a
+  test whose node is in the same process.
+- **A file is at its path only once every row is in it.** Until then it is a `.shoalctl-*.part` beside it, which a cancel, a refusal
+  and quitting remove. A file that is there is refused before anything is read, unless `Ctrl-r` said to replace it.
+- **It outlives its tab and its query**, and the status bar counts those running, in every tab. `Esc` over the rows clears those that
+  ended.
+- **It is a read**, so a [session that may not write](#a-session-that-may-not-write) can do it, with the `scan` grant for a scan.
+
+What a value is written as ([`RowWriter`](code:shoalctl/src/exports.rs::RowWriter)):
+
+| Value | CSV | JSON and NDJSON |
+| --- | --- | --- |
+| A string | Itself, quoted if it has a comma, a quote or a line's end, its quotes doubled | A string |
+| A number or a bool | Its text | The same, an integer in full however large |
+| No value | Nothing between the commas | `null` |
+| An empty string | `""` | `""` |
+| A list, a set or a map | Its JSON, quoted as a string is | An array or an object |
+| Anything else, such as a struct | Its debug text | A string of its debug text |
+
+CSV begins with a line of the columns' names. JSON is one array with a row a line, and NDJSON a row a line. A name that comes twice has ` (2)` after it
+the second time.
+
+A hundred thousand movies, 49.2 MiB as NDJSON, took 3.6 s (jove, 2026-12-24, two runs by hand, the node and the UI in one debug build).
+
+An [`IMPORT`](#importing-rows) reads any of the three back.
+
+### Importing rows
+
+Since 2026-12-24 `IMPORT` inserts the rows of a file, in the query box, in `-e` and `-f`, and in a file that is
+[`SOURCE`d](#running-a-file-in-the-ui) ([`imports::run`](code:shoalctl/src/imports.rs::run)). It is shoalctl's own statement and never
+reaches a node:
+
+```text
+IMPORT ./movies.csv INTO Movie
+IMPORT '/data/it''s new.ndjson' INTO Movie IF NOT EXISTS
+```
+
+A row takes the place of the one with its key, as an `INSERT` does. With `IF NOT EXISTS` it is refused instead. The path is quoted as a
+string is, or is all there is up to the last `INTO`. **Its extension is the format**: `.csv`, `.json` holding one array of objects, and
+`.ndjson` or `.jsonl`. A CSV file's first line names its columns, in any order, and each JSON object names its own.
+
+**The whole file is read before any of it is sent.** These refuse it, naming the line:
+
+- a column that is no field of the table or comes twice, and a field left out that is not optional;
+- CSV or JSON that is broken, or text that is not UTF-8;
+- **a row whose value is not one of its field's type.** The first three are named and the rest counted. With `--skip-bad-rows` the other
+  rows are sent, and these go to the refused file. It lifts nothing else on this list.
+
+In the query box the first `Enter` reads the file and previews what it holds, and the second sends it. A file that has changed since, by its length or
+when it was written, is refused.
+
+What a CSV value is read as:
+
+| Value | Read as |
+| --- | --- |
+| Nothing between the commas | No value for an optional field, and an empty string for a string that is not |
+| `""` | An empty string |
+| Anything, for a string | Its text as it is, `1917` and `[Rec]` too |
+| Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
+
+**Rows are sent in bundles of 100, with 32 in flight.** A bundle ends at 1 MiB of the file too, and at most 64 MiB is in flight. The title
+says how many rows are done, of how many, and how many a second. Two rows of one key are never in flight together, so the later in the file is the one that stays.
+(One key spelled two ways is found where only case and punctuation differ. A time written in two offsets is not.)
+
+What becomes of a row that does not land:
+
+| Its answer | What is done |
+| --- | --- |
+| It was refused, as by `IF NOT EXISTS`, or is too large | It goes to the refused file, and the import goes on |
+| The node did not run it: it was shedding, had no leader or no quorum | It is sent again, for up to 30 s |
+| Nobody knows: the connection was lost, or the write timed out | It is sent again where rows replace, which is safe. With `IF NOT EXISTS` a second try could be refused for the first's row, so it goes to the refused file as one that *may have been inserted*, and the import stops |
+| Anything else, such as no [grant](../features/authorization.md) | It goes to the refused file, and the import stops |
+
+**The refused file is beside the source**, `movies.refused.csv` for `movies.csv`, or `movies.refused-2.csv` if that is there. It has the source's
+format and columns and one more, `refusal`, with the line each row was on and why. `IMPORT` passes over that column, so the file is put right and imported
+as it is. It is written as rows are refused, so an import that stops leaves it. (In a table with a field named `refusal` the column is `refusal (2)`.)
+
+**An import that stops says where**: how many rows landed, and the line of the first that was not sent. `Ctrl-c` stops one once the
+bundles in flight are answered.
+
+A hundred thousand keyword rows took 3.0 s to be checked and imported, 0.4 s of it the check (jove, 2026-12-24, the median of three runs,
+the node and shoalctl both debug builds). With 8 bundles in flight it took as long.
 
 ### A row shown whole
 
@@ -1176,7 +1442,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
   line, and in its cell while the pane is up.
 - **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells. The pane, the expanded rows and
-  [the histogram](#a-columns-histogram) are one choice, so one at most is up.
+  [the histogram](#a-columns-histogram) are one choice, so one at most is up, and so is [the route](#what-a-query-cost-and-where-it-went)
+  since 2026-12-24.
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
 
@@ -1193,14 +1460,17 @@ Under the rows, a line says how many there are and whether more will come, and a
 ([`Progress`](code:shoalctl/src/components/tab/progress.rs::Progress)):
 
 ```text
-801 rows so far, more as you move down
-7% · 801 rows · 5 pages · 12,969 rows/s · 10.0.0.1:12000 ×2, 10.0.0.2:12000 ×2, 10.0.0.3:12000 ×1
+472 rows so far, more as you move down
+7% · 472 rows · 5 pages · 164.2 KiB · 31,545 rows/s · 14ms · 3 nodes
 ```
 
 - **The percent is of the 4,096 tablets read to their end.** They hold about as many keys each, so it is close to the share of the
   rows, and not exactly it. An ordered scan has none, since it reads its tablets side by side.
 - **The rows a second are the nodes' and the network's, not yours.** They are the rows the pages handed out over the time any page was being
-  read: two read at once are counted once, and the time you took between pages not at all.
+  read: two read at once are counted once, and the time you took between pages not at all. That time is drawn after them. Where there is no
+  room for the whole line, the rate is left out first.
+- **The bytes are those of the pages' bodies**, since 2026-12-24, as the client counts a scan's. An aggregate's pages have none, what they came
+  to being in their heads, so its line says none.
 - **Each node is named by the address clients reach it at**, with the pages that came from it: `this node` for a standalone one. Those there is
   no room for are counted.
 - **An ordered scan's pages are its tablets' own**, often more rows each than the 200 the grid takes at a time, so it counts fewer pages than were asked for.
@@ -1228,7 +1498,7 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 - **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
 - **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
   `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
-- **The line below is [a scan's](#paging-a-scan)**, with how long pages have been read for as well. Its rows are those counted, so with a
+- **The line below is [a scan's](#paging-a-scan)**~~, with how long pages have been read for as well~~, whose time every scan has since 2026-12-24. Its rows are those counted, so with a
   `WHERE` they are the rows it kept, and its rows a second are of those too.
 - **A running `MIN`, `MAX` or `AVG` is of the pages read so far**, and may still move either way it can. Only a final one answers the statement.
 - **Nothing has to be pressed.** Moving over the total asks for nothing, and the title's time is of the whole count.
@@ -1293,6 +1563,62 @@ Since 2026-12-23 a selection of more than the cell under the cursor is summed in
 - **A frame costs nothing for it** while the selection and its rows are as they were
   ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
   0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
+### What a query cost and where it went
+
+Since 2026-12-24 every answer says what it cost, measured where the client received it:
+
+| What ran | What is said of it |
+| --- | --- |
+| A `SELECT` | `3 rows · 1.0 KiB · 2.2ms` under its rows: the answer's bytes on the wire, and how long it was waited for |
+| A write from the query box | `inserted one row into Movie`, then the same two |
+| A `SCAN`, a total, a `LIST` | [The scan's line](#paging-a-scan): its rows, pages, bytes and rate, and how long pages were being read for |
+| A bucket's tree | The same line at the foot of the tree, of the listing's pages |
+
+`t` (`Space n`) opens a pane beside the rows that says where the row under the cursor is held, and follows the cursor
+([`Routed`](code:shoalctl/src/components/tab/route.rs::Routed)). Under that are the pages the rows came in. `t` or `Esc` puts it away, and
+`J` and `K` scroll it.
+
+```text
+┌Route────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE id = 3926                                      │
+│would be sent to 127.0.0.1:23000, which holds a copy, as a read at ONE   │
+│needs                                                                    │
+│                                                                         │
+│tablet 1229 of 4,096 · group ec4a8174c1fa228e                            │
+│  127.0.0.1:23020 · slot 0 · leader                                      │
+│  127.0.0.1:23000 · slot 0                                               │
+│                                                                         │
+│by the client's topology 12, nothing was sent                            │
+│                                                                         │
+│pages by member                                                          │
+│  127.0.0.1:23010                                                        │
+│    1 page · 91 rows · 31.6 KiB · 64 tablets · 6.7ms · slowest 6.7ms     │
+│  127.0.0.1:23020                                                        │
+│    2 pages · 202 rows · 70.2 KiB · 128 tablets · 14ms · slowest 7.7ms   │
+│  127.0.0.1:23000                                                        │
+│    2 pages · 179 rows · 62.4 KiB · 128 tablets · 13ms · slowest 7.7ms   │
+│                                                                         │
+│every page, the newest first                                             │
+│  #5 7.0ms · 97 rows · 33.8 KiB · 127.0.0.1:23020 · tablets 7 to 196     │
+│  #4 6.0ms · 82 rows · 28.8 KiB · 127.0.0.1:23000 · tablets 1040 to 1229 │
+```
+
+It was driven by hand on jove on 2026-12-24, over 6,000 movies on three nodes of a debug build on one machine, placed at a factor of two. The
+figures measure nothing. A page's tablets are the first and the last it read any of, with others between them that it did not.
+
+`EXPLAIN <SELECT or write>` says the same of a query before it is sent, in the query box and in [a script](#running-a-script). It is
+shoalctl's own statement, as `SET` is.
+
+- **It says where a query would be sent, never which node answered.** An answer names no node, and the topology may have changed since.
+- **Nothing is sent for either.** The route is the client's own ([`Shoal::route_of`](code:shoal-client/src/client.rs::Shoal::route_of)), so
+  looking moves no turn: where members take reads in turn, it names the one the next read goes to. So a read-only session may `EXPLAIN` a write.
+- **It follows the session.** `SET LEVEL QUORUM` sends a read to the leader, and `SET NODE` sends everything to the member it names.
+- **A leader is the one the weights prefer**, or the one a write was told of, which it says.
+- **The latest 1,000 pages are kept**, and each member's totals are of every page. A page's time is from when it was sent to when its whole
+  answer was in, and a member's leaves out what two of its pages overlap.
+- **`EXPLAIN` of a `SCAN` or a `LIST` is refused by name**, since they read tablets of every member, and so is one of a `SET` or a `SOURCE`.
+- **On a standalone node** a key has its tablet and no members.
 
 ### A column's histogram
 
@@ -1758,8 +2084,8 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1780,8 +2106,15 @@ rows.
 
 ## Limitations
 
-- The UI does not start where nothing names an inventory, `--addr` or not
-  ([item 555](../appendix/known-issues.md#555-shoalctl-does-not-start-where-nothing-names-an-inventory)).
+- ~~The UI does not start where nothing names an inventory, `--addr` or not.~~ It does since
+  [Resolved #555](../appendix/resolved/shoalctl-starts-with-no-inventory.md).
+- [A deadline](#how-a-session-reads) is no part of finding the cluster's map as a scan starts, up to 5 s. A page asks its node for half of the deadline,
+  so one too short for a page's queue refuses scans that would have run. Nothing completes a `SET`.
+- [A route](#what-a-query-cost-and-where-it-went) is the client's guess and not a trace: it names no node that answered a `SELECT`, no hop between
+  nodes and no time spent on one. A script's output, a form's insert and an edit say no time or bytes. Nothing completes the statement
+  after `EXPLAIN`, and a tree has no pane of its listing's pages.
+- [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
+  no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is
   built against the schema, by `shoalctl` itself from the project since [F63](../features/shoaladm.md).
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
@@ -1808,6 +2141,10 @@ rows.
   it does.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars
   are linear, with no logarithmic scale for a column whose values are mostly in one bucket.
+- [An export](#exporting-rows) of a scan is no snapshot: a row written while it runs may be in it or not. A count by group is held whole
+  while it is folded, as it is on the screen. An ordered scan's has no percent. ~~Nothing reads such a file back in.~~ An [import](#importing-rows) does.
+- [An import](#importing-rows) is no transaction: what landed stays, whatever ends it. Its pace is fixed, and does not follow the cluster's load. It
+  reads a file twice, so it takes none from stdin. It writes a bucket's tables no more than an `INSERT` does. Closing its tab stops it.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.
@@ -1820,8 +2157,8 @@ rows.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
 - ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
   ([above](#what-a-tab-is-running)).
-- No connection retry or reconnect if the server goes away; a cluster tab whose poll fails
-  keeps drawing its last model and says the poll failed.
+- ~~No connection retry or reconnect if the server goes away.~~ It is [dialled again](#what-the-session-is-connected-to) since
+  2026-12-24. A cluster tab whose poll fails keeps drawing its last model and says the poll failed.
 - The cluster tab shows the node the connection reached: `Replication` is that node's own
   groups, and a `Members` from a follower is as current as its log, and carries that node's own
   capacity and no other member's ([Resolved #232](../appendix/resolved/former-leader-capacity.md)),

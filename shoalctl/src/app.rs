@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Statement, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -36,8 +36,10 @@ use crate::editor::{Editor, Stage, Tty};
 use crate::figures;
 use crate::history::History;
 use crate::images::Images;
+use crate::link::{self, Following, Link};
 use crate::log::LogLines;
 use crate::saved::{Files, Kept, Read};
+use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
 use crate::transfers::Transfers;
@@ -52,7 +54,12 @@ const SIDEBAR_RATIO: f32 = 0.3;
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
     /// A response from a query
-    Response(ShoalResponse<S>),
+    Response {
+        /// The response
+        response: ShoalResponse<S>,
+        /// How long it was waited for and how large it was
+        cost: Cost,
+    },
     /// Query failed with an error
     Error(Errors),
     /// The query's own task panicked, and what it said
@@ -99,13 +106,15 @@ enum Over {
 ///
 /// * `kind` - What the write was
 /// * `table` - The table it was to
-fn outcome(kind: WriteKind, table: &str) -> String {
+pub(crate) fn outcome(kind: WriteKind, table: &str) -> String {
     match kind {
         WriteKind::Insert => format!("inserted one row into {table}"),
         WriteKind::Update => format!("updated one row of {table}"),
         WriteKind::Delete => format!("deleted one row of {table}"),
-        // no other write is sent from the query box
-        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation => format!("the {} was done", kind.name()),
+        // no other write is of one row
+        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation | WriteKind::Script | WriteKind::Import => {
+            format!("the {} was done", kind.name())
+        }
     }
 }
 
@@ -153,8 +162,16 @@ async fn terminal_event_forwarder<S: QuerySupport>(event_tx: AsyncSender<AppEven
 
 /// The main application state, generic over the client type
 pub struct App<S: QuerySupport + Send + Sync> {
-    /// A client to shoal
-    shoal: Arc<Shoal<S>>,
+    /// What statements are sent through and how they are read, which a `SET` changes
+    session: Session<S>,
+    /// The member being connected to for the session to be pinned to, and what it was asked for under
+    pinning: Option<(Uuid, String)>,
+    /// What is known of the connection it sends through
+    link: Link,
+    /// The client that is the connection of
+    linked: Arc<Shoal<S>>,
+    /// What follows it, once something does
+    following: Option<Following>,
     /// A channel to send App events over
     app_tx: AsyncSender<AppEvent<S>>,
     /// A channel to receive App events over
@@ -185,6 +202,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     keymap: Keymap,
     /// Whether the session may write
     access: Access,
+    /// Whether an import skips the rows it cannot read
+    skip_bad_rows: bool,
     /// The lines the log tab shows
     log: LogLines,
     /// The queries run
@@ -195,7 +214,7 @@ pub struct App<S: QuerySupport + Send + Sync> {
     over: Option<Over>,
     /// How images are drawn in the terminal
     images: Images,
-    /// The objects being downloaded or deleted and the files being uploaded, which are no tab's
+    /// The objects being downloaded or deleted, the files being uploaded and the rows being exported, which are no tab's
     pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
@@ -291,8 +310,19 @@ where
     /// * `shoal` - The client to send queries through
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
-        // the log and the history are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _ } = settings;
+        let session = Session::new(shoal, settings.reads);
+        Self::with_session(session, settings)
+    }
+
+    /// Create a new application instance with a user's settings, on a session that was opened already
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - What to send queries through, and how
+    /// * `settings` - The user's other settings
+    pub fn with_session(session: Session<S>, settings: Settings) -> Self {
+        // the log, the history and the session are opened by whoever opens the UI, as these say
+        let Settings { keymap, access, log_level: _, history: _, reads: _, node: _, skip_bad_rows } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -314,8 +344,13 @@ where
             None => TabContent::new(),
         };
         // create our app
+        let linked = session.client().clone();
         Self {
-            shoal,
+            link: Link::of(&linked),
+            linked,
+            following: None,
+            session,
+            pinning: None,
             app_tx,
             app_rx,
             mode: Mode::Normal,
@@ -331,6 +366,7 @@ where
             completion_menu: CompletionMenu::new(),
             keymap,
             access,
+            skip_bad_rows,
             log: LogLines::default(),
             history: History::default(),
             files: Files::default(),
@@ -784,6 +820,11 @@ where
             prompt.type_char(c);
             return;
         }
+        // or of an export
+        if let Some(prompt) = &mut tab.export_prompt {
+            prompt.type_char(c);
+            return;
+        }
         // or the cell being edited, which the query box's focus closes
         match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
             Some(editor) => editor.typed_mut().type_char(c),
@@ -826,6 +867,8 @@ where
         } else if tab.is_some_and(Tab::prompting) {
             // and so does the path of a download
             contexts.push(Context::Download);
+        } else if tab.is_some_and(|tab| tab.export_prompt.is_some()) {
+            contexts.push(Context::Export);
         } else if tab.is_some_and(Tab::uploading_from) {
             contexts.push(Context::Upload);
         } else if tab.is_some_and(Tab::previewing_upload) {
@@ -922,6 +965,33 @@ where
                     browser.prompt = None;
                 }
             }
+            // ask where to export the rows or the bucket shown, then export them
+            Action::Export => {
+                let keys = ExportKeys {
+                    start: self.key_of(Context::Export, Action::StartExport),
+                    close: self.key_of(Context::Export, Action::CloseExport),
+                    replace: self.key_of(Context::Export, Action::ToggleReplace),
+                    format: self.key_of(Context::Export, Action::NextFormat),
+                };
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.ask_export(keys);
+                }
+            }
+            Action::StartExport => {
+                if let Some(export) = self.tabs.get_active_mut().and_then(Tab::take_export) {
+                    self.transfers.export(&self.session, &self.app_tx, export);
+                }
+            }
+            Action::CloseExport => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.export_prompt = None;
+                }
+            }
+            // with nothing over the rows to drop, the exports that ended are what is put away
+            Action::ClearSelection if self.tabs.get_active().is_some_and(Tab::nothing_to_drop) => {
+                self.tabs.act(action);
+                self.transfers.clear_ended();
+            }
             // ask what to upload into the directory shown, then preview its files
             Action::Upload => {
                 let keys = self.upload_keys();
@@ -991,12 +1061,12 @@ where
                     up: self.bucket_key(Action::PreviewUp),
                 };
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.open_entry(&self.shoal, &self.app_tx, keys);
+                    tab.open_entry(self.session.routed(), &self.app_tx, keys);
                 }
             }
             Action::ReadFurther => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.read_further(&self.shoal, &self.app_tx);
+                    tab.read_further(self.session.routed(), &self.app_tx);
                 }
             }
             // preview the staged edits
@@ -1004,7 +1074,7 @@ where
             // the writes previewed over the rows are sent from there, where no query box is
             Action::SendPreviewed if !self.query_focused => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.send_previewed(&self.shoal, &self.app_tx, &self.access);
+                    tab.send_previewed(&self.session, &self.app_tx, &self.access);
                 }
             }
             // fill in a row, or a copy of one, if the session may write
@@ -1021,12 +1091,12 @@ where
             // preview the insert of the row filled in, or the deletes of those selected
             Action::PreviewInsert => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.submit_form(&self.shoal, &self.app_tx, &self.access);
+                    tab.submit_form(&self.session, &self.app_tx, &self.access);
                 }
             }
             Action::DeleteRows => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.delete_rows(&self.shoal, &self.app_tx, &self.access);
+                    tab.delete_rows(&self.session, &self.app_tx, &self.access);
                 }
             }
             // a write or an operation is only sent if one was previewed
@@ -1042,7 +1112,7 @@ where
             }
             // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
             Action::OpenClusterTab => {
-                self.tabs.add_cluster_tab(&self.shoal, &self.app_tx);
+                self.tabs.add_cluster_tab(self.session.routed(), &self.app_tx);
                 self.sync_focused_pane_tab();
                 self.focus_query();
             }
@@ -1091,14 +1161,20 @@ where
         }
     }
 
-    /// Stop what was asked for last: what the active tab is running, or the latest download, upload or delete
+    /// Stop what was asked for last: what the active tab is running, or the latest download, upload, delete or export
     ///
     /// Over a bucket's tree a transfer was asked for after the listing it is from, so it is stopped before that, and an
-    /// object being read before either. No other tab shows the transfers, so what it runs itself is stopped first.
+    /// object being read before either. Over rows it is the same of an export, once the tab waits for nothing: a scan that
+    /// stands until its reader moves on was asked for before it. Any other tab stops what it runs itself first.
     fn cancel(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             let browsing = tab.browser.is_some() && tab.form.is_none() && tab.waiting().is_none();
             if browsing && (tab.stop_preview() || self.transfers.cancel_latest()) {
+                return;
+            }
+            // the panel under the rows says that this stops the latest, and there is one while any export is listed
+            let resting = tab.grid.is_some() && tab.form.is_none() && tab.elapsed().is_none();
+            if resting && self.transfers.exports() && self.transfers.cancel_latest() {
                 return;
             }
             if tab.cancel() {
@@ -1126,7 +1202,7 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_upload(&self.access));
         // nothing is begun that would only be waited for on the way out
         if let Some((upload, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.upload(&self.shoal, &self.app_tx, upload, target);
+            self.transfers.upload(self.session.routed(), &self.app_tx, upload, target);
         }
     }
 
@@ -1140,7 +1216,7 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_delete(&self.access));
         // nothing is begun on the way out, which would only cut it short
         if let Some((picked, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.delete(&self.shoal, &self.app_tx, picked, target);
+            self.transfers.delete(self.session.routed(), &self.app_tx, picked, target);
         }
     }
 
@@ -1164,21 +1240,123 @@ where
         };
         browser.prompt = None;
         browser.act(Action::DropMarks);
-        self.transfers.download(&self.shoal, &self.app_tx, picked, target, replace);
+        self.transfers.download(self.session.routed(), &self.app_tx, picked, target, replace);
     }
 
     /// Submit what the active tab's query box holds
     fn submit(&mut self) {
+        // a `SET` is the app's to do, since every tab's statements are read by it
+        let asked = self.tabs.get_active().filter(|tab| tab.kind != TabKind::Cluster).map(|tab| tab.query.clone());
+        if let Some(query) = asked
+            && let Some(Ok(set)) = Set::parse(&query)
+            && set != Set::Show
+        {
+            self.set(&query, set);
+            self.remember();
+            return;
+        }
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.submit_query(&self.shoal, &self.app_tx, &self.access);
+            tab.submit_query(&self.session, &self.app_tx, &self.access, self.skip_bad_rows);
         }
         self.remember();
+    }
+
+    /// Set how the session's statements are read from now on, or begin to connect to the member it is to be pinned to
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    /// * `set` - What it sets
+    fn set(&mut self, query: &str, set: Set) {
+        // whichever node was named last is the one meant
+        if matches!(set, Set::Node(_)) {
+            self.pinning = None;
+        }
+        let Some(name) = self.session.set(set) else {
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.settle_set(query, Ok(()));
+            }
+            return;
+        };
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        // the session stays as it is until the member is connected to, and what is sent meanwhile goes as it did
+        tab.error = None;
+        let (tab_id, sent, query) = (tab.id, Uuid::new_v4(), query.to_owned());
+        self.pinning = Some((sent, name.clone()));
+        let (session, app_tx) = (self.session.clone(), self.app_tx.clone());
+        let (lost_tx, lost_query) = (self.app_tx.clone(), query.clone());
+        let connecting = async move {
+            let outcome = session.connect(&name).await;
+            let _ = app_tx.send(AppEvent::Pinned { tab_id, sent, query, outcome }).await;
+        };
+        tasks::spawn(connecting, move |said| async move {
+            let _ = lost_tx.send(AppEvent::Pinned { tab_id, sent, query: lost_query, outcome: Err(said) }).await;
+        });
+    }
+
+    /// Pin the session to the member that was connected to, or say why it could not be
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab whose `SET` it was
+    /// * `sent` - What it was asked for under
+    /// * `query` - The statement
+    /// * `outcome` - The member, or why it could not be connected to
+    fn handle_pinned(&mut self, tab_id: Uuid, sent: Uuid, query: &str, outcome: Result<Pinned<S>, String>) {
+        // a node named since is the one meant
+        if self.pinning.as_ref().is_none_or(|(waited, _)| *waited != sent) {
+            return;
+        }
+        self.pinning = None;
+        let came = outcome.map(|pinned| self.session.pin(Some(pinned)));
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.settle_set(query, came);
+        }
+    }
+
+    /// Follow the connection the session sends through, and dial it again whenever it is lost
+    ///
+    /// [`App::drive`] calls this as it begins.
+    pub fn follow_link(&mut self) {
+        self.following = Some(link::follow(&self.linked, &self.app_tx));
+    }
+
+    /// Turn to the connection the session sends through now, where a `SET NODE` has changed which that is
+    fn relink(&mut self) {
+        if Arc::ptr_eq(&self.linked, self.session.client()) {
+            return;
+        }
+        self.linked = self.session.client().clone();
+        self.link = Link::of(&self.linked);
+        // what is still to come of the other is told by what it was followed under
+        if self.following.is_some() {
+            self.follow_link();
+        }
+    }
+
+    /// Take in what became of the connection
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What it was followed under
+    /// * `change` - What did
+    fn handle_link(&mut self, sent: Uuid, change: link::Change) {
+        if self.following.as_ref().is_some_and(|following| following.sent == sent) {
+            self.link.change(change, Instant::now());
+        }
+    }
+
+    /// What the status bar says of how the session is set, if any of it is
+    fn set_said(&self) -> Option<String> {
+        let pinning = self.pinning.as_ref().map(|(_, name)| format!("connecting to {name}"));
+        let said: Vec<String> = self.session.said().into_iter().chain(pinning).collect();
+        (!said.is_empty()).then(|| said.join(", "))
     }
 
     /// Preview the active tab's staged edits, or send those previewed
     fn commit_edits(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.commit_edits(&self.shoal, &self.app_tx, &self.access);
+            tab.commit_edits(&self.session, &self.app_tx, &self.access);
         }
     }
 
@@ -1284,7 +1462,7 @@ where
         let panicked = move |said| async move {
             let _ = lost.send(AppEvent::Figures { read: Err(said) }).await;
         };
-        tasks::spawn(figures::poll(self.shoal.clone(), watching, self.app_tx.clone()), panicked);
+        tasks::spawn(figures::poll(self.session.routed().clone(), watching, self.app_tx.clone()), panicked);
     }
 
     /// Put the schema's sidebar away, keeping its filter, its width and what is unfolded
@@ -1378,6 +1556,7 @@ where
     fn put_away(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.rows_preview = None;
+            tab.export_prompt = None;
             if let Some(browser) = &mut tab.browser {
                 browser.prompt = None;
                 browser.upload_prompt = None;
@@ -1422,15 +1601,22 @@ where
             let writing = tab.writing();
             match result {
                 // a write that worked has no rows, so it is said in words
-                QueryResult::Response(_) if let Some(kind) = writing => tab.show_text(outcome(kind, table)),
+                QueryResult::Response { cost, .. } if let Some(kind) = writing => {
+                    tab.show_text(format!("{} · {}", outcome(kind, table), cost.said()));
+                }
                 // and one that did not is told by what stopped it
                 QueryResult::Error(error) if let Some(kind) = writing => {
                     tab.show_failure(&write_failure(kind, table, &error));
                 }
-                QueryResult::Response(response) => {
+                QueryResult::Response { response, cost } => {
                     // rows go in a grid, and anything else is shown as it reads
                     match response.format_response() {
-                        Some((headers, rows)) => tab.show_rows(table, &headers, rows),
+                        Some((headers, rows)) => {
+                            tab.show_rows(table, &headers, rows);
+                            if let Some(grid) = &mut tab.grid {
+                                grid.cost = Some(cost);
+                            }
+                        }
                         None => tab.show_text(format!("[{table}] {response:?}")),
                     }
                 }
@@ -1496,6 +1682,34 @@ where
         }
     }
 
+    /// Run the file a tab's `SOURCE` names, or preview it where it writes
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the read
+    /// * `read` - The file's statements, or why there are none to run
+    fn handle_script_read(
+        &mut self,
+        tab_id: Uuid,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        read: Result<Sourced, String>,
+    ) {
+        let active = self.tabs.get_active().is_some_and(|tab| tab.id == tab_id);
+        // a file read for a query the tab has since replaced or stopped is not run
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
+            return;
+        };
+        let previewed = tab.settle_source(read, &self.session, &self.app_tx, &self.access);
+        // it is sent from the query box, where one opened from elsewhere may not be
+        if previewed && active && !self.query_focused && self.over.is_none() && !self.sidebar_focused {
+            self.focus_query();
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.completion.close();
+            }
+        }
+    }
+
     /// Count pages of a tab's scan that handed out no row
     ///
     /// # Arguments
@@ -1542,12 +1756,14 @@ where
     /// * `tab_id` - The tab
     /// * `alive` - The flag of the listing the objects are of
     /// * `objects` - The objects, or the refusal that ended the listing
+    /// * `read` - What the pages they came in were
     /// * `state` - How far the listing has got
     pub fn handle_bucket_page(
         &mut self,
         tab_id: Uuid,
         alive: &Arc<std::sync::atomic::AtomicBool>,
         objects: Result<Vec<ListedObject>, String>,
+        read: ScanRead,
         state: ListingState,
     ) {
         // the key that reads on is whatever the user has it bound to
@@ -1556,6 +1772,7 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
         };
+        tab.scan.take(read);
         tab.show_bucket_page(objects, state);
         if let Some(browser) = &mut tab.browser {
             browser.reads_on = reads_on;
@@ -1589,7 +1806,7 @@ where
             && !tab.cluster.reading
         {
             tab.cluster.reading = true;
-            let shoal = self.shoal.clone();
+            let shoal = self.session.routed().clone();
             // what posts the record, or a panic reading it
             let app_tx = self.app_tx.clone();
             let post = move |record| async move {
@@ -1766,12 +1983,14 @@ where
         self.error_bar
             .render(frame, chunks[2], self.tabs.get_active());
         // what is selected comes to is said beside the mode, in the room the transfers leave
-        // the active tab's latency level, said beside the mode (F173)
+        // the active tab's latency level, said beside the mode (F173), and how the session is set
         let latency = self.tabs.get_active().and_then(|tab| tab.latency);
-        let room = self.status_bar.room(chunks[4].width, mode, latency, transfers.as_deref());
+        let set = self.set_said();
+        let room = self.status_bar.room(chunks[4].width, mode, latency, set.as_deref(), transfers.as_deref());
+        let room = room.saturating_sub(StatusBar::kept_for(&self.link));
         let active = self.tabs.active;
         let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
-        self.status_bar.render(frame, chunks[4], mode, latency, summary, transfers);
+        self.status_bar.render(frame, chunks[4], mode, latency, set, summary, transfers, &self.link);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
@@ -1802,20 +2021,29 @@ where
                 Some(PaneKind::Content(tab_id)) => {
                     let tab_id = *tab_id;
                     let mut area = snap.rect;
-                    // the transfers are under a bucket's tree, whichever tree they are from
-                    let browsing = |tab: &Tab<S>| tab.id == tab_id && tab.browser.is_some();
-                    if self.tabs.tabs.iter().any(browsing) {
+                    // the transfers are under a bucket's tree, whichever tree they are from, and under rows while one is an export
+                    let exports = self.transfers.exports();
+                    let shows = |tab: &Tab<S>| tab.browser.is_some() || (exports && tab.grid.is_some());
+                    let under = self.tabs.tabs.iter().find(|tab| tab.id == tab_id && shows(tab));
+                    if let Some(over_rows) = under.map(|tab| tab.grid.is_some()) {
                         let height = self.transfers.height(area);
                         let [tree, under] =
                             Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
                         if height > 0 {
                             let cancel = self.key_of(Context::Normal, Action::Cancel);
-                            let clear = self.bucket_key(Action::ClosePreview);
+                            let clear = match over_rows {
+                                true => self.key_of(Context::Grid, Action::ClearSelection),
+                                false => self.bucket_key(Action::ClosePreview),
+                            };
                             self.transfers.draw(frame, under, cancel.as_deref(), clear.as_deref());
                         }
                         area = tree;
                     }
-                    let tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
+                    let mut tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
+                    // looked up anew each frame, so a lead that moves is seen to
+                    if let Some(tab) = &mut tab {
+                        tab.find_route(&self.session);
+                    }
                     self.content_component.render(frame, area, tab);
                 }
                 Some(PaneKind::Sidebar) => {
@@ -1941,6 +2169,7 @@ where
     ///
     /// * `terminal` - The terminal to draw on
     pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        self.follow_link();
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
         self.draw_images();
@@ -1989,13 +2218,16 @@ where
                 tab_id,
                 alive,
                 objects,
+                read,
                 state,
-            } => self.handle_bucket_page(tab_id, &alive, objects, state),
+            } => self.handle_bucket_page(tab_id, &alive, objects, read, state),
             AppEvent::Previewed { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    tab.settle_preview(sent, outcome, &self.shoal, &self.app_tx);
+                    tab.settle_preview(sent, outcome, self.session.routed(), &self.app_tx);
                 }
             }
+            AppEvent::Pinned { tab_id, sent, query, outcome } => self.handle_pinned(tab_id, sent, &query, outcome),
+            AppEvent::Link { sent, change } => self.handle_link(sent, change),
             AppEvent::Drawn { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_drawn(sent, outcome);
@@ -2004,6 +2236,12 @@ where
             AppEvent::Gathered { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_gathered(&self.access, sent, outcome);
+                }
+            }
+            AppEvent::ScriptRead { tab_id, alive, read } => self.handle_script_read(tab_id, &alive, read),
+            AppEvent::ScriptEnded { tab_id, alive, ended } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(&alive)) {
+                    tab.end_script(ended);
                 }
             }
             AppEvent::SavedRead { sent, read } => self.handle_saved_read(sent, read),
@@ -2035,8 +2273,13 @@ where
         if std::mem::take(&mut self.editing) {
             self.hand_over(terminal).await?;
         }
+        // a `SET NODE` may have been among it
+        self.relink();
         // what an answer ended is kept
         self.remember();
+        // a script's text is taken once a frame, however much of it there is
+        let height = usize::from(self.tabs.viewport_height);
+        self.tabs.tabs.iter_mut().for_each(|tab| tab.follow_script(height));
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();
         // and what was waited for on the way out may be over
@@ -2057,14 +2300,15 @@ where
         }
     }
 
-    /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the log is on
-    /// screen, whose lines come with none, or an image is, which the terminal may paint only once more is written
+    /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the
+    /// connection is lost or came back, whose time does too, the log is on screen, whose lines come with none, or an image is, which
+    /// the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
         let transferring = self.transfers.running() > 0;
-        let moving = unpainted || transferring || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
         if self.ticking || !moving {
             return;
         }

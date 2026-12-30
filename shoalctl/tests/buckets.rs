@@ -16,7 +16,7 @@ use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::shared::protocol::{self};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
-use shoalctl::components::{Browser, Chosen, Grid, ListingState, SortBy};
+use shoalctl::components::{Browser, Chosen, Grid, ListingState, ScanRead, SortBy};
 use shoalctl::keymap::{Keymap, KeysConfig, Preset};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,7 @@ fn object(path: &str, size: u64, modified_ms: u64) -> ListedObject {
 /// * `state` - How far the listing has got
 fn post(app: &mut App<BucketDbClient>, objects: Vec<ListedObject>, state: ListingState) {
     let (id, alive) = (app.tabs.tabs[0].id, app.tabs.tabs[0].scan.alive.clone());
-    app.handle_bucket_page(id, &alive, Ok(objects), state);
+    app.handle_bucket_page(id, &alive, Ok(objects), ScanRead::default(), state);
 }
 
 /// A UI browsing a bucket of these objects, its listing ended
@@ -413,7 +413,7 @@ async fn a_whole_listing_is_a_tree_and_a_limited_one_rows() {
     // and what the listing before it still had to say is dropped, as is a listing's that is no tab's
     let id = app.tabs.tabs[0].id;
     for stray in [alive, Arc::new(AtomicBool::new(true))] {
-        app.handle_bucket_page(id, &stray, Ok(vec![object("a/2", 1, 1)]), ListingState::Done);
+        app.handle_bucket_page(id, &stray, Ok(vec![object("a/2", 1, 1)]), ScanRead::default(), ListingState::Done);
         assert!(app.tabs.tabs[0].browser.is_none());
     }
 }
@@ -434,7 +434,7 @@ async fn a_listing_cut_short_says_so() {
     run(&mut app, "LIST Posters");
     post(&mut app, vec![object("b/1", 1, 1)], ListingState::Reading);
     let (id, alive) = (app.tabs.tabs[0].id, app.tabs.tabs[0].scan.alive.clone());
-    app.handle_bucket_page(id, &alive, Err("Forbidden".to_owned()), ListingState::Stopped);
+    app.handle_bucket_page(id, &alive, Err("Forbidden".to_owned()), ScanRead::default(), ListingState::Stopped);
     assert!(app.tabs.tabs[0].error.is_some());
     assert_eq!(names(&mut app), ["b/"]);
     assert_eq!(tree(&app).state, ListingState::Stopped);

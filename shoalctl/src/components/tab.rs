@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::client::scans::{PageFacts, Scan};
+use shoal::client::scans::{PageFacts, Scan, ScanBuilder};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::aggregates::Partial;
 use shoal::shared::groups::{GroupKey, Groups};
@@ -20,14 +20,14 @@ use shoal::shared::levels::LatencyLevel;
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
-use shoal::shared::queries::AggregateColumn;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::AbortHandle;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
@@ -35,11 +35,15 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::components::sidebar::Opened;
+use crate::exports::{Export, Field, Source};
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
+use crate::imports::Import;
 use crate::keymap::Action;
 use crate::log::LogLines;
+use crate::script::{self, Halt, Script, Shown, Transcript};
+use crate::session::{Session, Set};
 use crate::tasks;
 use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
@@ -53,6 +57,7 @@ mod download;
 mod drill;
 mod edits;
 mod error;
+mod export;
 mod form;
 mod grid;
 mod histogram;
@@ -63,6 +68,7 @@ mod preview;
 mod progress;
 mod query_bar;
 mod round;
+mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
@@ -84,13 +90,16 @@ pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use drill::Drill;
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
+pub use export::{ExportKeys, ExportPrompt};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
-pub use progress::{PageRead, Progress};
+pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
+use route::Routed;
+use statement::explains;
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
@@ -100,7 +109,10 @@ pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
 pub(crate) use browser::{counted, cut_start};
+pub(crate) use grid::{drawn_chars, pad, read_value};
 pub(crate) use preview::refusal;
+pub(crate) use progress::{count, grouped};
+pub(crate) use route::explained;
 pub(crate) use running::{spinner, time as time_taken};
 pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
@@ -169,6 +181,8 @@ pub struct ScanView {
     following: bool,
     /// Whether it is an aggregate's, which reads on to its end without being asked for more
     totals: bool,
+    /// What asks a script to stop. Its task is never dropped, since that would lose what became of a write it sent
+    halts: Option<Arc<watch::Sender<bool>>>,
 }
 
 /// What a scan's task read since it last said so
@@ -253,6 +267,10 @@ impl ScanView {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        // a script ends once the write it is at is answered, if it is at one
+        if let Some(halts) = self.halts.take() {
+            halts.send_replace(true);
+        }
     }
 
     /// Ask the scan for the page after those shown, once however often it is asked for
@@ -293,42 +311,43 @@ impl ScanView {
         !self.done && self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
-
-/// A scan about to start, asked at a latency level if one was named (F173)
-///
-/// # Arguments
-///
-/// * `builder` - The scan
-/// * `latency` - The level, if any
-fn leveled<S: QuerySupport, T>(
-    builder: shoal::client::scans::ScanBuilder<'_, S, T>,
-    latency: Option<LatencyLevel>,
-) -> shoal::client::scans::ScanBuilder<'_, S, T> {
-    // a level named, or the builder as it was
-    match latency {
-        Some(level) => builder.latency(level),
-        None => builder,
-    }
-}
-
 /// How long a scan's task waits between looks at whether its view wants another page
 const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How long pages that hand out no row are gathered for between two posts of how far their scan has got
 const PROGRESS_POST: Duration = Duration::from_millis(100);
 
+/// How the nodes a scan's pages came from are said, each looked up once
+#[derive(Default)]
+struct Names(HashMap<NodeId, String>);
+
+impl Names {
+    /// How the node a page came from is said
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client, which holds the topology
+    /// * `node` - The node, or none for a standalone one, whose pages name none
+    fn of<S: QuerySupport>(&mut self, shoal: &Shoal<S>, node: Option<NodeId>) -> String {
+        match node {
+            None => "this node".to_owned(),
+            Some(node) => self.0.entry(node).or_insert_with(|| address_of(shoal, node)).clone(),
+        }
+    }
+}
+
 /// What a tab's scan is sent to its app through, a page at a time
 struct Pager<S: QuerySupport> {
-    /// The client it reads through, which knows its nodes' addresses
-    shoal: Arc<Shoal<S>>,
+    /// What it reads through and how, whose client knows its nodes' addresses
+    session: Session<S>,
     /// The tab the pages are shown in
     tab_id: Uuid,
     /// The tab's view of the scan: whether it is still wanted, and how many pages are
     view: ScanView,
     /// Where the pages go
     app_tx: AsyncSender<AppEvent<S>>,
-    /// The address of each node a page came from
-    nodes: HashMap<NodeId, String>,
+    /// How each node a page came from is said
+    nodes: Names,
     /// What was read and not sent yet
     read: ScanRead,
     /// When any of it last was
@@ -342,13 +361,13 @@ impl<S: QuerySupport> Pager<S> {
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client it reads through
+    /// * `session` - What it reads through, and how
     /// * `tab_id` - The tab
     /// * `view` - The tab's view of the scan
     /// * `app_tx` - Where the pages go
-    fn new(shoal: Arc<Shoal<S>>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
-        let (nodes, read, posted) = (HashMap::new(), ScanRead::default(), Instant::now());
-        Pager { shoal, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
+    fn new(session: Session<S>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
+        let (nodes, read, posted) = (Names::default(), ScanRead::default(), Instant::now());
+        Pager { session, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
     }
 
     /// Count a page its scan read
@@ -358,11 +377,7 @@ impl<S: QuerySupport> Pager<S> {
     /// * `rows` - The rows it handed the scan
     /// * `facts` - What it was
     fn count(&mut self, rows: u64, facts: &PageFacts) {
-        let node = match facts.node {
-            // a standalone node's pages name none
-            None => "this node".to_owned(),
-            Some(node) => self.nodes.entry(node).or_insert_with(|| address_of(&self.shoal, node)).clone(),
-        };
+        let node = self.nodes.of(self.session.routed(), facts.node);
         self.read.pages.push(PageRead::of(node, rows, facts));
     }
 
@@ -481,28 +496,43 @@ fn address_of<S: QuerySupport>(shoal: &Shoal<S>, node: NodeId) -> String {
     members.into_iter().find(|member| member.node == node).map_or_else(|| node.to_string(), |member| member.client)
 }
 
+/// Start a scan, unless the session refused to make it
+///
+/// # Arguments
+///
+/// * `made` - The scan, or why it was refused
+///
+/// # Errors
+///
+/// Why the session refused it, or why it could not start.
+async fn started<S, T>(made: Result<ScanBuilder<'_, S, T>, Errors>) -> Result<Scan<'_, S, T>, Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    made?.start().await
+}
+
 /// Run a tab's scan: a page, then another each time the view asks, until it ends or is stopped
 ///
 /// # Arguments
 ///
 /// * `pager` - What sends its pages to the tab
 /// * `scan` - The scan, as SHQL parsed it
-/// * `latency` - The latency level its pages ask for, if any (F173)
-async fn run_scan<S>(mut pager: Pager<S>, scan: shoal::shared::queries::ShqlScan, latency: Option<LatencyLevel>)
+async fn run_scan<S>(mut pager: Pager<S>, scan: shoal::shared::queries::ShqlScan)
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
+    let session = pager.session.clone();
     // an aggregate is folded here and drawn as one row of its total so far (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
         // one by group, or of a count that is not of rows, folds groups and is drawn a row a group (F191)
         let folded = if aggregate.group.is_some() {
-            match leveled(shoal.groups_shql(scan), latency).start().await {
+            match started(session.scan(|shoal| shoal.groups_shql(scan))).await {
                 Ok(running) => run_groups(&mut pager, &aggregate, running).await,
                 Err(error) => Err(error),
             }
         } else {
-            match leveled(shoal.aggregate_shql(scan), latency).start().await {
+            match started(session.scan(|shoal| shoal.aggregate_shql(scan))).await {
                 Ok(running) => run_total(&mut pager, &aggregate, running).await,
                 Err(error) => Err(error),
             }
@@ -512,7 +542,7 @@ where
         }
         return;
     }
-    match leveled(shoal.scan_shql(scan), latency).start().await {
+    match started(session.scan(|shoal| shoal.scan_shql(scan))).await {
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
@@ -574,7 +604,7 @@ const FOLD_PER_DRAW: u32 = 4;
 /// # Arguments
 ///
 /// * `key` - The group's value
-fn written_key(key: &GroupKey) -> String {
+pub(crate) fn written_key(key: &GroupKey) -> String {
     match key {
         GroupKey::Null => "None".to_owned(),
         GroupKey::Text(text) => format!("{text:?}"),
@@ -665,13 +695,12 @@ where
 ///
 /// * `pager` - What sends its pages to the tab
 /// * `list` - The listing, as SHQL parsed it
-/// * `latency` - The latency level its pages ask for, if any (F173)
-async fn run_list<S>(mut pager: Pager<S>, list: shoal::shared::queries::ShqlList, latency: Option<LatencyLevel>)
+async fn run_list<S>(mut pager: Pager<S>, list: shoal::shared::queries::ShqlList)
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
-    match leveled(shoal.list_shql(list), latency).start().await {
+    let session = pager.session.clone();
+    match started(session.scan(|shoal| shoal.list_shql(list))).await {
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
@@ -688,14 +717,14 @@ const BROWSE_POST: Duration = Duration::from_millis(100);
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to list through
+/// * `session` - What to list through, and how
 /// * `tab_id` - The tab whose tree the objects go in
 /// * `bucket` - The bucket
 /// * `pause` - How many objects to read before each wait
 /// * `view` - The tab's view of it: whether it is still wanted, and how many posts are
 /// * `app_tx` - Where the objects go
 async fn run_browse<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     tab_id: Uuid,
     bucket: BucketId,
     pause: u64,
@@ -705,34 +734,36 @@ async fn run_browse<S>(
     S: QuerySupport + Send + Sync + 'static,
 {
     // what was read sent to the app, false once nobody takes it
-    let send = |objects: Result<Vec<ListedObject>, String>, state: ListingState| {
+    let send = |objects: Result<Vec<ListedObject>, String>, read: ScanRead, state: ListingState| {
         let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
-        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, state }).await.is_ok() }
+        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, read, state }).await.is_ok() }
     };
-    let mut running = match shoal.objects(bucket).list().start().await {
+    let mut running = match started(session.scan(|shoal| shoal.listing(bucket))).await {
         Ok(running) => running,
         Err(error) => {
-            send(Err(format!("{error:?}")), ListingState::Stopped).await;
+            send(Err(format!("{error:?}")), ScanRead::default(), ListingState::Stopped).await;
             return;
         }
     };
     let mut gathered = Vec::new();
+    let (mut read, mut nodes) = (ScanRead::default(), Names::default());
     let (mut served, mut unpaused) = (0u64, 0u64);
     let mut posted: Option<Instant> = None;
     loop {
-        match running.next_page().await {
+        match running.next_page_with_facts().await {
             None => {
-                send(Ok(gathered), ListingState::Done).await;
+                send(Ok(gathered), read, ListingState::Done).await;
                 return;
             }
             Some(Err(error)) => {
                 // what was read before the refusal is shown under it, and nothing read leaves up what was shown before
-                if gathered.is_empty() || send(Ok(gathered), ListingState::Reading).await {
-                    send(Err(format!("{error:?}")), ListingState::Stopped).await;
+                if gathered.is_empty() || send(Ok(gathered), std::mem::take(&mut read), ListingState::Reading).await {
+                    send(Err(format!("{error:?}")), read, ListingState::Stopped).await;
                 }
                 return;
             }
-            Some(Ok(objects)) => {
+            Some(Ok((objects, facts))) => {
+                read.pages.push(PageRead::of(nodes.of(session.routed(), facts.node), objects.len() as u64, &facts));
                 unpaused += objects.len() as u64;
                 gathered.extend(objects);
             }
@@ -744,7 +775,7 @@ async fn run_browse<S>(
             continue;
         }
         let state = if paused { ListingState::Paused } else { ListingState::Reading };
-        if !send(Ok(std::mem::take(&mut gathered)), state).await {
+        if !send(Ok(std::mem::take(&mut gathered)), std::mem::take(&mut read), state).await {
             return;
         }
         served += 1;
@@ -769,19 +800,20 @@ const ORDERED_VIEW_PAGE: usize = 200;
 ///
 /// * `pager` - What sends its pages to the tab
 /// * `query` - The statement, bound again on this task
-/// * `latency` - The latency level its pages ask for: the statement's own or the tab's, if any (F173)
-async fn run_ordered<S>(mut pager: Pager<S>, query: String, latency: Option<LatencyLevel>)
+async fn run_ordered<S>(mut pager: Pager<S>, query: String)
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
-    let started = match shoal.ordered_text(&query) {
-        Ok((ordered, _)) => match latency {
-            Some(level) => ordered.latency(level).start().await,
-            None => ordered.start().await,
-        },
+    let session = pager.session.clone();
+    // the level a statement named before itself is its session's already, so only the statement after it is bound (F173)
+    let statement = parser::latency_prefix(&query).map_or(query.as_str(), |(_, rest)| rest);
+    let bound = S::parse_ordered(statement).map_err(|error| Errors::Config(error.to_string()));
+    let started = match bound.and_then(|ordered| session.ordered(|shoal| shoal.ordered_shql(ordered))) {
+        Ok(ordered) => ordered.start().await,
         Err(error) => Err(error),
     };
+    // a page of the view is as large as the pages it is merged from, where that was said
+    let most = session.reads.page.map_or(ORDERED_VIEW_PAGE, |rows| rows as usize);
     let mut running = match started {
         Ok(running) => running,
         Err(error) => {
@@ -793,7 +825,7 @@ where
     running.keep_page_facts();
     let mut served = 0u64;
     while pager.wanted(served).await {
-        let page = running.next_page(ORDERED_VIEW_PAGE).await;
+        let page = running.next_page(most).await;
         for read in running.take_page_facts() {
             pager.count(read.rows, &read.facts);
         }
@@ -942,7 +974,7 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send through
 /// * `kind` - What the write is
 /// * `table` - The name of the row's table
 /// * `write` - The write, bound
@@ -950,7 +982,7 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
 /// # Errors
 ///
 /// Why it did not land, or is not known to have.
-async fn send_write<S>(shoal: &Shoal<S>, kind: WriteKind, table: &str, write: S::QueryKinds) -> Result<SendOptions, String>
+async fn send_write<S>(session: &Session<S>, kind: WriteKind, table: &str, write: S::QueryKinds) -> Result<SendOptions, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -969,7 +1001,7 @@ where
         >,
 {
     // a refusal is told as a typed write's is
-    let response = shoal.send_one(write).await.map_err(|error| write_failure(kind, table, &error))?;
+    let response = session.write(write).await.map_err(|error| write_failure(kind, table, &error))?;
     let options = SendOptions::new().read(ReadLevel::One);
     Ok(match response.session_token() {
         Some(token) => options.token(token),
@@ -981,13 +1013,13 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send through
 /// * `kind` - What the write is
 /// * `table` - The name of the row's table
 /// * `key` - The row's whole key
 /// * `write` - The write, bound
 async fn write_and_read<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     kind: WriteKind,
     table: String,
     key: Vec<WriteField>,
@@ -1010,7 +1042,7 @@ where
             rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
         >,
 {
-    let options = match send_write(&shoal, kind, &table, write).await {
+    let options = match send_write(&session, kind, &table, write).await {
         Ok(options) => options,
         Err(why) => return EditOutcome::Failed(why),
     };
@@ -1019,7 +1051,7 @@ where
         Ok(query) => query,
         Err(error) => return EditOutcome::Unread(error.to_string()),
     };
-    match shoal.send_one_with(query, &options).await {
+    match session.client().send_one_with(query, &options).await {
         Ok(response) => match response.format_response() {
             Some((headers, mut rows)) if !rows.is_empty() => EditOutcome::Read {
                 headers: headers.into_iter().map(str::to_owned).collect(),
@@ -1070,6 +1102,10 @@ where
     }
 }
 
+/// How long an answer's rows are exported as they are shown, after which its statement is run again for them, as decided with
+/// the user (2026-12-23)
+pub const FRESH: Duration = Duration::from_secs(10 * 60);
+
 /// What a scan's or a listing's first page will be shown in, once it comes
 #[derive(Debug, Clone)]
 enum Opening {
@@ -1097,6 +1133,28 @@ struct Recalled {
     id: Uuid,
     /// What the box held before the first was recalled
     draft: String,
+}
+
+/// A file of statements that was read for a `SOURCE`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sourced {
+    /// The `SOURCE` it was read for, as the query box held it
+    pub query: String,
+    /// The file, as it is named in the script's failures
+    pub name: String,
+    /// Its statements as they were read, which are what is run whatever becomes of the file
+    pub script: Arc<Script>,
+}
+
+/// The script a tab ran last, while what came of it is shown
+#[derive(Debug, Clone)]
+struct Ran {
+    /// The file it was read from
+    name: String,
+    /// What came of it so far
+    transcript: Transcript,
+    /// Whether it is running
+    running: bool,
 }
 
 /// A single tab in the application
@@ -1131,6 +1189,10 @@ pub struct Tab<S: QuerySupport> {
     /// The write previewed last, sent by a second `Enter` and forgotten by `Esc` or any edit
     /// ([F188](../../../docs/src/features/shql-writes.md))
     pub preview: Option<ParsedWrite>,
+    /// The file of statements previewed last, one of which writes, sent and forgotten as a write is
+    pub script_preview: Option<Sourced>,
+    /// The script whose transcript `content` is, if it is one's
+    ran_script: Option<Ran>,
     /// The row being filled in to be inserted, drawn over the rows, if one is
     pub form: Option<Form>,
     /// The writes of its rows previewed last, sent by a second `Enter` and forgotten by `Esc`: the updates its staged
@@ -1144,6 +1206,10 @@ pub struct Tab<S: QuerySupport> {
     run: Option<Run>,
     /// What happened to this tab's queries that the history has yet to be told
     ran: Vec<history::Event>,
+    /// The query of the box that was run last, which the rows shown next answer
+    asked: Option<String>,
+    /// The path the rows or the bucket shown are exported to, while it is being typed
+    pub export_prompt: Option<ExportPrompt>,
     /// The query of the history that the box holds, until it is edited
     recalled: Option<Recalled>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
@@ -1182,12 +1248,13 @@ impl<S: QuerySupport> Tab<S> {
         self.count_run(rows.len() as u64);
         self.end_run(How::Done);
         // the table's fields say which columns are a row's key
-        let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
+        let mut grid = Grid::of_rows::<S, _>(table, headers);
         grid.push(rows);
         // the rows after these are read as many at a time
         grid.limit = self.scan.limit;
         self.put_up(grid);
         self.browser = None;
+        self.ran_script = None;
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
@@ -1204,7 +1271,12 @@ impl<S: QuerySupport> Tab<S> {
     /// * `grid` - The grid
     fn put_up(&mut self, mut grid: Grid) {
         grid.show_as(self.rows_as);
+        // what they answer is what is run again to export them
+        grid.statement.clone_from(&self.asked);
+        grid.answered = Instant::now();
         self.grid = Some(grid);
+        // a path half typed was for the rows before
+        self.export_prompt = None;
     }
 
     /// Show rows some way here, or as cells alone where they are shown that way already
@@ -1232,8 +1304,26 @@ impl<S: QuerySupport> Tab<S> {
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         // a preview or a row being filled in is over both
-        let covered = self.preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
+        let covered =
+            self.preview.is_some() || self.script_preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
         self.grid.as_ref().filter(|_| !covered)?.detail_area()
+    }
+
+    /// Look up where the row under the cursor is held, for the pane that says so, while it is shown
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The session a query of the row would be sent through
+    pub(crate) fn find_route(&mut self, session: &Session<S>) {
+        let Some(grid) = self.grid.as_mut().filter(|grid| grid.rows_as == RowsAs::Route) else { return };
+        let (number, _) = grid.cursor();
+        grid.route.routed = match grid.rows.is_empty() {
+            true => None,
+            false => Some(drill::partition_of::<S>(grid, number).and_then(|statement| {
+                let query = S::parse(&statement).map_err(|error| format!("SHQL refuses {statement}: {}", error.message))?;
+                Ok(Routed::of(session, statement, &query))
+            })),
+        };
     }
 
     /// Show text in place of whatever this tab showed
@@ -1244,12 +1334,14 @@ impl<S: QuerySupport> Tab<S> {
     pub fn show_text(&mut self, text: String) {
         self.end_run(How::Done);
         self.grid = None;
+        self.export_prompt = None;
         self.browser = None;
         self.opening = None;
         self.waiting = false;
         self.writing = None;
         self.cancelled = None;
         self.scan = ScanView::default();
+        self.ran_script = None;
         self.content = text;
         self.scroll_y = 0;
         self.scroll_x = 0;
@@ -1263,26 +1355,11 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `scan` - The scan, as SHQL bound it
     pub fn open_scan(&mut self, scan: &shoal::shared::queries::ShqlScan) {
-        // an aggregate's columns are its statement's, a scan's of rows its table's fields
-        let grid = match &scan.aggregate {
-            // by group its rows are its groups', their value first
-            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
-                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
-                // what the groups' values are goes by the type of the field they are of
-                let field = aggregate.headings.first();
-                let info = S::table_columns(scan.table_name)
-                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
-                Grid::of_groups(&aggregate.headings).counted(counts, info.as_ref())
-            }
-            Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
-            None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
-                .named(scan.table_name)
-                .described(S::table_columns(scan.table_name)),
-        };
+        let grid = Grid::of_scan::<S>(scan);
         self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
         self.scan.totals = scan.aggregate.is_some();
         // it reads every tablet, so what is left of it can be told
-        self.scan.progress = if self.scan.totals { Progress::of_a_total() } else { Progress::of_every_tablet() };
+        self.scan.progress = Progress::of_every_tablet();
     }
 
     /// Start showing a listing of a bucket ([F160](../../../docs/src/features/shql-list.md))
@@ -1303,6 +1380,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_bucket(&mut self, list: &shoal::shared::queries::ShqlList) {
         self.wait(format!("listing {}...", list.bucket_name));
         self.opening = Some(Opening::Bucket(Browser::new(list.bucket, list.bucket_name)));
+        self.scan.progress = Progress::of_objects();
     }
 
     /// Add what was read of a bucket to its tree, or show the refusal that ended its listing over the tree so far
@@ -1323,6 +1401,7 @@ impl<S: QuerySupport> Tab<S> {
         if let Some(Opening::Bucket(opened)) = self.opening.take() {
             self.browser = Some(opened);
             self.grid = None;
+            self.export_prompt = None;
         }
         self.waiting = false;
         self.scan.pages += 1;
@@ -1331,6 +1410,7 @@ impl<S: QuerySupport> Tab<S> {
         if state != ListingState::Reading {
             self.answered();
         }
+        self.scan.progress.rows += objects.len() as u64;
         self.count_run(objects.len() as u64);
         if state == ListingState::Done {
             self.end_run(How::Done);
@@ -1512,9 +1592,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `ordered` - The scan, as SHQL bound it
     pub fn open_ordered(&mut self, ordered: &shoal::shared::queries::ShqlOrdered) {
-        let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name))
-            .named(ordered.table_name)
-            .described(S::table_columns(ordered.table_name));
+        let grid = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers);
         self.open(grid, format!("reading {} in order...", ordered.table_name), ordered.limit);
     }
 
@@ -1543,6 +1621,7 @@ impl<S: QuerySupport> Tab<S> {
         self.scan = ScanView::started();
         self.waiting = true;
         self.cancelled = None;
+        self.ran_script = None;
         self.content = waiting;
         self.error = None;
         self.scroll_y = 0;
@@ -1553,6 +1632,7 @@ impl<S: QuerySupport> Tab<S> {
     fn begin_run(&mut self) {
         let id = Uuid::new_v4();
         let query = self.query.trim().to_owned();
+        self.asked = Some(query.clone());
         self.ran.push(history::Event::Started { id, at: history::now(), query });
         self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
         // one that was recalled is the newest now, so the one before it is looked for from there
@@ -1579,6 +1659,25 @@ impl<S: QuerySupport> Tab<S> {
         {
             run.waited += since.elapsed();
         }
+    }
+
+    /// Take in a `SET` the app did for what the box holds, leaving whatever this tab shows and runs as it is
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    /// * `came` - What came of it: nothing, or why it could not be done
+    pub(crate) fn settle_set(&mut self, query: &str, came: Result<(), String>) {
+        let how = match &came {
+            Ok(()) => How::Done,
+            Err(why) => How::Failed(why.lines().next().unwrap_or_default().to_owned()),
+        };
+        // it is a query of its own to the history, whatever this tab is running
+        let id = Uuid::new_v4();
+        self.ran.push(history::Event::Started { id, at: history::now(), query: query.trim().to_owned() });
+        self.ran.push(history::Event::Ended { id, ended: Ended { how, rows: None, ms: 0 } });
+        self.error = came.err().map(QueryError::plain);
+        self.completion.close();
     }
 
     /// Tell the history how the query running ended, if one of the box's is and it was not told already
@@ -1619,6 +1718,7 @@ impl<S: QuerySupport> Tab<S> {
     fn clear_error(&mut self) {
         self.error = None;
         self.preview = None;
+        self.script_preview = None;
         self.recalled = None;
     }
 
@@ -1731,18 +1831,32 @@ impl<S: QuerySupport> Tab<S> {
         }
         // how long it was waited for, which a scan waiting for its reader was not
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
+        let script = self.ran_script.as_ref().filter(|ran| ran.running);
         let what = match self.waiting {
             true => self.content.trim_end_matches('.').to_owned(),
+            false if let Some(ran) = script => ran.name.clone(),
             false if self.browser.is_some() => "the listing".to_owned(),
             false => "the scan".to_owned(),
         };
         let said = match self.writing {
+            // no later statement is sent, and the one it was at may be a write
+            Some(WriteKind::Script) => {
+                format!("{what} was cancelled{after}: the statement it was at may still be applied, and none after it is sent")
+            }
+            // its end is said under this once those are answered
+            Some(WriteKind::Import) => {
+                format!("{what} was cancelled{after}: the rows already sent are waited for, and none after them is sent")
+            }
             Some(kind) => format!("stopped waiting{after}: the {} may still be applied", kind.name()),
             None => format!("{what} was cancelled{after}"),
         };
         self.halt();
-        // a tab with no rows says it where they would be
-        if self.grid.is_none() && self.browser.is_none() {
+        // what a script came to is left up, with this under it
+        if let Some(ran) = &mut self.ran_script {
+            ran.running = false;
+            ran.transcript.add(&said);
+        } else if self.grid.is_none() && self.browser.is_none() {
+            // a tab with no rows says it where they would be
             self.content.clone_from(&said);
         }
         self.cancelled = Some(said);
@@ -1958,6 +2072,85 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Whether the rows shown are the whole of an answer that came lately, and so are exported as they are
+    fn fresh(&self) -> bool {
+        let Some(grid) = &self.grid else { return false };
+        // a scan's rows are only those its grid still has, and a total is whole only once it is of the whole table
+        let whole = match self.paging() {
+            Paging::Whole => true,
+            Paging::Ended(End::Done) => grid.is_total(),
+            _ => false,
+        };
+        whole && grid.answered.elapsed() <= FRESH
+    }
+
+    /// Ask where the rows shown go, or the listing of the bucket shown, if there is either
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys the prompt names
+    pub fn ask_export(&mut self, keys: ExportKeys) {
+        if let Some(browser) = &self.browser {
+            let from = "the whole bucket is listed again, whichever directory is shown".to_owned();
+            self.export_prompt = Some(ExportPrompt::new(Some(browser.name()), from, keys));
+            return;
+        }
+        let Some(grid) = &self.grid else { return };
+        let mut from = match (self.fresh(), &grid.statement) {
+            (true, _) => "the rows shown are written".to_owned(),
+            (false, Some(statement)) => {
+                // a query of several lines is said in one
+                format!("run again to its end: {}", statement.split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+            (false, None) => "what these rows answered is not known, so they cannot be read again".to_owned(),
+        };
+        if !grid.edits.is_empty() {
+            from = format!("the edits staged are left out; {from}");
+        }
+        self.export_prompt = Some(ExportPrompt::new(grid.table.as_deref(), from, keys));
+    }
+
+    /// Take the export whose path was typed, or nothing where it cannot be started, which is said
+    pub(crate) fn take_export(&mut self) -> Option<Export<S>> {
+        let (path, format, replace) = self.export_prompt.as_mut()?.target()?;
+        match self.export_source() {
+            Ok((source, fields)) => {
+                self.export_prompt = None;
+                Some(Export { source, fields, path, format, replace })
+            }
+            Err(why) => {
+                self.export_prompt.as_mut()?.refuse(why);
+                None
+            }
+        }
+    }
+
+    /// Where the rows of what is shown come from, and their columns
+    ///
+    /// # Errors
+    ///
+    /// When there are none, or their statement cannot be run again.
+    fn export_source(&self) -> Result<(Source<S>, Vec<Field>), String> {
+        if let Some(browser) = &self.browser {
+            return Ok((Source::again(&format!("LIST {}", browser.name()))?, Grid::of_listing().fields::<S>()));
+        }
+        let grid = self.grid.as_ref().ok_or("there are no rows to export")?;
+        if self.fresh() {
+            // a row that was deleted since is still drawn, and is no row any more
+            let numbered = (grid.first()..).zip(&grid.rows);
+            let rows = numbered.filter(|(number, _)| !grid.deletes.deleted(*number)).map(|(_, row)| row.clone()).collect();
+            return Ok((Source::Held(rows), grid.fields::<S>()));
+        }
+        let statement = grid.statement.as_deref().ok_or("what these rows answered is not known, so they cannot be read again")?;
+        Ok((Source::again(statement)?, grid.fields::<S>()))
+    }
+
+    /// Whether `Esc` over the rows has neither a selection to drop nor another way of showing them to leave
+    #[must_use]
+    pub fn nothing_to_drop(&self) -> bool {
+        self.rows_as == RowsAs::Grid && self.grid.as_ref().is_some_and(|grid| !grid.selects())
+    }
+
     /// How long this tab has waited for the answer, the total or the page it is running for, if it is
     ///
     /// A scan whose reader has yet to ask for its next page is waited for by nobody.
@@ -1973,6 +2166,8 @@ impl<S: QuerySupport> Tab<S> {
         // rows are an earlier query's until a page of this one's is shown
         let earlier = self.scan.pages == 0 && (self.grid.is_some() || self.browser.is_some());
         match (&self.cancelled, self.elapsed()) {
+            // what a script came to is up to the statement that failed
+            _ if self.error.is_some() && self.ran_script.is_some() => "Results (failed)".to_owned(),
             // an error is about the query in the box, which the rows do not answer
             _ if self.error.is_some() => "Results (stale)".to_owned(),
             (Some(cancelled), _) if earlier => format!("Results (stale: {cancelled})"),
@@ -1982,6 +2177,9 @@ impl<S: QuerySupport> Tab<S> {
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
                 let paging = match self.browser {
                     Some(_) => "reading the listing...",
+                    None if let Some(ran) = &self.ran_script => {
+                        &ran.transcript.importing().unwrap_or_else(|| format!("running {}...", ran.name))
+                    }
                     // an aggregate is waited for to its end, and not a page at a time
                     None if self.scan.totals => "reading the table...",
                     None => "reading the next page...",
@@ -2105,6 +2303,9 @@ impl<S: QuerySupport> Tab<S> {
         if done {
             self.answered();
             self.end_run(How::Done);
+            if let Some(grid) = &mut self.grid {
+                grid.answered = Instant::now();
+            }
         }
     }
 
@@ -2139,6 +2340,49 @@ impl<S: QuerySupport> Tab<S> {
         Some(grid.summary()?.line(&loaded, width))
     }
 
+    /// Show what a script came to since the last frame, its last line kept in view while it was
+    ///
+    /// # Arguments
+    ///
+    /// * `height` - The lines the pane shows
+    pub(crate) fn follow_script(&mut self, height: usize) {
+        let Some((text, dropped)) = self.ran_script.as_ref().and_then(|ran| ran.transcript.take()) else { return };
+        let furthest = |text: &str| text.lines().count().saturating_sub(height);
+        let following = self.scroll_y >= furthest(&self.content);
+        self.scroll_y = match following {
+            true => furthest(&text),
+            // a reader who scrolled up is left at the lines they are on, as those above are let go of
+            false => self.scroll_y.saturating_sub(dropped),
+        };
+        self.content = text;
+    }
+
+    /// Show that a script ran to its end, or what stopped it, under what it came to
+    ///
+    /// # Arguments
+    ///
+    /// * `ended` - Why it stopped, if it did not run to its end
+    pub(crate) fn end_script(&mut self, ended: Result<(), String>) {
+        let Some(ran) = &mut self.ran_script else { return };
+        ran.running = false;
+        match ended {
+            Ok(()) => {
+                self.end_run(How::Done);
+                self.scan = ScanView::default();
+                self.writing = None;
+            }
+            Err(why) => {
+                // the text has the statement too, and the box and the history the line that says where and why
+                ran.transcript.add(&why);
+                let why = why.lines().next().unwrap_or_default().to_owned();
+                self.end_run(How::Failed(why.clone()));
+                self.writing = None;
+                self.halt();
+                self.error = Some(QueryError::plain(why));
+            }
+        }
+    }
+
     /// Whether nothing was typed or run here yet, so that a statement run here loses nothing
     #[must_use]
     pub fn untouched(&self) -> bool {
@@ -2157,7 +2401,7 @@ impl<S: QuerySupport> Tab<S> {
     /// Whether a write or an operation is previewed here, for the next `Enter` to send
     #[must_use]
     pub fn previewing(&self) -> bool {
-        self.preview.is_some() || self.cluster.pending.is_some()
+        self.preview.is_some() || self.script_preview.is_some() || self.cluster.pending.is_some()
     }
 
     /// Whether a cell of this tab's rows is being edited
@@ -2352,8 +2596,13 @@ impl<S: QuerySupport> Tab<S> {
         match outcome {
             EditOutcome::Read { headers, values } => {
                 let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+                // no query of the box's is what this row answers, but the read of it by its key
+                self.asked = None;
                 self.show_rows(&table, &headers, vec![values]);
                 if let Some(grid) = &mut self.grid {
+                    let columns = S::table_columns(&table).unwrap_or_default();
+                    let row = shown_row::<S>(grid, grid.first(), &table, &columns);
+                    grid.statement = row.ok().map(|row| select_row(&table, &row.key));
                     grid.say(said, false);
                 }
             }
@@ -2525,12 +2774,16 @@ where
             waiting: false,
             cancelled: None,
             preview: None,
+            script_preview: None,
+            ran_script: None,
             form: None,
             rows_preview: None,
             preview_scroll: 0,
             writing: None,
             run: None,
             ran: Vec::new(),
+            asked: None,
+            export_prompt: None,
             recalled: None,
             content: String::new(),
             error: None,
@@ -2726,6 +2979,12 @@ where
             self.completion.close();
             return;
         }
+        // a `SET` is no query either, and `SET` is letters of `SELECT`, which an Enter would take in its place
+        // and nothing is offered of a statement being explained
+        if Set::parse(&self.query).is_some() || explains(&self.query).is_some() {
+            self.completion.close();
+            return;
+        }
         // ask the client what could be typed at our cursor
         let completions = parser::suggest::<S>(&self.query, self.query_cursor);
         // hand those to the menu, which decides whether they are worth showing
@@ -2829,14 +3088,16 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where the answer goes
     /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether an import skips the rows it cannot read
     pub fn submit_query(
         &mut self,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
+        skip_bad_rows: bool,
     ) where
         S: 'static,
         S::QueryKinds: Send,
@@ -2848,7 +3109,7 @@ where
         }
         // a cluster tab's line is an operation, previewed once and sent on the second Enter
         if self.kind == TabKind::Cluster {
-            self.submit_action(shoal, app_tx, access);
+            self.submit_action(session.routed(), app_tx, access);
             return;
         }
         // a write still out is waited for, since running anything else would lose what became of it
@@ -2879,9 +3140,11 @@ where
             self.error = Some(QueryError::plain(said.to_owned()));
             return;
         }
-        // anything but a write ends what this tab was running, whether or not it parses, a level named before it or not
+        // anything but a write ends what this tab was running, whether or not it parses, a level named before it or not,
+        // and so does a `SET` only where it shows what is set
+        let sets = Set::parse(&self.query).is_some_and(|set| !matches!(set, Ok(Set::Show)));
         let writes = parser::is_write(parser::latency_prefix(&self.query).map_or(self.query.as_str(), |(_, rest)| rest));
-        if !writes {
+        if !writes && !sets {
             self.preview = None;
             self.halt();
         }
@@ -2896,16 +3159,17 @@ where
                 return;
             }
         };
-        let latency = named.or(self.latency);
+        // the statement goes at its own level, or else at its tab's
+        let session = &session.at(named.or(self.latency));
         match statement {
             // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F188)
-            Statement::Write(write, query) => self.submit_write(write, query, latency, shoal, app_tx, access),
+            Statement::Write(write, query) => self.submit_write(write, query, session, app_tx, access),
             // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows (F160)
             Statement::List(list) if list.limit.is_none() => {
                 self.open_bucket(&list);
                 self.begin_run();
                 let reading = run_browse::<S>(
-                    shoal.clone(),
+                    session.clone(),
                     self.id,
                     list.bucket,
                     self.bucket_pause,
@@ -2917,8 +3181,8 @@ where
             Statement::List(list) => {
                 self.open_list(&list);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_list::<S>(pager, list, latency);
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_list::<S>(pager, list);
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
             // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169);
@@ -2926,22 +3190,37 @@ where
             Statement::Ordered(ordered) => {
                 self.open_ordered(&ordered);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_ordered::<S>(pager, self.query.clone(), latency);
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_ordered::<S>(pager, self.query.clone());
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
             // a SCAN is shown a page at a time
             Statement::Scan(scan) => {
                 self.open_scan(&scan);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_scan::<S>(pager, scan, latency);
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_scan::<S>(pager, scan);
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
+            // a file is read, and then run at once if nothing in it writes
+            Statement::Source(path) => self.submit_source(path, session, app_tx, access, skip_bad_rows),
+            Statement::Import(import) => self.submit_import(import, session, app_tx, access, skip_bad_rows),
+            // how the session is set, which is an answer of text as any other is
+            Statement::Set(Set::Show) => {
+                self.begin_run();
+                self.show_text(session.listed());
+            }
+            // where a statement would be sent is looked up, and none of it is
+            Statement::Explain { statement, query } => {
+                self.begin_run();
+                self.show_text(explained(session, &statement, &query));
+            }
+            // the app changes the session itself, before a tab is asked anything
+            Statement::Set(_) => {}
             Statement::Get(query) => {
                 // run it off the loop, which draws and takes keys meanwhile
                 let table = S::query_table_name(&query).to_string();
-                self.start_query(table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
+                self.start_query(table, query_bar::run::<S>(session.clone(), query, false), app_tx);
                 self.begin_run();
                 // its rows are held to the limit that ran, whatever is typed in the box by the time they come
                 let select = ParsedSelect::new(&self.query).ok();
@@ -2958,16 +3237,14 @@ where
     ///
     /// * `write` - The write
     /// * `query` - The query it was bound to
-    /// * `latency` - The level it is sent at: the statement's own or the tab's, if any (F173)
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where the outcome goes
     /// * `access` - Whether the session may write
     fn submit_write(
         &mut self,
         write: ParsedWrite,
         query: S::QueryKinds,
-        latency: Option<LatencyLevel>,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
     ) where
@@ -2977,14 +3254,15 @@ where
     {
         // say what is being done as it is waited for
         let table = write.table().name.clone();
-        let (kind, waiting) = match &write {
-            ParsedWrite::Insert(_) => (WriteKind::Insert, format!("inserting into {table}...")),
-            ParsedWrite::Update(_) => (WriteKind::Update, format!("updating {table}...")),
-            ParsedWrite::Delete(_) => (WriteKind::Delete, format!("deleting from {table}...")),
+        let kind = WriteKind::of(&write);
+        let waiting = match &write {
+            ParsedWrite::Insert(_) => format!("inserting into {table}..."),
+            ParsedWrite::Update(_) => format!("updating {table}..."),
+            ParsedWrite::Delete(_) => format!("deleting from {table}..."),
         };
         match guard::enter(access, kind, &mut self.preview, write) {
             Ok(Step::Send(_)) => {
-                self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
+                self.start(waiting, table, query_bar::run::<S>(session.clone(), query, true), app_tx);
                 self.writing = Some(kind);
                 self.begin_run();
                 // its handle is not kept, so nothing that stops this tab stops a write already entered
@@ -3000,21 +3278,235 @@ where
         }
     }
 
+    /// Take a `SOURCE`: run the script that is previewed, or read the file it names
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file
+    /// * `session` - What to run it through
+    /// * `app_tx` - Where the file's statements, or what came of them, go
+    /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether an import in it skips the rows it cannot read
+    fn submit_source(
+        &mut self,
+        path: PathBuf,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+        skip_bad_rows: bool,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // what was previewed is what is sent, so the file is not read again
+        if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
+            self.enter_script(sourced, session, app_tx, access);
+            return;
+        }
+        let name = path.display().to_string();
+        let place = name.clone();
+        self.read_script(name, app_tx, move || {
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("{place}: {error}"))?;
+            Script::parse::<S>(&[(place, text)], skip_bad_rows).map_err(|failure| failure.to_string())
+        });
+    }
+
+    /// Take an `IMPORT`: send the rows that were previewed, or read the file it names
+    ///
+    /// # Arguments
+    ///
+    /// * `import` - What it was read as
+    /// * `session` - What to send them through
+    /// * `app_tx` - Where what the file holds, or what came of it, goes
+    /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether it skips the rows it cannot read
+    fn submit_import(
+        &mut self,
+        import: Import,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+        skip_bad_rows: bool,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // one that would be refused is not read first, which may take long
+        if let Err(refused) = access.check(WriteKind::Import) {
+            self.error = Some(QueryError::plain(refused.to_string()));
+            return;
+        }
+        // its file is not read again to be sent unless it is the one that was previewed
+        if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
+            self.enter_script(sourced, session, app_tx, access);
+            return;
+        }
+        let (name, query) = (import.path.display().to_string(), self.query.clone());
+        self.read_script(name, app_tx, move || Script::of_import::<S>(&query, &import, skip_bad_rows));
+    }
+
+    /// Read a script where a long file holds up nothing, and post what it holds
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The file, as it is named to the user
+    /// * `app_tx` - Where the script, or why there is none, goes
+    /// * `read` - What reads it
+    fn read_script<R>(&mut self, name: String, app_tx: &AsyncSender<AppEvent<S>>, read: R)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        R: FnOnce() -> Result<Script, String> + Send + 'static,
+    {
+        self.wait(format!("reading {name}..."));
+        // what posts its statements, or why there are none
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |read| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::ScriptRead { tab_id, alive, read }).await;
+        };
+        let (answered, query) = (post.clone(), self.query.clone());
+        let reading = async move {
+            let read = tokio::task::spawn_blocking(read).await;
+            let read = read.unwrap_or_else(|error| Err(format!("{name}: shoalctl failed reading it: {error}")));
+            answered(read.map(|script| Sourced { query, name, script: Arc::new(script) })).await;
+        };
+        self.scan.task = Some(tasks::spawn(reading, move |said| post(Err(said))));
+    }
+
+    /// Take the statements of the file a `SOURCE` names, returning whether they are previewed
+    ///
+    /// A script that only reads is run. One that writes is held as a write is, for a second `Enter`.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The statements, or why there are none to run
+    /// * `session` - What to run them through
+    /// * `app_tx` - Where what comes of them goes
+    /// * `access` - Whether the session may write
+    pub(crate) fn settle_source(
+        &mut self,
+        read: Result<Sourced, String>,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) -> bool
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // what this tab sends goes at its latency level (F173)
+        let session = &session.at(self.latency);
+        self.halt();
+        match read {
+            // the line says which statement, which the box has no room for under it
+            Err(why) => self.error = Some(QueryError::plain(why.lines().next().unwrap_or_default().to_owned())),
+            // the box holds something else by now, which is what the next Enter is of
+            Ok(sourced) if sourced.query != self.query => {}
+            Ok(sourced) if sourced.script.writes() == 0 => self.start_script(sourced, session, app_tx),
+            Ok(sourced) => self.enter_script(sourced, session, app_tx, access),
+        }
+        self.script_preview.is_some()
+    }
+
+    /// Enter a script that writes: preview it, or send the one previewed
+    ///
+    /// # Arguments
+    ///
+    /// * `sourced` - The script
+    /// * `session` - What to run it through
+    /// * `app_tx` - Where what comes of it goes
+    /// * `access` - Whether the session may write
+    fn enter_script(
+        &mut self,
+        sourced: Sourced,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        match guard::enter(access, sourced.script.kind(), &mut self.script_preview, sourced) {
+            Ok(Step::Send(sourced)) => self.start_script(sourced, session, app_tx),
+            Ok(Step::Previewed) => {
+                self.error = None;
+                self.preview_scroll = 0;
+                self.completion.close();
+            }
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Run a script on a task of its own, what comes of it shown as text in place of whatever this tab showed
+    ///
+    /// # Arguments
+    ///
+    /// * `sourced` - The script
+    /// * `session` - What to run it through
+    /// * `app_tx` - Where its end goes
+    fn start_script(&mut self, sourced: Sourced, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let Sourced { name, script, .. } = sourced;
+        self.wait(format!("running {name}..."));
+        // its text is shown as it comes, so no rows are left up until there is some
+        self.waiting = false;
+        self.grid = None;
+        self.browser = None;
+        self.export_prompt = None;
+        self.writing = (script.writes() > 0).then_some(script.kind());
+        self.begin_run();
+        let transcript = Transcript::default();
+        self.ran_script = Some(Ran { name, transcript: transcript.clone(), running: true });
+        // it is asked to stop rather than dropped, so its task is not kept
+        let (halts, stop) = watch::channel(false);
+        self.scan.halts = Some(Arc::new(halts));
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |ended| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::ScriptEnded { tab_id, alive, ended }).await;
+        };
+        let (answered, session, mut out) = (post.clone(), session.clone(), transcript);
+        let running = async move {
+            let ran = script::run(&session, &script, Shown::Table, &mut out, stop).await;
+            answered(match ran {
+                // the one statement there is needs no place in a file
+                Err(Halt::Failed(failure)) if script.kind() == WriteKind::Import => Err(failure.why),
+                Err(Halt::Failed(failure)) => Err(failure.to_string()),
+                // one that was stopped is no longer this tab's, and a transcript is never closed
+                Ok(()) | Err(Halt::Stopped | Halt::Closed) => Ok(()),
+            })
+            .await;
+        };
+        tasks::spawn(running, move |said| post(Err(said)));
+    }
+
     /// Enter this tab's staged edits: preview the `UPDATE`s they make, or send those previewed
     ///
     /// Each is bound before any is previewed, so one that could not be sent is refused by the first entry.
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where each row's outcome goes
     /// * `access` - Whether the session may write
-    pub fn commit_edits(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn commit_edits(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
+        // what this tab sends goes at its latency level (F173)
+        let session = &session.at(self.latency);
         let Some(grid) = &mut self.grid else { return };
         grid.note = None;
         if let Some(why) = still_sending(grid) {
@@ -3053,7 +3545,7 @@ where
         let round = grid.edits.sent(rows.len());
         let tab_id = self.id;
         let sending = rows.into_iter().zip(bound).map(|(row, update)| {
-            let work = write_and_read::<S>(shoal.clone(), WriteKind::Update, row.table, row.key, update);
+            let work = write_and_read::<S>(session.clone(), WriteKind::Update, row.table, row.key, update);
             (row.number, work)
         });
         send_rows(
@@ -3071,15 +3563,17 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where each row's outcome goes
     /// * `access` - Whether the session may write
-    pub fn delete_rows(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn delete_rows(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
+        // what this tab sends goes at its latency level (F173)
+        let session = &session.at(self.latency);
         // a session that may not write is told so before anything of its selection
         let deletes = match (access.check(WriteKind::Delete), self.grid.as_ref().and_then(still_sending)) {
             (Err(refused), _) => Err(refused.to_string()),
@@ -3120,9 +3614,9 @@ where
         let round = grid.deletes.sent(&numbers);
         let tab_id = self.id;
         let sending = rows.into_iter().zip(bound).map(|(row, delete)| {
-            let shoal = shoal.clone();
+            let session = session.clone();
             // a row that is gone is not read back
-            let work = async move { send_write(&shoal, WriteKind::Delete, &row.table, delete).await.map(|_| ()) };
+            let work = async move { send_write(&session, WriteKind::Delete, &row.table, delete).await.map(|_| ()) };
             (row.number, work)
         });
         send_rows(
@@ -3137,15 +3631,17 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where its outcome goes
     /// * `access` - Whether the session may write
-    pub fn submit_form(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn submit_form(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
+        // what this tab sends goes at its latency level (F173)
+        let session = &session.at(self.latency);
         let Some(form) = &mut self.form else { return };
         if form.sending().is_some() {
             form.say(form::STILL_INSERTING);
@@ -3176,7 +3672,7 @@ where
             }
         }
         let (tab_id, sent) = (self.id, form.sent());
-        let work = write_and_read::<S>(shoal.clone(), WriteKind::Insert, form.table().to_owned(), form.key(), bound);
+        let work = write_and_read::<S>(session.clone(), WriteKind::Insert, form.table().to_owned(), form.key(), bound);
         // it has no row's number yet
         send_rows(
             app_tx,
@@ -3190,20 +3686,22 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where what comes of them goes
     /// * `access` - Whether the session may write
-    pub fn send_previewed(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn send_previewed(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
+        // what this tab sends goes at its latency level (F173)
+        let session = &session.at(self.latency);
         // they are all of one kind, so the first says which
         match self.rows_preview.as_ref().and_then(|writes| writes.first()) {
-            Some(ParsedWrite::Insert(_)) => self.submit_form(shoal, app_tx, access),
-            Some(ParsedWrite::Update(_)) => self.commit_edits(shoal, app_tx, access),
-            Some(ParsedWrite::Delete(_)) => self.delete_rows(shoal, app_tx, access),
+            Some(ParsedWrite::Insert(_)) => self.submit_form(session, app_tx, access),
+            Some(ParsedWrite::Update(_)) => self.commit_edits(session, app_tx, access),
+            Some(ParsedWrite::Delete(_)) => self.delete_rows(session, app_tx, access),
             None => {}
         }
     }
@@ -3301,7 +3799,7 @@ where
         move |said| {
             Box::pin(async move {
                 let state = ListingState::Stopped;
-                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), state }).await;
+                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), read: ScanRead::default(), state }).await;
             })
         }
     }
@@ -3974,6 +4472,10 @@ where
             if tab.edit_text(action) {
                 return true;
             }
+            // and so does the path of an export
+            if tab.export_prompt.as_mut().is_some_and(|prompt| prompt.edit(action)) {
+                return true;
+            }
             // whatever was said under the rows was of what was done before this
             if let Some(grid) = &mut tab.grid {
                 grid.note = None;
@@ -3994,11 +4496,12 @@ where
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
             Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
-            // show the row under the cursor whole beside the cells, every row so, or its column's values counted
-            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram => {
+            // show the row under the cursor whole beside the cells, every row so, its column's values counted, or where it is held
+            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram | Action::ToggleRoute => {
                 let rows_as = match action {
                     Action::ToggleDetail => RowsAs::Detail,
                     Action::ToggleExpanded => RowsAs::Expanded,
+                    Action::ToggleRoute => RowsAs::Route,
                     _ => RowsAs::Histogram,
                 };
                 if let Some(tab) = self.get_active_mut() {
@@ -4046,6 +4549,7 @@ where
             Action::ForgetPreview => {
                 if let Some(tab) = self.get_active_mut() {
                     tab.preview = None;
+                    tab.script_preview = None;
                     tab.rows_preview = None;
                     if let Some(browser) = &mut tab.browser {
                         browser.upload_preview = None;
@@ -4110,7 +4614,7 @@ where
             return;
         };
         // a preview is over the rows, and scrolls in their place, stopping at its last line as it is drawn
-        if tab.rows_preview.is_some() {
+        if tab.rows_preview.is_some() || tab.script_preview.is_some() {
             tab.preview_scroll = tab.preview_scroll.saturating_add_signed(isize::from(dy));
             return;
         }

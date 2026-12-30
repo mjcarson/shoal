@@ -106,13 +106,14 @@ fn summed(state: &mut TabState<SummaryDbClient>, column: usize) -> Summary {
     grid.summary().expect("a column is selected").clone()
 }
 
-/// The status bar's line, without the blanks after it
+/// The status bar's line, without the blanks after it or the connection, which has the room the summary leaves
 ///
 /// # Arguments
 ///
 /// * `ui` - The UI
 fn bar(ui: &mut films::Session) -> String {
-    ui.drawn().lines().last().expect("the screen has lines").trim_end().to_owned()
+    let bar = ui.drawn().lines().last().expect("the screen has lines").to_owned();
+    bar.rsplit_once("  127.0.0.1:").map_or(&*bar, |(said, _)| said).trim_end().to_owned()
 }
 
 /// Draw a UI on a terminal of another width from here on
@@ -357,6 +358,8 @@ async fn figures_that_do_not_fit_are_left_out_whole() {
     assert_eq!(bar(&mut ui), format!("{head} · …"));
     // and in the room a transfer's line leaves, which is there after it
     let bar = shoalctl::components::StatusBar::new(shoalctl::settings::Settings::default().access);
-    let room = bar.room(100, shoalctl::app::Mode::Normal, None, None);
-    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, None, Some("1 upload, 40%")), room - 15);
+    let room = bar.room(100, shoalctl::app::Mode::Normal, None, None, None);
+    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, None, None, Some("1 upload, 40%")), room - 15);
+    // as it is in what how the session is set leaves
+    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, None, Some("QUORUM"), None), room - 8);
 }

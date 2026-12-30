@@ -41,6 +41,7 @@ use super::delete_objects::DeletePreview;
 use super::download::{DownloadPrompt, Picked, PickedObject};
 use super::laid::beside;
 use super::preview::Preview;
+use super::progress::Progress;
 use super::upload::{UploadPreview, UploadPrompt};
 use crate::keymap::Action;
 use crate::transfers::Change;
@@ -965,8 +966,9 @@ impl Browser {
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
     /// * `title` - The pane's title
+    /// * `progress` - How far the listing has got, drawn under the path where any page of it was read
     /// * `border` - The colour of the pane's border
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, border: Color) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, progress: &Progress, border: Color) {
         let mut area = area;
         if let Some(preview) = &mut self.preview {
             let [tree, object] = beside(area);
@@ -996,8 +998,9 @@ impl Browser {
             area = tree;
         }
         let width = usize::from(area.width.saturating_sub(2));
-        // the border takes a line a side, and where this is, the headings and the last line one each
-        self.height = usize::from(area.height.saturating_sub(5));
+        let progress = progress.line(width);
+        // the border takes a line a side, where this is, the headings and the last line one each, and progress one more
+        self.height = usize::from(area.height.saturating_sub(5)).saturating_sub(usize::from(progress.is_some()));
         // the window is moved no more than it must be for the cursor to be in it
         let lowest = (self.cursor + 1).saturating_sub(self.height.max(1));
         self.top = self.top.clamp(lowest, self.cursor.max(lowest));
@@ -1056,6 +1059,7 @@ impl Browser {
         // kept at the foot of the pane, however few entries there are
         lines.resize(self.height + 2, Line::default());
         lines.push(Line::styled(foot, dim()));
+        lines.extend(progress.map(|progress| Line::styled(progress, dim())));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())

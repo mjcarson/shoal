@@ -13,19 +13,22 @@ use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
 use shoal::shared::identity::{ClusterId, GroupId, TableId};
+use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::shared::protocol::read::{
     CLIENT_CAP_READ_OPTIONS, READ_OPTIONS_HEAD_LEN, ReadOptions, SessionToken,
 };
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::shared::queries::{ArchivedQueries, ArchivedUnsortedQuery, ArchivedUnsortedWrite, ConditionRefusal};
-use shoal::shared::responses::{GetRows, Response, ResponseAction};
+use shoal::shared::responses::{GetRows, Response, ResponseAction, ResponseError};
 use shoal::traits::{PartitionKeySupport, QuerySupport, RkyvSupport};
 use shoalctl::app::App;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// A row of the only table of the schema these tests open the UI for, with a field of each role
@@ -107,6 +110,8 @@ pub struct Asked {
     pub updates: Vec<Vec<u8>>,
     /// Whether each insert was held to no row having its key, and the row it was of
     pub inserts: Vec<(bool, Film)>,
+    /// The films of each bundle of inserts
+    pub bundles: Vec<Vec<u64>>,
     /// Whether each delete was held to its row, and the hash of its key
     pub deletes: Vec<(bool, u64)>,
     /// The options each read carried
@@ -127,15 +132,15 @@ enum Write {
     Update,
 }
 
-/// Read what a bundle of one query asks for
+/// Read what a query asks for
 ///
 /// # Arguments
 ///
-/// * `bundle` - The bundle as it came off the wire
-fn asked_for(bundle: &ArchivedQueries<EditDbClient>) -> Write {
+/// * `query` - The query as it came off the wire
+fn asked_for(query: &ArchivedEditDbQueryKinds) -> Write {
     // a row of this same schema's reads back whole
     let row = |row: &ArchivedFilm| rkyv::deserialize::<Film, rkyv::rancor::Error>(row).expect("a row reads back");
-    let ArchivedEditDbQueryKinds::Film(query) = &bundle.queries[0];
+    let ArchivedEditDbQueryKinds::Film(query) = query;
     match &**query {
         ArchivedUnsortedQuery::Insert { row: inserted, .. } => Write::Insert(false, row(inserted)),
         ArchivedUnsortedQuery::Delete { key, .. } => Write::Delete(false, key.to_native()),
@@ -149,6 +154,27 @@ fn asked_for(bundle: &ArchivedQueries<EditDbClient>) -> Write {
     }
 }
 
+/// The frame of an answer to one query of a bundle
+///
+/// # Arguments
+///
+/// * `id` - The bundle's id
+/// * `index` - The query's place in it
+/// * `data` - What came of it
+/// * `end` - Whether it is the bundle's last
+fn answered(id: Uuid, index: usize, data: ResponseAction<Film>, end: bool) -> Vec<u8> {
+    let max = protocol::DEFAULT_MAX_FRAME_BYTES;
+    // a write that lands is answered with a token
+    let landed = matches!(data, ResponseAction::Insert(_) | ResponseAction::Update(_) | ResponseAction::Delete(_));
+    let minted = if landed { token().encode().to_vec() } else { Vec::new() };
+    // the header, the id, the token if one was minted, then the answer
+    let answer = EditDbResponseKinds::Film(Response { id, index, data, end });
+    let payload = RkyvSupport::serialize(&answer).expect("an answer archives");
+    let flags = if minted.is_empty() { Flags::NONE } else { Flags::SESSION_TOKEN };
+    let header = Header::new(MessageType::Response, flags, 16 + minted.len() + payload.len(), max).expect("an answer's header");
+    [&header.encode()[..], id.as_bytes(), &minted, &payload].concat()
+}
+
 /// A stub node: the rows a read of each finds, and what it was asked
 #[derive(Clone)]
 pub struct Node {
@@ -158,9 +184,33 @@ pub struct Node {
     pub answers: bool,
     /// What it was asked
     pub asked: Arc<Mutex<Asked>>,
+    /// The films whose next insert fails, each with the error it is answered, and it is not put
+    pub fails: Arc<Mutex<HashMap<u64, ErrorCode>>>,
+    /// What each bundle of inserts takes one of before any of it is put, as many as there can be unless a test holds them back
+    pub gate: Arc<Semaphore>,
 }
 
 impl Node {
+    /// Put a film as a node would, handing back its answer
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - Whether it is held to no row having its key
+    /// * `row` - The film
+    fn insert(&self, held: bool, row: Film) -> ResponseAction<Film> {
+        self.asked.lock().unwrap().inserts.push((held, row.clone()));
+        if let Some(code) = self.fails.lock().unwrap().remove(&row.id) {
+            return ResponseAction::Error(ResponseError::new(code, "as the test said"));
+        }
+        let mut rows = self.rows.lock().unwrap();
+        if held && rows.iter().any(|other| other.id == row.id) {
+            return ResponseAction::Refused(ConditionRefusal::RowExists);
+        }
+        rows.retain(|other| other.id != row.id);
+        rows.push(row);
+        ResponseAction::Insert(true)
+    }
+
     /// Accept one connection's handshake, then answer each query it sends
     ///
     /// An update or a delete of a row titled `Stale` is refused, and so is an insert held to no row having a key that
@@ -206,6 +256,28 @@ impl Node {
             let bundle = unsafe { rkyv::access_unchecked::<ArchivedQueries<EditDbClient>>(&aligned) };
             let id = bundle.id;
             let holds = |bytes: &[u8]| body.windows(bytes.len()).any(|window| window == bytes);
+            // a bundle of inserts is of any length, and each is answered by its place in it
+            let inserts: Option<Vec<_>> = bundle
+                .queries
+                .iter()
+                .map(|query| match asked_for(query) {
+                    Write::Insert(held, row) if options.is_none() => Some((held, row)),
+                    _ => None,
+                })
+                .collect();
+            let first = options.is_some().then_some(Write::Update).unwrap_or_else(|| asked_for(&bundle.queries[0]));
+            if let Some(inserts) = inserts {
+                self.asked.lock().unwrap().bundles.push(inserts.iter().map(|(_, row)| row.id).collect());
+                self.gate.acquire().await.expect("the gate is never closed").forget();
+                let last = inserts.len() - 1;
+                for (index, (held, row)) in inserts.into_iter().enumerate() {
+                    let data = self.insert(held, row);
+                    if self.answers {
+                        sock.write_all(&answered(id, index, data, index == last)).await?;
+                    }
+                }
+                continue;
+            }
             // what it was asked is kept, and neither lock is held over what is waited for below
             let data = {
                 let mut asked = self.asked.lock().unwrap();
@@ -217,18 +289,8 @@ impl Node {
                         asked.reads.push(options);
                         ResponseAction::Get(row.map(|row| GetRows::single(7, vec![row])))
                     }
-                    None => match asked_for(bundle) {
-                        Write::Insert(held, row) => {
-                            asked.inserts.push((held, row.clone()));
-                            let taken = rows.iter().any(|other| other.id == row.id);
-                            if held && taken {
-                                ResponseAction::Refused(ConditionRefusal::RowExists)
-                            } else {
-                                rows.retain(|other| other.id != row.id);
-                                rows.push(row);
-                                ResponseAction::Insert(true)
-                            }
-                        }
+                    None => match first {
+                        Write::Insert(..) => unreachable!("a bundle of inserts was answered above"),
                         Write::Delete(held, key) => {
                             asked.deletes.push((held, key));
                             if holds(b"Stale") {
@@ -255,20 +317,9 @@ impl Node {
                     },
                 }
             };
-            // a write that lands is answered with a token
-            let landed = matches!(data, ResponseAction::Insert(_) | ResponseAction::Update(_) | ResponseAction::Delete(_));
-            let minted = landed.then(|| token().encode());
-            if !self.answers {
-                continue;
+            if self.answers {
+                sock.write_all(&answered(id, 0, data, true)).await?;
             }
-            // the header, the id, the token if one was minted, then the answer
-            let answer = EditDbResponseKinds::Film(Response { id, index: 0, data, end: true });
-            let payload = RkyvSupport::serialize(&answer).expect("an answer archives");
-            let minted = minted.map_or(Vec::new(), |token| token.to_vec());
-            let flags = if minted.is_empty() { Flags::NONE } else { Flags::SESSION_TOKEN };
-            let header = Header::new(MessageType::Response, flags, 16 + minted.len() + payload.len(), max)
-                .expect("an answer's header");
-            sock.write_all(&[&header.encode()[..], id.as_bytes(), &minted, &payload].concat()).await?;
         }
     }
 }
@@ -283,6 +334,8 @@ pub struct Session {
     pub shoal: Arc<Shoal<EditDbClient>>,
     /// The node
     pub node: Node,
+    /// The node's address, for a client in another process
+    pub addr: String,
 }
 
 impl Session {
@@ -296,7 +349,7 @@ impl Session {
     pub async fn over(films: &[Film], reads: Vec<Film>, answers: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
         let addr = listener.local_addr().expect("a bound listener has an address").to_string();
-        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default() };
+        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default(), fails: Arc::default(), gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) };
         // take every connection the client's pool opens
         let serving = node.clone();
         tokio::spawn(async move {
@@ -320,7 +373,7 @@ impl Session {
         app.tabs.tabs[0].completion.close();
         app.query_focused = false;
         let terminal = Terminal::new(TestBackend::new(170, 40)).expect("a terminal in memory");
-        Session { app, terminal, shoal, node }
+        Session { app, terminal, shoal, node, addr }
     }
 
     /// Press a key

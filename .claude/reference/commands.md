@@ -2558,6 +2558,41 @@ cargo test --release -p shoalctl --test history the_time -- --ignored --nocaptur
 # a query edited (2026-12-23): in a stub editor and taken back, over several lines, by word, and undone. No test has a real
 # terminal, so after a change to what reads or gives up the terminal, drive `EDITOR=vim` by hand in tmux and type fast in it
 cargo test -p shoalctl --test editor
+# rows exported to files (2026-12-24): the writer of each format, whose rows they are and what is left by one that does not end, over
+# `shoalctl/tests/shelf/mod.rs`, a stub node that makes a table's pages; what 100,000 rows hold, in a binary of its own; and on a node
+cargo test -p shoalctl --lib exports
+cargo test -p shoalctl --test exports
+cargo test -p shoalctl --test exports_memory -- --nocapture   # prints the bytes held
+cargo test -p tmdb-dataset --test shoalctl_exports
+# statements run with no UI, and `SOURCE` (2026-12-24): where a script is split, a table's columns, what a command writes to each stream and
+# exits with (the test runs itself again as the command), and the loader's `tui -f` and `-e` on a node
+cargo test -p shoalctl --lib script
+cargo test -p shoalctl --lib table
+cargo test -p shoalctl --test script
+cargo test -p tmdb-dataset --test shoalctl_scripts   # and the UI opened in a pty where nothing names an inventory (Resolved #555)
+# rows imported (2026-12-24): the readers of CSV and JSON and the refused file; what refuses a file, what is sent again, a cancel and the
+# preview, over `shoalctl/tests/films/mod.rs`, whose node fails the inserts a test names; and 100,000 rows and a round trip on a node
+cargo test -p shoalctl --lib imports
+cargo test -p shoalctl --test imports
+cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
+# how a session reads (2026-12-24): `SET`'s level, page, deadline and node, over stub nodes that keep each query's options and every page; and
+# `Shoal::pinned` on a cluster of three
+cargo test -p shoalctl --lib session
+cargo test -p shoalctl --test session
+cargo test -p shoal --test cluster_fixture -- a_client_pinned_from_another
+# what a query cost and where it went (2026-12-24): the line under an answer, the route pane and `EXPLAIN`, over three stub nodes; the client's
+# `Shoal::route_of` held to the route table; and on a cluster of three, held to the member that answered
+cargo test -p shoalctl --lib components::tab::progress
+cargo test -p shoalctl --test route
+cargo test -p shoal-client --lib routing
+cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
+# a login by address, and a connection that comes back (2026-12-24): the bar and the redial over a stub node; the client's `Shoal::link` and
+# `Shoal::redial`; and a real node restarted under the UI, with a login over TLS typed at a pty
+cargo test -p shoalctl --lib -- link password
+cargo test -p shoalctl --test connection
+cargo test -p shoal --test auth a_link_names
+cargo test -p shoal --test pool a_lost_link
+cargo test -p tmdb-dataset --test shoalctl_connection
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
