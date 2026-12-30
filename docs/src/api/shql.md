@@ -29,11 +29,14 @@ comparison := identifier ws ( "=" ws value
                             | range_op ws value )
 range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
-value      := string | float | integer | boolean | null
+value      := string | float | nonfinite | integer | boolean | null | list | map
+list       := "[" ws [ value { ws "," ws value } ] ws "]"
+map        := "{" ws [ string ws ":" ws value { ws "," ws string ws ":" ws value } ] ws "}"
 string     := "'" { any character except "'" | "''" } "'"
 float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
 exponent   := ("e"|"E") ["-"|"+"] digits
-integer    := ["-"|"+"] digits
+nonfinite  := ["-"|"+"] ( "inf" | "infinity" ) | "nan"        (case-insensitive)
+integer    := ["-"|"+"] digits        (what an i128 or a u128 holds)
 boolean    := "true" | "false"        (case-insensitive)
 null       := "null"                  (case-insensitive)
 identifier := xid_start { xid_continue }
@@ -49,6 +52,16 @@ the bucket's and reached through it alone, and completion never offers one
 A string literal writes a quote inside it twice, as SQL does: `'it''s'` is the value `it's`,
 and `''''` is a single quote ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). A
 backslash is an ordinary character.
+
+An integer is any an `i128` or a `u128` holds since [F183](../features/shql-wide-integers.md). One past what its field holds is refused naming the field's type, and
+one past every type as `it is larger than any integer type holds`.
+
+A float may be `inf`, `-inf` or `NaN` since [F184](../features/shql-nonfinite-floats.md), and a field that is no float refuses each naming its type. **A `NaN` equals nothing**, itself
+included, so `WHERE score = NaN` matches no row ~~and an `IF` on one never holds~~. An `IF` is met by a field that holds any `NaN`, since
+[F185](../features/conditions-on-a-nan.md).
+
+A list is `[1, 2]` and a map `{'k': 1}`, nested 32 deep at most, in a read's `WHERE` as in a write since [F186](../features/typed-grid-values.md). A struct is a map of its
+fields, a variant that holds something a map of its name, `{'Rated': 5}`, and a map's keys are quoted whatever their type: `{'7': 'Tram'}`.
 
 Identifiers follow the same rules Rust does, which is to say
 [UAX #31](https://www.unicode.org/reports/tr31/): an `XID_Start` character or an underscore,
@@ -92,6 +105,8 @@ belonging to a different table, is a binding error naming the ones that would ha
 ```
 'ReviewSource' is not a projection of Movie. Its projections are: ["MovieSummary"]
 ```
+
+A `SCAN` names one the same way, `SCAN MovieSummary FROM Movie WHERE watched = true`, since [F197](../features/shql-scan-projection.md).
 
 ## Range operators
 
@@ -242,20 +257,21 @@ delete  := "DELETE" "FROM" table "WHERE" key [held]
 key     := field "=" literal {"AND" field "=" literal}
 absent  := "IF" "NOT" "EXISTS"
 held    := "IF" field "=" literal {"AND" field "=" literal}
-literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
+literal := value
 ```
 
 - **An `INSERT` names every field that is not optional**, and replaces a row with the same key unless it ends with
   `IF NOT EXISTS`.
 - **`SET` names update fields alone**, and a `WHERE` the whole key with `=`: every partition field, and a sorted
   table's sort fields. A field of another role, and a key lacking one, are refused by name.
-- **Lists and maps are literals in a write alone**, nested 32 deep at most.
+- ~~**Lists and maps are literals in a write alone**~~, nested 32 deep at most. A read's `WHERE` takes them since [F186](../features/typed-grid-values.md).
 - **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
   statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
 - ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F189](../features/shql-conditions.md). An
   update's or a delete's names ~~filter fields alone~~ any field that is not of the key, each with `=`, and a row that is
   missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
-  names any other field from wire 32 ([F190](../features/conditions-on-any-field.md)).
+  names any other field from wire 32 ([F190](../features/conditions-on-any-field.md)). One that names a `NaN` in any field
+  it takes from wire 39 ([F185](../features/conditions-on-a-nan.md)).
 
 ## `SHOW`
 
@@ -345,7 +361,7 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
   `SELECT * FROM Movie;` does not parse. Since the only access path is by partition key, a
   full scan is not expressible ~~anyway~~ as a `SELECT`. ~~A scan is planned as a statement of its
   own~~ Since [F146](../features/shql-scan.md) a scan is a statement of its own,
-  `SCAN <table> [WHERE <filter fields>] [LIMIT n]`, parsed by `ParsedScan::new` and bound by
+  `SCAN [<projection> FROM] <table> [WHERE <filter fields>] [LIMIT n]`, its projection since [F197](../features/shql-scan-projection.md), parsed by `ParsedScan::new` and bound by
   `QuerySupport::parse_scan`, which leaves `SELECT`'s mandatory key as it is: `SCAN` refuses a key,
   and `parse` refuses a `SCAN`. A `SCAN` of aggregates is known by the parenthesis after its first name
   (`ParsedAggregate`), bound to the table's fields by the generated binder (`ShqlAggregate::bind`) and asked
@@ -400,11 +416,11 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
 ### Stage 1: parse
 
 `ParsedSelect::new` (`parser.rs`) is table-agnostic. It produces field names and
-`serde_json::Value` literals, tracking each value's byte offsets for error reporting:
+[`Literal`](code:shoal-proto/src/shared/queries/parser/literal.rs::Literal)s, tracking each value's byte offsets for error reporting:
 
 ```rust
 pub struct WhereValue {
-    pub value: Value,
+    pub value: Literal,
     pub start: usize,
     pub end: usize,
 }
@@ -458,7 +474,8 @@ refuses rather than a case that falls through. `WhereClause::values()` walks the
 either arm, since type checking and error rendering care about the literals and not about what
 they mean.
 
-`serde_json::Value` is the intermediate type because validation is done by round-tripping
+~~`serde_json::Value` is the intermediate type because validation is done by round-tripping
+through serde, below.~~ `Literal` is SHQL's own type since [F183](../features/shql-wide-integers.md), since a JSON number stops at 64 bits. It is still read
 through serde, below.
 
 The parser is scannerless — there is no separate lexer, and whitespace is handled explicitly per
@@ -493,12 +510,13 @@ for found in &condition.values {
 The check runs per value, so one bad literal in an `IN` list is underlined on its own rather
 than taking the whole list with it.
 
-Validators are generated closures over `serde_json::from_value::<T>`:
+Validators are generated closures over `Literal::read::<T>`:
 
 ```rust
 pub fn make_validator<T: serde::de::DeserializeOwned + 'static>() -> TypeValidator {
-    |value: &Value| {
-        serde_json::from_value::<T>(value.clone())
+    |value: &Literal| {
+        value
+            .read::<T>()
             .map(|_| any::type_name::<T>().to_string())
             .map_err(|e| format!("Cannot deserialize to {}: {}", any::type_name::<T>(), e))
     }
@@ -679,13 +697,14 @@ the span is not of that text. The message is unchanged.
 
 | Refusal | The fix |
 | --- | --- |
-| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, and the rest stays as typed |
+| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, `SELECT P FROM T` becomes `SCAN P FROM T`, and the rest stays as typed |
+| `'P' is a projection of T, not a table`, of a `SCAN P` | `SCAN P FROM T` |
 | `'x' is constrained twice by AND` | `x IN (..)` where the field was first named, each value once |
-| An unknown table, bucket or field | The nearest name that place may hold |
+| An unknown table, bucket, projection or field | The nearest name that place may hold |
 | A float with no digits on one side of its point | The float with a `0` there: `0.5` for `.5`, `5.0` for `5.` |
 
-A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice, and only for `SELECT *`, since a
-`SCAN` returns whole rows. A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
+A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice. ~~It is offered only for `SELECT *`, since a
+`SCAN` returns whole rows.~~ One of a projection is offered the `SCAN` of that projection since [F197](../features/shql-scan-projection.md). A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
 [`Tab` applies it](../operations/shoalctl.md#the-fix-an-error-offers).
 
 ## Design notes
@@ -694,10 +713,11 @@ A `SCAN` is offered only if the schema's own binder takes the rewritten text, so
 binding and type checking are generated per table. The parser knows nothing about schemas and
 the schema code knows nothing about syntax.
 
-**`serde_json::Value` as the bridge.** Literals need a dynamic representation between the two
+**~~`serde_json::Value`~~ `Literal` as the bridge** (since [F183](../features/shql-wide-integers.md)). Literals need a dynamic representation between the two
 stages, and going through serde means type validation is free for any `DeserializeOwned`
-type — no per-type parsing code. The cost is a `serde` dependency on every queryable table and
-a `Value` clone per validation.
+type — no per-type parsing code. The cost is a `serde` dependency on every queryable table ~~and
+a `Value` clone per validation~~. A literal is read
+where it is, and in the words serde_json would refuse it by.
 
 **Positions tracked from the start.** Carrying byte offsets through both stages means a type
 error can underline the literal, which is the difference between a usable REPL and a
@@ -744,7 +764,8 @@ accepts and what type it is. No extra code is generated for it.
 The projection slot offers the star and every projection in the database. The table is not known
 yet at that point in the query — it comes after `FROM` — so all of them are offered and binding is
 what rejects one belonging to another table. `QuerySupport::projection_names` is what the menu
-reads, and it pairs each projection with the table it projects so the menu can say so.
+reads, and it pairs each projection with the table it projects so the menu can say so. After `SCAN` they follow the tables, and once one is
+named only the table that has it is offered, as the binder says ([F197](../features/shql-scan-projection.md)).
 
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,

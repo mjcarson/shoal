@@ -232,6 +232,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
     for query in [
         "SCAN Film WHERE bogus = 1",
         "SCAN Film WHERE bogus IS NULL",
+        "SCAN FilmTitle FROM Film WHERE bogus = 1",
         "SCAN SUM(bogus) FROM Film",
         "SELECT SUM(bogus) FROM Film WHERE id = 1",
         "SCAN COUNT(*) FROM Film GROUP BY bogus",
@@ -261,8 +262,20 @@ fn an_unknown_field_is_in_no_roles_colour() {
 #[test]
 fn every_statement_is_coloured() {
     use Role::{Filter, Keyword, PartitionKey, SortKey, Text, Value};
-    let cases: [(&str, &[(&str, Role)]); 14] = [
+    let cases: [(&str, &[(&str, Role)]); 16] = [
         ("SCAN Film WHERE watched = true", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("watched", Filter), ("true", Value)]),
+        (
+            "SCAN FilmTitle FROM Film WHERE watched = true",
+            &[
+                ("SCAN", Keyword),
+                ("FilmTitle", Text),
+                ("FROM", Keyword),
+                ("Film", Text),
+                ("WHERE", Keyword),
+                ("watched", Filter),
+                ("true", Value),
+            ],
+        ),
         // a scan names no field by its key, so a key is a field of no role there
         ("SCAN Film WHERE id = 1", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("id", Text), ("1", Value)]),
         // a test of a field that is no filter, whose `NULL` is a word and no value
@@ -358,6 +371,11 @@ fn every_statement_is_coloured() {
                 ("IF", Keyword),
                 ("null", Value),
             ],
+        ),
+        // each float that is a word, its sign with it
+        (
+            "INSERT INTO Film (id, score) VALUES (inf, [-inf, NaN])",
+            &[("VALUES", Keyword), ("inf", Value), ("-inf", Value), ("NaN", Value)],
         ),
         ("DELETE FROM Film WHERE id = 1", &[("DELETE", Keyword), ("FROM", Keyword), ("Film", Text), ("id", PartitionKey), ("1", Value)]),
         ("EXPLAIN SELECT * FROM Film WHERE id = 1", &[("EXPLAIN", Keyword), ("SELECT", Keyword), ("id", PartitionKey), ("1", Value)]),

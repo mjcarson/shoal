@@ -112,8 +112,17 @@ impl Layout {
 pub struct KeptTab {
     /// What it is for
     pub kind: TabKind,
-    /// Its label
+    /// What it was called, which is all that a shoalctl older than the names below reads
     pub label: String,
+    /// The name the user gave it, if they did
+    #[serde(default)]
+    pub given: Option<String>,
+    /// What it was called without that name, none where it was kept before tabs were named by their queries
+    #[serde(default)]
+    pub default: Option<String>,
+    /// The emoji it had, if it had one
+    #[serde(default)]
+    pub emoji: Option<char>,
     /// What a session's description calls it, if there is anything to call it by
     #[serde(default)]
     pub about: Option<String>,
@@ -799,7 +808,10 @@ mod tests {
     fn session(id: u128, updated: u64, queries: &[&str]) -> KeptSession {
         let tab = |query: &&str| KeptTab {
             kind: TabKind::Query,
-            label: "New Tab".to_owned(),
+            label: "New query".to_owned(),
+            given: None,
+            default: Some("New query".to_owned()),
+            emoji: None,
             about: query.split_whitespace().nth(1).map(str::to_owned),
             query: (*query).to_owned(),
             cursor: 0,

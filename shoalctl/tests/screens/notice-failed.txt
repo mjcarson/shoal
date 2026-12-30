@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Red] ✗ ¯\_(ツ[] [Black on Red])_/¯ [] [Black on Blue BOLD] New Tab [] [Black on Green BOLD] + [] │
+[]│[Black on Red] ✗ 🐙[] [Black on Red] Book [] [Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│
@@ -32,7 +32,7 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
-[Magenta]│[White] [Red]┌ # · ¯\_(ツ[] [Red])_/¯ ─┐[Magenta]│
+[Magenta]│[White] [Red]┌ # · 🐙[] [Red] Book ─┐[Magenta]│
 [Magenta]│[White] [Red]│✗ []SCAN Book [Red]│[Magenta]│
 [Magenta]│[White] [Red]│ Server { query_id: Some(#…│[Magenta]│
 [Magenta]└─[Red]└─[DarkGray] space j opens it [Red]┘[Magenta]┘

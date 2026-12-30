@@ -231,8 +231,9 @@ block.
   serving the others, which is what its client waited, but it is not one query's service time.
 - **A forwarded answer that failed counts under its query's kind,** not `error`, since the
   peer's bytes are not read.
-- **A standalone node counts and reports nothing.** It has no `Stats` read; that is still the
-  "A standalone node's figures" item in [TODOs](../appendix/todos.md).
+- ~~**A standalone node counts and reports nothing.** It has no `Stats` read; that is still the
+  "A standalone node's figures" item in [TODOs](../appendix/todos.md).~~ A standalone node's shards counted these too, and since
+  [F182](standalone-stats.md) its `Stats` read answers them.
 - **Percentiles are bucketed.** They are good to about an eighth of the value. The cluster's
   p99 is the slowest member's, not a merge of every member's answers.
 - **`--basic` prints none of the query figures.** Its lines and their order are an invariant.

@@ -250,7 +250,7 @@ scan in partitions was slower than a scan in rows by the wall**, 3% alone.
   optional, since measured and not taken ([the record](link-pace.md#the-clients-minimum-o178)).
 - **Item 386 has a price**, 5 µs of the node's cpu a row and a shed page for each answered, on a
   node of five shards at the client's defaults. Its page says so now; its cure is still the user's.
-- **A standalone node's figures cannot be read from outside it**, which
+- **A standalone node's figures ~~cannot~~ could not be read from outside it** until [F182](../../features/standalone-stats.md), which
   [the todos page](../../appendix/todos.md) already had; the exit's node writes them to a file
   instead, and the bench cannot drive a client's scan beside a cell at all, which is why the exit
   has a driver of its own.

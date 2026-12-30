@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ↻ ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] ↻ 🐙[] [Black on Blue BOLD] Film [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[Magenta]WATCH[White] [LightBlue]#t[White] [Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] Film [Magenta]WHERE[White] [Yellow]id[White] [Magenta]IN[White] [DarkGray]([LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray],[White] [LightBlue]#[DarkGray])[White] [DarkGray]│

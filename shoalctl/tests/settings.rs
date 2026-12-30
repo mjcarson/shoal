@@ -12,7 +12,7 @@ use shoalctl::log::LogLevel;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::scan_lanes::Prefer;
 use shoalctl::session::Reads;
-use shoalctl::settings::{Settings, SettingsFile};
+use shoalctl::settings::{Settings, SettingsFile, TabEmoji};
 use shoalctl::theme::{Builtin, Choice};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -274,6 +274,16 @@ fn a_cluster_keeps_as_many_sessions_as_it_says() {
     assert_eq!(file.clone().for_cluster(Some("lab")).sessions, SessionCap { keep: 0, max_age: hours(720) });
     assert_eq!(file.for_cluster(None).sessions, SessionCap { keep: 20, max_age: hours(720) });
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).sessions, SessionCap { keep: 100, max_age: None });
+}
+
+/// Tabs have an emoji unless the file says not, and a cluster's own word is over the file's
+#[test]
+fn a_clusters_tabs_have_an_emoji_unless_it_says_not() {
+    let file = read("shoalctl:\n  tab_emoji: false\n  inventories:\n    prod: {tab_emoji: true}\n    lab: {read_only: true}\n");
+    for (cluster, emoji) in [(None, false), (Some("lab"), false), (Some("prod"), true)] {
+        assert_eq!(file.clone().for_cluster(cluster).tab_emoji, TabEmoji(emoji), "{cluster:?}");
+    }
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).tab_emoji, TabEmoji(true));
 }
 
 /// A terminal is sent as much to copy as a cluster's entry says, or the file, or 100,000 bytes where neither does

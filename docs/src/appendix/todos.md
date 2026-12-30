@@ -1090,17 +1090,17 @@ rather than from the diff:
 - **Catch-up bytes over the log.** Stream rates are snapshot bytes; a learner fed by
   `AppendEntries` shows little stream, and a plan's current throughput reads low for it. The
   replication lane's own byte counters per group are the shape.
-- **A standalone node's figures.** A standalone node refuses admin requests, so it has no
-  `Stats`, and shoalctl's [sidebar](../operations/shoalctl.md#what-each-table-and-bucket-holds) has nothing to say of its tables; the counters exist on its shards only when they host groups. Counting at
-  `tables.handle` and answering a standalone read is the shape. Since
-  [F65](../features/query-figures-home-tab.md) a standalone node's shards do count what its
-  clients were answered, since the meter sits on every client connection; nothing reads it
-  there yet, for the same reason. [M24's lab exit](../future-work/scans/m24-exit.md) (2026-11-12) met
-  it: a standalone node's scan, step and eviction figures are read only in process
-  (`ShoalPool::read_verb`), so the exit's node, `m24-node`, wrote them to a file each second. And
-  `shoaladm bench` cannot drive a client's scan beside a cell: it scans by the admin walk, and
-  `--addr` refuses every event, which is why that exit has a driver of its own. A standalone
-  `Stats` read and a `scan` event that takes the client's driver are the two things that would let
+- **A standalone node's write rates, by table.** ~~A standalone node refuses admin requests, so it has no
+  `Stats`, and shoalctl's [sidebar](../operations/shoalctl.md#what-each-table-and-bucket-holds) has nothing to say of its tables.~~ It
+  answers `Stats` about itself since [F182](../features/standalone-stats.md) (2026-12-26). What is left is each table's writes, which are counted where a
+  group applies them, so they read zero there. Counting at
+  `tables.handle` is the shape. It adds work to every write, so it wants a before and after on the lab.
+- **The bench over a standalone node.** [M24's lab exit](../future-work/scans/m24-exit.md) (2026-11-12) met
+  two things in its way. ~~A standalone node's scan, step and eviction figures are read only in process
+  (`ShoalPool::read_verb`), so the exit's node, `m24-node`, wrote them to a file each second.~~ They are in its `Stats` since
+  [F182](../features/standalone-stats.md). What is left:
+  `shoaladm bench` cannot drive a client's scan beside a cell. It scans by the admin walk, and
+  `--addr` refuses every event, which is why that exit has a driver of its own. A `scan` event that takes the client's driver would let
   the bench run that exit.
 - **An export.** The figures are a read a tool polls, not a metrics endpoint; a Prometheus or
   OTLP exporter reading the tracker's output on the control thread is the shape
@@ -1887,7 +1887,7 @@ on disk. A range changes what is deserialized and what crosses the wire, not wha
 ### Projections — built
 
 A get can be answered with a named subset of a table's fields instead of whole rows, in the typed
-API and in SHQL, and it reads only those fields out of an archived partition
+API and in SHQL, as a scan can ([F197](../features/shql-scan-projection.md)), and it reads only those fields out of an archived partition
 ([F2](../features/projections.md)). Four pieces of what a projection could be were deliberately left
 out.
 

@@ -21,6 +21,7 @@ pub mod repair;
 pub mod restore;
 pub mod running;
 mod snapshots;
+mod stats;
 pub mod scan;
 pub mod walk;
 
@@ -106,7 +107,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION, TOTALS_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION, NAN_HELD_WIRE_VERSION, TOTALS_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -4660,6 +4661,11 @@ where
             self.admin_partitions(tx, client, id, ask);
             return;
         }
+        // and a standalone node's figures by its shards, since it has no control thread to hold them (F182)
+        if let (None, crate::shared::protocol::admin::AdminKind::Stats { table }) = (&self.control, &request.kind) {
+            self.admin_stats(tx, id, table.clone());
+            return;
+        }
         let Some(control) = self.control.clone() else {
             let answer = refuse(AdminError::new(
                 ErrorCode::Unavailable,
@@ -7112,7 +7118,8 @@ where
             // a replica from before it would refuse the command its peers applied, and the
             // copies would no longer agree ([F68](../../../docs/src/features/conditional-writes.md))
             // one held to any field of its row needs a later version than one held by its filter
-            // ([F190](../../../docs/src/features/conditions-on-any-field.md))
+            // ([F190](../../../docs/src/features/conditions-on-any-field.md)), and one held to a `NaN` a later one
+            // still ([F185](../../../docs/src/features/conditions-on-a-nan.md))
             if let (Some(_), Some(needed)) = (&command, D::condition_wire(&query)) {
                 // read the wire version the installed map says the cluster activated
                 let activated = self.map.get().activated_wire;
@@ -7121,10 +7128,10 @@ where
                         ErrorCode::WireVersion,
                         format!(
                             "{} needs wire version {needed} activated, and this cluster has activated {activated}",
-                            if needed == HELD_WIRE_VERSION {
-                                "a write held to a field that is not a filter"
-                            } else {
-                                "a conditional write"
+                            match needed {
+                                NAN_HELD_WIRE_VERSION => "a write held to a NaN",
+                                HELD_WIRE_VERSION => "a write held to a field that is not a filter",
+                                _ => "a conditional write",
                             }
                         ),
                     );
@@ -9057,6 +9064,8 @@ where
                 ServerMsg::Running(call) => self.handle_running(*call).await?,
                 // or for a table's largest or busiest partitions, as does this shard's own work for one (F193)
                 ServerMsg::Partitions(call) => self.handle_partitions(*call)?,
+                // or what this shard holds and counts, for a standalone node's figures (F182)
+                ServerMsg::Figures(reply) => self.handle_figures(&reply),
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

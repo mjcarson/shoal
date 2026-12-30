@@ -18,11 +18,10 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use serde::{Deserialize, Serialize};
-use shoal::serde_json::Value;
+use shoal::shared::queries::parser::{Literal, read_debug};
 use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
-use super::edits::read_debug;
 use crate::theme::{Role, Theme};
 use super::grid::{
     CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, draw_editor, drawn_chars, edit_style, pad,
@@ -151,10 +150,10 @@ impl LaidField {
     /// * `value` - The list or the map
     /// * `room` - The room there is
     /// * `described` - What is said of its field
-    fn items(written: String, value: &Value, room: Room, described: &str) -> Self {
+    fn items(written: String, value: &Literal, room: Room, described: &str) -> Self {
         let (text, tokens) = match written.width() <= room.value {
             true => (written, Tokens::new()),
-            false => json(&value.to_string()),
+            false => json(&value.to_json()),
         };
         Self::new(CellKind::Text, text, tokens, room, described)
     }
@@ -172,8 +171,8 @@ impl LaidField {
         // only debug text is read for what it holds, a bare one being text whatever it looks like
         let read = (written == Written::Debug).then(|| read_debug(raw)).flatten();
         match read {
-            Some(Value::String(read)) if quoted => Self::string(&read, room, described),
-            Some(read @ (Value::Array(_) | Value::Object(_))) => {
+            Some(Literal::String(read)) if quoted => Self::string(&read, room, described),
+            Some(read @ (Literal::List(_) | Literal::Map(_))) => {
                 Self::items(drawn_chars(text, false).collect(), &read, room, described)
             }
             // a number, a null, a word, or what cannot be read, such as a struct
@@ -188,11 +187,11 @@ impl LaidField {
     /// * `value` - The value
     /// * `room` - The room there is
     /// * `described` - What is said of its field
-    fn staged(value: &Value, room: Room, described: &str) -> Self {
+    fn staged(value: &Literal, room: Room, described: &str) -> Self {
         let (kind, text) = value_text(value);
         match value {
-            Value::String(text) => Self::string(text, room, described),
-            Value::Array(_) | Value::Object(_) => Self::items(text, value, room, described),
+            Literal::String(text) => Self::string(text, room, described),
+            Literal::List(_) | Literal::Map(_) => Self::items(text, value, room, described),
             _ => Self::new(kind, text, Tokens::new(), room, described),
         }
     }

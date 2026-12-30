@@ -623,9 +623,13 @@ impl TableStats {
     }
 
     /// Whether the table holds nothing on the node and nothing was ever written to it there
+    ///
+    /// A standalone node hosts a table's tablets in no group, and names it whatever it holds of it,
+    /// as a node that hosts its groups does ([F182](../../../../docs/src/features/standalone-stats.md)).
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.groups == 0
+            && self.tablets == 0
             && self.partitions == 0
             && self.bytes == 0
             && self.applied_total.is_zero()

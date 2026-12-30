@@ -12,7 +12,7 @@
 
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::shared::protocol::{CONDITIONAL_WIRE_VERSION, HELD_WIRE_VERSION};
+use crate::shared::protocol::{CONDITIONAL_WIRE_VERSION, HELD_WIRE_VERSION, NAN_HELD_WIRE_VERSION};
 use crate::shared::traits::ShoalTableSupport;
 
 /// What a conditional write expects to find stored under its row's key
@@ -33,7 +33,16 @@ pub enum WriteCondition<T: ShoalTableSupport> {
     /// encoding from its order, and boxed, so it adds a relative pointer and no more to the enum's inline size: every
     /// write held by the two before it archives to the bytes it always did, which
     /// `a_filterless_tables_conditions_archive_to_frozen_bytes` holds.
+    ///
+    /// Each value is judged by its type's own `==`, so one that holds a `NaN` is never met. **That stays so**: such a
+    /// condition is in logs already, and one refused at apply has to be refused at replay.
     Holds(Box<T::Held>),
+    /// A row is stored under the key and holds these values, a `NaN` in one being held by any `NaN` in its place
+    ///
+    /// What [`ConditionalWrite::if_holds`] makes of values one of which holds a `NaN`
+    /// ([F185](../../../../docs/src/features/conditions-on-a-nan.md)). Every other value is judged as
+    /// [`WriteCondition::Holds`] judges it. Appended and boxed for the reasons that one is.
+    HoldsSame(Box<T::Held>),
 }
 
 impl<T: ShoalTableSupport> WriteCondition<T> {
@@ -45,6 +54,7 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
         match self {
             WriteCondition::Absent | WriteCondition::Matches(_) => CONDITIONAL_WIRE_VERSION,
             WriteCondition::Holds(_) => HELD_WIRE_VERSION,
+            WriteCondition::HoldsSame(_) => NAN_HELD_WIRE_VERSION,
         }
     }
 
@@ -69,7 +79,7 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored where none was expected
             (WriteCondition::Absent, Some(_)) => Err(ConditionRefusal::RowExists),
             // a row was expected and nothing is stored
-            (WriteCondition::Matches(_) | WriteCondition::Holds(_), None) => {
+            (WriteCondition::Matches(_) | WriteCondition::Holds(_) | WriteCondition::HoldsSame(_), None) => {
                 Err(ConditionRefusal::RowMissing)
             }
             // a row is stored, so it has to pass the filters the writer named
@@ -84,6 +94,14 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored, so it has to hold what the writer read of it
             (WriteCondition::Holds(held), Some(row)) => {
                 if T::is_held(held, row) {
+                    Ok(())
+                } else {
+                    Err(ConditionRefusal::RowMismatch)
+                }
+            }
+            // the same, where what the writer read had a `NaN` in it
+            (WriteCondition::HoldsSame(held), Some(row)) => {
+                if T::is_held_same(held, row) {
                     Ok(())
                 } else {
                     Err(ConditionRefusal::RowMismatch)
@@ -112,7 +130,7 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored where none was expected
             (WriteCondition::Absent, Some(_)) => Err(ConditionRefusal::RowExists),
             // a row was expected and nothing is stored
-            (WriteCondition::Matches(_) | WriteCondition::Holds(_), None) => {
+            (WriteCondition::Matches(_) | WriteCondition::Holds(_) | WriteCondition::HoldsSame(_), None) => {
                 Err(ConditionRefusal::RowMissing)
             }
             // a row is stored, so it has to pass the filters the writer named
@@ -127,6 +145,14 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored, so it has to hold what the writer read of it
             (WriteCondition::Holds(held), Some(row)) => {
                 if T::is_held_archived(held, row) {
+                    Ok(())
+                } else {
+                    Err(ConditionRefusal::RowMismatch)
+                }
+            }
+            // the same, where what the writer read had a `NaN` in it
+            (WriteCondition::HoldsSame(held), Some(row)) => {
+                if T::is_held_same_archived(held, row) {
                     Ok(())
                 } else {
                     Err(ConditionRefusal::RowMismatch)
@@ -282,14 +308,21 @@ pub trait ConditionalWrite: Sized {
     /// from wire 32, where it takes [`ConditionalWrite::if_matches`] from wire 7. One that names no field matches
     /// any row.
     ///
+    /// A value that holds a `NaN` is held by a row with any `NaN` in its place, which a cluster takes from wire 39
+    /// ([F185](../../../../docs/src/features/conditions-on-a-nan.md)). Inside a type of the schema's own that is so only
+    /// where the type is a [`HeldField`](super::HeldField); any other is judged by its `==`, which a `NaN` never meets.
+    ///
     /// # Arguments
     ///
     /// * `held` - The values the stored row has to hold
     fn if_holds(self, held: <Self::Table as ShoalTableSupport>::Held) -> Conditional<Self> {
+        // only a `NaN` needs the later kind of condition, so any other write is taken from the wire it always was
+        let names_nan = <Self::Table as ShoalTableSupport>::names_nan(&held);
+        let held = Box::new(held);
         // wrap this write with the condition it is judged by
         Conditional {
             write: self,
-            condition: WriteCondition::Holds(Box::new(held)),
+            condition: if names_nan { WriteCondition::HoldsSame(held) } else { WriteCondition::Holds(held) },
         }
     }
 }

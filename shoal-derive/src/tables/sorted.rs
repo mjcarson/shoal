@@ -137,7 +137,7 @@ fn single_sort_select(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenStre
             ::shoal::shared::queries::parser::WhereConstraint::Values(values) => {
                 let mut sort_keys = Vec::with_capacity(values.len());
                 for found in values {
-                    let value = ::shoal::serde_json::from_value::<#ty>(found.value.clone())
+                    let value = found.value.read::<#ty>()
                         .map_err(|e| ::shoal::client::ShqlParseError::new(
                             format!("Failed to deserialize sort key: {}", e),
                             found.start,
@@ -158,7 +158,7 @@ fn single_sort_select(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenStre
                     let Some(bound) = bound else {
                         return Ok(std::ops::Bound::Unbounded);
                     };
-                    let value = ::shoal::serde_json::from_value::<#ty>(bound.value.value.clone())
+                    let value = bound.value.value.read::<#ty>()
                         .map_err(|e| ::shoal::client::ShqlParseError::new(
                             format!("Failed to deserialize sort key: {}", e),
                             bound.value.start,

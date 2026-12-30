@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use shoal::serde_json::value::RawValue;
 use shoal::serde_json::{self, Value};
+use shoal::shared::queries::parser::Literal;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -80,6 +81,63 @@ impl<'de> Deserialize<'de> for Object {
 
         deserializer.deserialize_map(Fields)
     }
+}
+
+/// How many digits in a row an integer past 64 bits has at the least
+const WIDE_DIGITS: usize = 19;
+
+/// Read a value of a row out of its JSON, every digit of an integer kept
+///
+/// serde_json holds an integer past 64 bits as the nearest float, which is another number, so such text is read again an
+/// item at a time ([F183](../../../docs/src/features/shql-wide-integers.md)).
+///
+/// # Arguments
+///
+/// * `text` - The JSON
+///
+/// # Errors
+///
+/// Text that is not JSON.
+pub fn read_json(text: &str) -> Result<Literal, serde_json::Error> {
+    // this judges all of it, how deep it nests too
+    let value: Value = serde_json::from_str(text)?;
+    // few values have a number as long, and those that have none are read already
+    let longest = text.split(|c: char| !c.is_ascii_digit()).map(str::len).max().unwrap_or_default();
+    match longest < WIDE_DIGITS {
+        true => Ok(value.into()),
+        false => read_wide(text.trim()),
+    }
+}
+
+/// Read a value out of JSON that may hold an integer past 64 bits
+///
+/// # Arguments
+///
+/// * `text` - The JSON, with no space around it
+///
+/// # Errors
+///
+/// Text that is not JSON.
+fn read_wide(text: &str) -> Result<Literal, serde_json::Error> {
+    if text.starts_with('[') {
+        let items: Vec<&RawValue> = serde_json::from_str(text)?;
+        return Ok(Literal::List(items.into_iter().map(|item| read_wide(item.get())).collect::<Result<_, _>>()?));
+    }
+    if text.starts_with('{') {
+        // a key written twice keeps its last value, as in any JSON read here
+        let Object(entries) = serde_json::from_str(text)?;
+        let read = |(key, value): (String, Box<RawValue>)| Ok((key, read_wide(value.get())?));
+        return Ok(Literal::Map(entries.into_iter().map(read).collect::<Result<_, serde_json::Error>>()?));
+    }
+    // digits and nothing else are an integer, as long as a type holds one so large
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.len() >= WIDE_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        let whole = text.parse::<i128>().map(Literal::from).or_else(|_| text.parse::<u128>().map(Literal::from));
+        if let Ok(whole) = whole {
+            return Ok(whole);
+        }
+    }
+    serde_json::from_str::<Value>(text).map(Literal::from)
 }
 
 /// What a row holds
@@ -550,6 +608,33 @@ impl RefusedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoal::serde_json::json;
+
+    /// A value is what its JSON is, an integer past 64 bits among them, and what an export writes is read as it was (F183)
+    #[test]
+    fn a_wide_integer_keeps_its_digits() {
+        let wide = u128::from(u64::MAX) + 1;
+        let nested = Literal::List(vec![
+            Literal::from(wide),
+            Literal::Map([("a".to_owned(), Literal::from(i128::MIN)), ("b]".to_owned(), Literal::Null)].into()),
+            Literal::from(json!([0.5, "12345678901234567890123", u64::MAX, -1])),
+        ]);
+        for value in [Literal::from(wide), Literal::from(u128::MAX), Literal::from(i128::MIN), nested] {
+            assert_eq!(read_json(&value.to_json()).expect("it is JSON"), value);
+            // with space around each part of it too
+            let spaced = value.to_json().replace(',', " ,\n ").replace('[', "[ ").replace('}', " }");
+            assert_eq!(read_json(&format!(" {spaced} ")).expect("it is JSON"), value);
+        }
+        // what no integer type holds is a float still, and so is one written as a float
+        for text in ["340282366920938463463374607431768211456", "10000000000000000000.0", "12345678901234567890e2"] {
+            let float: f64 = text.parse().expect("a float");
+            assert_eq!(read_json(text).expect("it is JSON"), Literal::from(float), "{text}");
+        }
+        // and what is no JSON is refused as it was
+        for text in ["18446744073709551616x", "[18446744073709551616", "018446744073709551616", ""] {
+            assert!(read_json(text).is_err(), "{text}");
+        }
+    }
     use tempfile::TempDir;
 
     /// Read every row of a file of this text

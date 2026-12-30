@@ -205,7 +205,7 @@ fn place(screen: &[String], text: &str) -> Option<(u16, u16)> {
 /// * `app` - The UI
 fn active(app: &App<SideDbClient>) -> (&str, &str) {
     let tab = app.tabs.get_active().expect("there is a tab");
-    (&tab.query, &tab.label)
+    (&tab.query, tab.name.plain())
 }
 
 /// Every table a client may query is listed, then every bucket, and no table a bucket generated
@@ -275,6 +275,14 @@ async fn opening_a_table_scans_it_and_a_bucket_lists_it() {
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert_eq!((app.tabs.tabs.len(), active(&app)), (3, ("SCAN Credit", "Credit")));
+    // and a projection's its table cut to that projection (F197)
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "filmname");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!((app.tabs.tabs.len(), active(&app)), (4, ("SCAN FilmName FROM Film", "Film")));
+    assert!(app.tabs.tabs[3].elapsed().is_some() && app.tabs.tabs[3].error.is_none());
 }
 
 /// A table is counted from any line of it, by a statement left in the query box, and a bucket is not
@@ -303,7 +311,7 @@ async fn counting_a_table_runs_its_count() {
     count(&mut app);
     assert_eq!(app.tabs.tabs.len(), 3);
     for tab in &app.tabs.tabs[1..] {
-        assert_eq!((tab.query.as_str(), tab.label.as_str()), ("SCAN COUNT(*) FROM Reading", "Reading"));
+        assert_eq!((tab.query.as_str(), tab.name.plain()), ("SCAN COUNT(*) FROM Reading", "Reading"));
         assert!(tab.elapsed().is_some() && tab.error.is_none());
     }
     // no statement counts a bucket's objects, so its line offers none and the key neither runs nor types anything
@@ -355,7 +363,7 @@ async fn a_tab_in_use_is_left_as_it_was() {
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.tabs.tabs.len(), active(&app)), (2, ("SCAN Film", "Film")), "{used}");
         let tab = &app.tabs.tabs[0];
-        assert!(tab.label != "Film" && tab.elapsed().is_none(), "{used}");
+        assert!(tab.name.plain() != "Film" && tab.elapsed().is_none(), "{used}");
         assert_eq!((tab.grid.is_some(), tab.error.is_some()), (used == 0, used == 2));
     }
 }

@@ -18,11 +18,14 @@
 //!                             | "IS" ws1 [ "NOT" ws1 ] "NULL" )
 //! range_op   := ">=" | "<=" | ">" | "<"
 //! limit      := "LIMIT" ws1 digits
-//! value      := string | float | integer | boolean | null
+//! value      := string | float | integer | nonfinite | boolean | null | list | map
+//! list       := "[" ws [ value { ws "," ws value } ] ws "]"
+//! map        := "{" ws [ string ws ":" ws value { ws "," ws string ws ":" ws value } ] ws "}"
 //! string     := "'" { any character except "'" | "''" } "'"
 //! float      := ["-" | "+"] digits ( "." digits [exponent] | exponent )
 //! exponent   := ("e" | "E") ["-" | "+"] digits
 //! integer    := ["-" | "+"] digits
+//! nonfinite  := ["-" | "+"] ( "inf" | "infinity" ) | "nan"
 //! boolean    := "true" | "false"
 //! null       := "null"
 //! identifier := xid_start { xid_continue }
@@ -32,7 +35,7 @@
 //! aggregates take one, of any optional field
 //! ([F196](../../../../docs/src/features/null-tests.md)), and binding refuses a `SELECT`'s by name.
 //!
-//! Keywords and the `true`/`false`/`null` literals are case-insensitive. Identifiers are not —
+//! Keywords and the `true`/`false`/`null`/`inf`/`infinity`/`nan` literals are case-insensitive. Identifiers are not —
 //! the name after `FROM` is matched against the table's Rust struct name.
 //!
 //! A string literal writes a quote inside it twice, as SQL does: `'it''s'` is the value `it's`.
@@ -152,7 +155,7 @@
 //! # Two stages
 //!
 //! [`ParsedSelect::new`] handles syntax only and knows nothing about any schema — it produces
-//! field names paired with [`serde_json::Value`] literals. Binding those to a concrete table
+//! field names paired with [`Literal`]s. Binding those to a concrete table
 //! (checking the field exists, that the literal fits the field's type, and sorting conditions
 //! into partition keys, sort keys, and filters) happens in the `QuerySupport::parse` impl
 //! generated per database by `shoal-derive`.
@@ -186,7 +189,6 @@
 //! - A string literal's only escape is a quote written twice.
 //! - A float needs digits on both sides of its point: `.5` and `5.` are refused, each with the float it is offered instead.
 
-use serde_json::Value;
 use std::any;
 use winnow::ascii::{digit1, multispace0, multispace1};
 use winnow::combinator::{alt, opt};
@@ -199,9 +201,11 @@ use crate::shared::groups::MAX_GROUP_FIELDS;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+mod debug;
 mod fix;
 #[cfg(feature = "shql-complete")]
 mod hint;
+mod literal;
 #[cfg(feature = "shql-complete")]
 mod paint;
 mod show;
@@ -211,11 +215,15 @@ mod write;
 mod tests;
 
 pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, OrderClause};
-pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
+pub use debug::{read_debug, read_typed, shown_value};
+pub use fix::{
+    aggregated_field, nearest, offer_scan, refused_projection, refused_scan_table, rename, rename_column, rename_field, rename_table,
+};
+pub use literal::{nonfinite, Literal};
 pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
-    check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,
+    check_delete, check_insert, check_update, fits_filter, is_write, literal, parse_literal,
     read_condition_field, read_field, read_set_field,
     BoundWrite, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, Span, WriteError, WriteField, WriteTable,
     LITERAL_NESTING_CAP,
@@ -232,7 +240,7 @@ pub use paint::{paint, Paint, Painted, KEYWORDS};
 #[derive(Debug, Clone)]
 pub struct WhereValue {
     /// The value to check against when performing this query
-    pub value: Value,
+    pub value: Literal,
     /// The start position of this value in the original query string
     pub start: usize,
     /// The end position of this value in the original query string
@@ -352,7 +360,7 @@ impl WhereClause {
     /// # Panics
     ///
     /// For a null test, which names no value.
-    pub fn first(&self) -> &Value {
+    pub fn first(&self) -> &Literal {
         &self
             .values()
             .next()
@@ -578,11 +586,11 @@ impl std::fmt::Display for InvalidNumber {
 impl std::error::Error for InvalidNumber {}
 
 /// Type validator for a field
-pub type TypeValidator = fn(&Value) -> Result<String, String>;
+pub type TypeValidator = fn(&Literal) -> Result<String, String>;
 
 /// Create a type validator for any type that implements serde::DeserializeOwned
 ///
-/// This function returns a closure that can validate whether a Value can be
+/// This function returns a closure that can validate whether a Literal can be
 /// deserialized into the specified type T.
 ///
 /// # Type Parameters
@@ -591,11 +599,12 @@ pub type TypeValidator = fn(&Value) -> Result<String, String>;
 ///
 /// # Returns
 ///
-/// A TypeValidator function that takes a Value and returns Ok with the type name
+/// A TypeValidator function that takes a Literal and returns Ok with the type name
 /// if validation succeeds, or Err with an error message if validation fails
 pub fn make_validator<T: serde::de::DeserializeOwned + 'static>() -> TypeValidator {
-    |value: &Value| {
-        serde_json::from_value::<T>(value.clone())
+    |value: &Literal| {
+        value
+            .read::<T>()
             .map(|_| any::type_name::<T>().to_string())
             .map_err(|e| format!("Cannot deserialize to {}: {}", any::type_name::<T>(), e))
     }
@@ -780,7 +789,7 @@ pub fn composite_key_points<T: serde::de::DeserializeOwned>(
     // convert each literal into this field's type
     let mut points = Vec::with_capacity(values.len());
     for found in values {
-        let point = serde_json::from_value::<T>(found.value.clone()).map_err(|error| {
+        let point = found.value.read::<T>().map_err(|error| {
             ShqlParseError::new(
                 format!(
                     "Failed to deserialize {} field '{}': {error}",
@@ -958,8 +967,8 @@ fn string_run<'s>(input: &mut &'s str) -> winnow::Result<&'s str> {
 ///
 /// # Returns
 ///
-/// A Value::String containing the parsed string on success, or a parse error
-fn string_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::String containing the parsed string on success, or a parse error
+fn string_literal(input: &mut &str) -> winnow::Result<Literal> {
     // consume the opening quote and the first run, up to and including the quote after it
     let first = ("'", string_run)
         .map(|(_, run): (&str, &str)| run)
@@ -967,7 +976,7 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
     // a quote that is not followed by another closes the literal, which is the common case and
     // costs the one copy it always did
     if !input.starts_with('\'') {
-        return Ok(Value::String(first.to_string()));
+        return Ok(Literal::String(first.to_string()));
     }
     // this literal holds a doubled quote, so its value has to be built rather than sliced
     let mut decoded = String::with_capacity(first.len() + 1);
@@ -981,7 +990,7 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
         let run = string_run.parse_next(input)?;
         decoded.push_str(run);
     }
-    Ok(Value::String(decoded))
+    Ok(Literal::String(decoded))
 }
 
 /// Parse a boolean literal
@@ -994,11 +1003,11 @@ fn string_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Bool on success, or a parse error
-fn boolean_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::Bool on success, or a parse error
+fn boolean_literal(input: &mut &str) -> winnow::Result<Literal> {
     alt((
-        winnow::ascii::Caseless("true").map(|_| Value::Bool(true)),
-        winnow::ascii::Caseless("false").map(|_| Value::Bool(false)),
+        winnow::ascii::Caseless("true").map(|_| Literal::Bool(true)),
+        winnow::ascii::Caseless("false").map(|_| Literal::Bool(false)),
     ))
     .parse_next(input)
 }
@@ -1013,10 +1022,10 @@ fn boolean_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Null on success, or a parse error
-fn null_literal(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal::Null on success, or a parse error
+fn null_literal(input: &mut &str) -> winnow::Result<Literal> {
     winnow::ascii::Caseless("null")
-        .map(|_| Value::Null)
+        .map(|_| Literal::Null)
         .parse_next(input)
 }
 
@@ -1040,8 +1049,8 @@ fn exponent(input: &mut &str) -> winnow::Result<()> {
 ///
 /// # Returns
 ///
-/// A Value::Number containing the parsed float on success, or a parse error
-fn float_number(input: &mut &str) -> winnow::Result<Value> {
+/// A number Literal containing the parsed float on success, or a parse error
+fn float_number(input: &mut &str) -> winnow::Result<Literal> {
     // a point with digits after it and maybe an exponent, or an exponent alone
     let fraction = alt(((".", digit1, opt(exponent)).void(), exponent));
     (opt(alt(("-", "+"))), digit1, fraction)
@@ -1050,14 +1059,16 @@ fn float_number(input: &mut &str) -> winnow::Result<Value> {
         .try_map(|literal: &str| {
             // parse the literal, failing this branch if it does not fit in an f64
             let value: f64 = literal.parse().map_err(|_| InvalidNumber)?;
-            // json has no representation for infinity or NaN so reject those too
-            let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
-            Ok::<Value, InvalidNumber>(Value::Number(number))
+            // one past the largest float is refused rather than taken for infinity
+            match value.is_finite() {
+                true => Ok(Literal::Float(value)),
+                false => Err(InvalidNumber),
+            }
         })
         .parse_next(input)
 }
 
-/// Why a number that was meant as a float is not one
+/// Why a number is not one, though it is written much as one is
 struct RefusedNumber {
     /// How long the number is as it was written, in bytes
     len: usize,
@@ -1068,7 +1079,7 @@ struct RefusedNumber {
 }
 
 impl RefusedNumber {
-    /// Read the number some input begins with, if it is written as a float and is none
+    /// Read the number some input begins with, if it is written as a float and is none, or is too large an integer
     ///
     /// [`value`] reads as much of such a number as is an integer, and what is left is then blamed as though it had
     /// nothing to do with the number, so this is asked first
@@ -1127,6 +1138,11 @@ impl RefusedNumber {
         if float && input[..len].parse::<f64>().is_ok_and(f64::is_infinite) {
             return Some(RefusedNumber { len, why: "it is larger than a float can hold", meant: None });
         }
+        // as an integer may be past what the widest types hold
+        let number = &input[..len];
+        if !float && number.parse::<i128>().is_err() && number.parse::<u128>().is_err() {
+            return Some(RefusedNumber { len, why: "it is larger than any integer type holds", meant: None });
+        }
         None
     }
 
@@ -1146,8 +1162,8 @@ impl RefusedNumber {
 
 /// Parse an integer number
 ///
-/// Parses a whole number with optional sign (e.g., 42, -17, +100). A literal that does not fit
-/// in an `i64` is a parse error rather than a panic.
+/// Parses a whole number with optional sign (e.g., 42, -17, +100). A literal that fits neither an
+/// `i128` nor a `u128` is a parse error rather than a panic.
 ///
 /// # Arguments
 ///
@@ -1155,26 +1171,41 @@ impl RefusedNumber {
 ///
 /// # Returns
 ///
-/// A Value::Number containing the parsed integer on success, or a parse error
-fn integer_number(input: &mut &str) -> winnow::Result<Value> {
+/// A number Literal containing the parsed integer on success, or a parse error
+fn integer_number(input: &mut &str) -> winnow::Result<Literal> {
     (opt(alt(("-", "+"))), digit1)
         .try_map(|(sign, digits): (Option<&str>, &str)| {
             // rebuild the literal with its sign so we can parse it as one integer
             let int_str = format!("{}{}", sign.unwrap_or(""), digits);
-            // parse the literal as an i64, or past it as a u64, so a u64 field takes every value it holds,
-            // failing this branch only if it fits neither ([Resolved #440](../../../../docs/src/appendix/resolved/ordered-scan-review-edges.md))
-            let number = match int_str.parse::<i64>() {
-                Ok(value) => serde_json::Number::from(value),
-                Err(_) => serde_json::Number::from(int_str.parse::<u64>().map_err(|_| InvalidNumber)?),
-            };
-            Ok::<Value, InvalidNumber>(Value::Number(number))
+            // parse the literal as an i128, or past it as a u128, so a field of either takes every value it holds,
+            // failing this branch only if it fits neither ([F183](../../../../docs/src/features/shql-wide-integers.md))
+            match int_str.parse::<i128>() {
+                Ok(value) => Ok(Literal::from(value)),
+                Err(_) => int_str.parse::<u128>().map(Literal::from).map_err(|_| InvalidNumber),
+            }
         })
         .parse_next(input)
 }
 
-/// Parse a number (try float first, then integer)
+/// Parse a float that no digits write: an infinity, or a `NaN` ([F184](../../../../docs/src/features/shql-nonfinite-floats.md))
 ///
-/// Attempts to parse a floating-point number first, falling back to integer if no decimal point is found.
+/// The word is taken whole, so one that only begins as an infinity does is no value.
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+fn nonfinite_number(input: &mut &str) -> winnow::Result<Literal> {
+    (opt(alt(("-", "+"))), take_while(1.., is_ident_continue))
+        // the word as written, its sign with it
+        .take()
+        .verify_map(|word| nonfinite(word).map(Literal::Float))
+        .parse_next(input)
+}
+
+/// Parse a number (try float first, then integer, then the words that are floats)
+///
+/// Attempts to parse a floating-point number first, falling back to integer if no decimal point is found, and to an
+/// infinity or a `NaN` if there is no digit.
 ///
 /// # Arguments
 ///
@@ -1182,9 +1213,9 @@ fn integer_number(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value::Number on success, or a parse error
-fn number(input: &mut &str) -> winnow::Result<Value> {
-    alt((float_number, integer_number)).parse_next(input)
+/// A number Literal on success, or a parse error
+fn number(input: &mut &str) -> winnow::Result<Literal> {
+    alt((float_number, integer_number, nonfinite_number)).parse_next(input)
 }
 
 /// Parse a value (string, number, boolean, or null)
@@ -1197,8 +1228,8 @@ fn number(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// # Returns
 ///
-/// A Value on success, or a parse error
-fn value(input: &mut &str) -> winnow::Result<Value> {
+/// A Literal on success, or a parse error
+fn value(input: &mut &str) -> winnow::Result<Literal> {
     alt((string_literal, number, boolean_literal, null_literal)).parse_next(input)
 }
 
@@ -1389,6 +1420,12 @@ fn where_value<'a>(
 ) -> Result<WhereValue, ShqlParseError> {
     // track the position before and after parsing the value
     let start = original.len() - input.len();
+    // a list or a map is read as a write reads one (F186)
+    if input.starts_with(['[', '{']) {
+        let (value, rest) = write::nested_literal(input, original, &format!("field '{field}'"))?;
+        *input = rest;
+        return Ok(WhereValue { value, start, end: original.len() - rest.len() });
+    }
     // a float written wrong is refused whole, before the integer it begins with is taken for it
     if let Some(refused) = RefusedNumber::read(input) {
         return Err(refused.refuse(&format!("field '{field}'"), start, original));
@@ -1397,7 +1434,8 @@ fn where_value<'a>(
     let literal = value.parse_next(input).map_err(|_| {
         ShqlParseError::at_position(
             format!(
-                "Expected a value for field '{}', which must be a quoted string, a number, a boolean, or null",
+                "Expected a value for field '{}', which must be a quoted string, a number, a boolean, null, a [list] or a \
+                 {{'map': of values}}",
                 field
             ),
             start,
@@ -1676,7 +1714,7 @@ fn dedup_values(condition: &mut WhereClause) {
         return;
     };
     // remember every literal we have kept so far
-    let mut seen: Vec<Value> = Vec::with_capacity(values.len());
+    let mut seen: Vec<Literal> = Vec::with_capacity(values.len());
     // keep the first write of each value and drop the rest
     values.retain(|found| {
         // a value we have already kept adds nothing to this query
@@ -2199,10 +2237,11 @@ impl ParsedSelect {
 
 /// A parsed SCAN statement: a table read whole, by its filter fields alone
 ///
-/// `SCAN <table> [WHERE <filter conditions>] [LIMIT <n>][;]`. A statement of its own, so a
+/// `SCAN [<projection> FROM] <table> [WHERE <filter conditions>] [LIMIT <n>][;]`. A statement of its own, so a
 /// `SELECT` that forgets its partition key is still an error and never quietly a scan
 /// ([F146](../../../../docs/src/features/shql-scan.md)). Whether a condition names a filter field
-/// is a question only the generated binder can answer, as for a select.
+/// is a question only the generated binder can answer, as for a select, and so is whether a name before a
+/// `FROM` is one of the table's projections ([F197](../../../../docs/src/features/shql-scan-projection.md)).
 ///
 /// `SCAN <aggregate>, ... FROM <table> [WHERE <filter conditions>][;]` asks an aggregate instead, each
 /// page answering its part of it ([F156](../../../../docs/src/features/shard-aggregates.md)): `COUNT(*)`,
@@ -2219,6 +2258,9 @@ pub struct ParsedScan {
     pub table_name: String,
     /// Where that name was written, for the error the binder raises when no table has it
     pub table_span: Span,
+    /// The projection its rows are handed out as, or none for whole rows
+    /// ([F197](../../../../docs/src/features/shql-scan-projection.md))
+    pub projection: Option<ParsedProjection>,
     /// The uncategorized conditions of its WHERE clause, none when it has no clause
     pub conditions: Vec<WhereClause>,
     /// Optional limit on the number of rows to hand out
@@ -2272,7 +2314,7 @@ impl ParsedOrdered {
         };
         // every clause holds exactly one value, which its parse held
         let found = &clause.as_values().expect("an ordered clause holds one value")[0];
-        serde_json::from_value::<T>(found.value.clone()).map(Some).map_err(|error| {
+        found.value.read::<T>().map(Some).map_err(|error| {
             ShqlParseError::new(
                 format!("'{field}' cannot hold this value: {error}"),
                 found.start,
@@ -2775,6 +2817,31 @@ pub fn is_ordered_scan(query: &str) -> bool {
     starts_with_keyword(rest.trim_start(), "UNDER")
 }
 
+/// Parse a SCAN statement's `<projection> FROM`, taking nothing where its first name is a table's
+///
+/// # Arguments
+///
+/// * `input` - What is left of the statement after its keyword and the whitespace after that
+/// * `query` - The statement, for where the name was written
+fn scan_projection(input: &mut &str, query: &str) -> Option<ParsedProjection> {
+    // the name is a projection's only once a FROM is seen after it, so nothing is taken until then
+    let mut rest = *input;
+    let start = query.len() - rest.len();
+    let name = identifier.parse_next(&mut rest).ok()?;
+    let end = query.len() - rest.len();
+    // the FROM is a word of its own
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = rest.trim_start();
+    if !starts_with_keyword(after, "FROM") {
+        return None;
+    }
+    // the table's name is what follows, past the whitespace after the FROM
+    *input = after["FROM".len()..].trim_start();
+    Some(ParsedProjection { name, start, end })
+}
+
 impl ParsedScan {
     /// Parse a complete SHQL SCAN statement (returns intermediate representation)
     ///
@@ -2812,6 +2879,9 @@ impl ParsedScan {
             }
         };
         let _ = ws.parse_next(&mut parsable);
+        // a projection, known by the FROM right after its name, which no table's name has: an ordered scan's comes
+        // only after its UNDER (F197)
+        let projection = if aggregates.is_empty() { scan_projection(&mut parsable, query) } else { None };
         // the table it reads
         let table_start = query.len() - parsable.len();
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
@@ -2825,6 +2895,14 @@ impl ParsedScan {
                 return Err(ShqlParseError::at_position(
                     "An ordered SCAN hands out entries or rows, never an aggregate",
                     at,
+                    query,
+                ));
+            }
+            // nor are its rows cut to a projection's fields: an entry is what it has in place of one
+            if projection.is_some() {
+                return Err(ShqlParseError::at_position(
+                    "An ordered SCAN hands out entries or whole rows, never a projection",
+                    query.len() - parsable.trim_start().len(),
                     query,
                 ));
             }
@@ -2919,6 +2997,7 @@ impl ParsedScan {
         Ok(ParsedScan {
             table_name,
             table_span,
+            projection,
             conditions,
             limit,
             aggregates,

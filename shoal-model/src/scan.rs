@@ -42,8 +42,9 @@ pub struct ScanPage {
     pub boundary: u64,
     /// When the scan asked for it, on one clock the scan keeps for all its pages
     pub asked: u64,
-    /// When the scan was answered it, on the same clock
-    pub answered: u64,
+    /// When the scan took its answer in, on the same clock: when it could first hold the page's boundary as a floor, and not when
+    /// the answer reached its client, which may be long before (Resolved #563)
+    pub settled: u64,
     /// The key it began after, or none for its tablet's first page
     pub after: Option<u64>,
     /// The key the next page begins after, or none once its tablet is walked
@@ -332,11 +333,11 @@ fn check_group(history: &ScanHistory, group: u64) -> Result<(), ScanViolation> {
             }
         }
     }
-    // P21: no page read below its group's floor when it was asked for
+    // P21: no page read below its group's floor when it was asked for, by the pages the scan had taken in by then
     for page in &pages {
         let floor = pages
             .iter()
-            .filter(|earlier| earlier.answered < page.asked)
+            .filter(|earlier| earlier.settled < page.asked)
             .map(|earlier| earlier.boundary)
             .max()
             .unwrap_or(0);
@@ -423,7 +424,7 @@ mod tests {
     /// * `group` - The group
     /// * `tablet` - The tablet
     /// * `boundary` - Its boundary
-    /// * `clock` - When it was asked for; it is answered one tick after
+    /// * `clock` - When it was asked for; it is taken in one tick after
     /// * `partitions` - What it handed out
     fn whole(group: u64, tablet: u16, boundary: u64, clock: u64, partitions: &[(u64, u64)]) -> ScanPage {
         ScanPage {
@@ -431,7 +432,7 @@ mod tests {
             tablet,
             boundary,
             asked: clock,
-            answered: clock + 1,
+            settled: clock + 1,
             after: None,
             next: None,
             partitions: partitions.to_vec(),
@@ -458,7 +459,7 @@ mod tests {
                 tablet: 1,
                 boundary: 10,
                 asked: 1,
-                answered: 2,
+                settled: 2,
                 after: None,
                 next: Some(key(1, 1)),
                 partitions: vec![(key(1, 1), 10)],
@@ -468,7 +469,7 @@ mod tests {
                 tablet: 1,
                 boundary: 10,
                 asked: 3,
-                answered: 4,
+                settled: 4,
                 after: Some(key(1, 1)),
                 next: None,
                 partitions: vec![(key(1, 2), 12)],
@@ -495,7 +496,7 @@ mod tests {
         let mut twice = history.clone();
         let mut again = twice.pages[3].clone();
         again.asked = 9;
-        again.answered = 10;
+        again.settled = 10;
         twice.pages.push(again);
         let refused = check(&twice).expect_err("a partition handed out twice was accepted");
         assert_eq!(refused, ScanViolation::HandedOutTwice { group: 1, key: key(3, 1) });
@@ -536,6 +537,25 @@ mod tests {
         ] {
             assert_eq!(violation.group(), 1, "{violation:?}");
         }
+    }
+
+    /// A page is held to the floors its scan had when it asked, those of the pages it had taken in: one asked while a higher page
+    /// was still to be taken in may be read below it, and one asked after may not (Resolved #563)
+    #[test]
+    fn scan_oracle_judges_a_floor_by_when_its_page_was_taken_in() {
+        // tablet 3's page read at 8, below the 10 of tablet 1's pages, the second of them taken in only at 9
+        let mut history = two_groups();
+        history.pages[3].boundary = 8;
+        history.writes[2].index = 7;
+        history.pages[0].boundary = 8;
+        history.pages[1].settled = 9;
+        // asked at 7, before that
+        assert_eq!(check(&history), Ok(()));
+        // the same page asked once it was taken in
+        history.pages[3].asked = 10;
+        history.pages[3].settled = 11;
+        let refused = check(&history).expect_err("a page below a floor its scan held was accepted");
+        assert_eq!(refused, ScanViolation::BelowFloor { group: 1, tablet: 3, boundary: 8, floor: 10 });
     }
 
     /// A scan that missed a partition it owed, handed out one never written, or left a tablet

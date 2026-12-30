@@ -49,7 +49,8 @@ note: there's an earlier shadowed binding `reader` of type `OrderedReader<'_>` t
 ## The fix
 
 1. **`parse_scan` refuses a statement naming `UNDER`** by name, pointing at `parse_ordered`'s path.
-2. **An integer literal is an `i64`, or past it a `u64`**, refused only if it fits neither (`integer_number`).
+2. **An integer literal is an `i64`, or past it a `u64`**, refused only if it fits neither (`integer_number`). Since [F183](../../features/shql-wide-integers.md) it is an
+   `i128`, or past it a `u128`.
 3. **SHQL's reader holds each row's group to the row's own identity** and refuses a row under another's.
 4. **`decode_entry`'s locals are `__shoal_`-named**, apart from any field.
 5. **A table's pending tablets are saved one at a time** (`OrderIndex::save_pending`, a permit), each copying the set
@@ -77,7 +78,7 @@ Nothing.
 | Test | What breaks if the fix is reverted |
 | --- | --- |
 | `shql_scan_under_reads_a_placement_value_in_order` (`shoal/tests/ordered_scans.rs`) | An ordered statement is bound as a table's scan |
-| `an_integer_past_an_i64_is_a_u64` (`shoal-proto/src/shared/queries/parser/tests.rs`) | A literal past an i64 is refused, or one past a u64 taken |
+| `an_integer_past_an_i64_is_a_u64` (`shoal-proto/src/shared/queries/parser/tests.rs`) | A literal past an i64 is refused, or one past a u64 taken ~~by any field~~ by a `u64`'s field |
 | `fields_named_as_the_derives_locals_read_back` (`shoal/tests/declared_order.rs`) | A table with fields named `reader`, `encoding` and `cover` does not compile |
 | `a_tablets_marks_survive_a_reopen_until_cleared` (`shoal-core/src/server/tables/storage/fs/order_index/tests.rs`) | A mark set or cleared is not what a reopen reads |
 

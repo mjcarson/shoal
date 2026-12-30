@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ [] [Black on Blue BOLD] Stats [] [Black on Green BOLD] + [] │
+[]│[White on DarkGray] 🐙[] [White on DarkGray] New query [] [Black on Blue BOLD] Stats [] [Black on Green BOLD] + [] │
 []└─┘
 [Magenta]┌Stats─┐
 [Magenta]│[BOLD]shoaladm stats · # · every #t[] [Magenta]│

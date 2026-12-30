@@ -225,6 +225,7 @@ impl Palette {
             Kind::Saved(_, Some(_)) => None,
             Kind::Saved(saved, None) => Some(Found::Open(Opened {
                 label: saved.name.clone(),
+                given: true,
                 query: saved.query.clone(),
                 cursor: saved.query.len(),
                 runs: true,

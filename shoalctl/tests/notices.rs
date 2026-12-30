@@ -55,8 +55,9 @@ macro_rules! until {
 async fn held() -> Screen {
     let mut ui = Screen::over(2_000).await;
     ui.node.answers.forget_permits(Semaphore::MAX_PERMITS);
-    // the first tab's own label has a character two columns wide, which a screen read back has a gap after
-    ui.tab().label = "Books".to_owned();
+    // a name of the test's, with no emoji, which is two columns wide and so has a gap after it in a screen read back
+    ui.tab().name.give("Books");
+    ui.tab().name.wear(None);
     ui
 }
 

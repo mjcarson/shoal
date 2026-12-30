@@ -50,6 +50,8 @@ shoaladm = { version = "0.1.0", path = "../shoaladm" }
 # used to sit here too, purely because `#[shoal::db]` named it - see F15 and known issue 54
 deepsize2 = { workspace = true }
 kanal = { workspace = true }
+# the loop's receive, which outlives a step that is given up. it is kanal alone, so it brings no runtime and no engine
+shoal-channel = { version = "0.1.0", path = "../shoal-channel" }
 
 [dev-dependencies]
 # reads back what an export wrote as CSV, as another program would

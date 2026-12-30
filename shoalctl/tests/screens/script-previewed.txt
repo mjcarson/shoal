@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ¯\_(ツ()_/¯ [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] 🐙 New query [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[Magenta]SOURCE[White] '/tmp/shoalctl-screens-#/script/films.shql' [Cyan]│

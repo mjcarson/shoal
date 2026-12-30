@@ -11,13 +11,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::serde_json::Value;
-use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, Literal, ParsedInsert, ParsedWrite, TypeValidator, WriteField, read_typed};
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
-use super::edits::read_debug;
 use super::grid::{COLUMN_CAP, CellKind, Note, cut, draw_editor, pad, value_text};
 use super::running;
 use super::value::ValueEditor;
@@ -60,7 +58,7 @@ impl FormField {
     /// * `validator` - What judges a value of its type
     /// * `shown` - The text the row shows for it, if its answer has the field
     fn copied(info: ColumnInfo, validator: TypeValidator, shown: Option<&str>) -> Self {
-        let read = shown.and_then(read_debug).filter(|value| validator(value).is_ok());
+        let read = shown.and_then(|shown| read_typed(shown, Some(validator)));
         // a value there is no telling is asked for, whether the field may be null or not
         let lost = match (shown, &read) {
             (_, Some(_)) => None,
@@ -77,7 +75,7 @@ impl FormField {
     /// # Errors
     ///
     /// A field that needs a value and has none, or whose text is no value of its type.
-    pub fn given(&self) -> Result<Option<&Value>, String> {
+    pub fn given(&self) -> Result<Option<&Literal>, String> {
         if self.typed.touched() || self.holds {
             return self.typed.value().map(Some).map_err(str::to_owned);
         }
@@ -341,7 +339,7 @@ impl Form {
         self.fields
             .iter()
             .filter(|field| field.info.has_role(ColumnRole::Partition) || field.info.has_role(ColumnRole::Sort))
-            .map(|field| WriteField::new(field.info.name, field.typed.value().cloned().unwrap_or(Value::Null)))
+            .map(|field| WriteField::new(field.info.name, field.typed.value().cloned().unwrap_or(Literal::Null)))
             .collect()
     }
 

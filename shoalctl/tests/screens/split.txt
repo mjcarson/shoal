@@ -1,10 +1,10 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ (held) [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [White on DarkGray] 🐙[Black on Green BOLD] [White on DarkGray] New query (held) [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]┌¯\_(ツt)_/¯ · Results─┐[DarkGray]┌¯\_(ツ[Magenta]─[DarkGray])_/¯ (held) · Results─┐
+[Magenta]┌🐙e New query · Results─┐[DarkGray]┌🐙[Magenta]─[DarkGray] New query (held) · Results─┐
 [Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] [Magenta]│[DarkGray]│# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │
 [Magenta]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] [Magenta]│[DarkGray]│# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │
 [Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │

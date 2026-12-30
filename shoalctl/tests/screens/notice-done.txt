@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Green] ✓ ¯\_(ツ[] [Black on Green])_/¯ [] [Black on Blue BOLD] New Tab [] [Black on Green BOLD] + [] │
+[]│[Black on Green] ✓ 🐙[] [Black on Green] Book [] [Black on Blue BOLD] 🐙[Black on Green BOLD] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│
@@ -32,7 +32,7 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
-[Magenta]│[White] [Green]┌ # · ¯\_(ツ[White] [Green])_/¯ ─┐[Magenta]│
+[Magenta]│[White] [Green]┌ # · 🐙[White] [Green] Book ─┐[Magenta]│
 [Magenta]│[White] [Green]│✓ []SCAN Book LIMIT # [Green]│[Magenta]│
 [Magenta]│[White] [Green]│ # rows in #t[] [Green]│[Magenta]│
 [Magenta]└─[Green]└─[DarkGray] space j opens it [Green]┘[Magenta]┘

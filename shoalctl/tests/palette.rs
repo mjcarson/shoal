@@ -315,7 +315,7 @@ fn state(app: &App<PaletteDbClient>) -> String {
         state += &format!(
             "\n{:?} {:?} {:?} {} {grid:?} {browser:?} export {} form {} error {} runs {}",
             tab.kind,
-            tab.label,
+            tab.name.plain().to_owned(),
             tab.query,
             tab.query_cursor,
             tab.export_prompt.is_some(),
@@ -518,7 +518,7 @@ async fn a_table_opens_its_scan_and_a_bucket_its_browser() {
     assert_eq!(listed[0], ("Film".to_owned(), "table".to_owned(), false));
     assert!(drawn(&mut app).contains("enter runs SCAN Film"), "{}", drawn(&mut app));
     press(&mut app, "enter");
-    assert_eq!((app.tabs.tabs.len(), tab(&app).query.as_str(), tab(&app).label.as_str()), (1, "SCAN Film", "Film"));
+    assert_eq!((app.tabs.tabs.len(), tab(&app).query.as_str(), tab(&app).name.plain()), (1, "SCAN Film", "Film"));
     assert!(tab(&app).elapsed().is_some() && !app.query_focused);
     press(&mut app, "ctrl-k");
     typed(&mut app, "postr");
@@ -604,7 +604,7 @@ async fn a_saved_query_is_run_as_its_own_list_runs_it() {
     until(&mut app, &with_saved(3)).await;
     typed(&mut app, "dunes");
     press(&mut app, "enter");
-    assert_eq!((app.tabs.tabs.len(), tab(&app).label.as_str()), (2, "dunes"));
+    assert_eq!((app.tabs.tabs.len(), tab(&app).name.plain()), (2, "dunes"));
     assert!(tab(&app).elapsed().is_some());
 }
 

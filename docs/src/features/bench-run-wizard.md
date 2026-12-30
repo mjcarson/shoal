@@ -86,8 +86,8 @@ The screen and the per-arm sampler both use that reader.
 - **A member that answers with no query figures** is on a build from before F65. The run warns
   about it once, by name. The capture records it as `RunResult.unfigured`, and `bench show` and
   `bench compare` print it.
-- **Figures that never answer** are recorded as `RunResult.figures_unread`, with the reason. A
-  standalone node keeps none.
+- **Figures that never answer** are recorded as `RunResult.figures_unread`, with the reason. ~~A
+  standalone node keeps none.~~ A standalone node answers its own since [F182](standalone-stats.md).
 
 ### Every metric says whether it should move
 

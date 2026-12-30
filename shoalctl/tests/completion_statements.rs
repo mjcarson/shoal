@@ -5,7 +5,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::{ShoalSortedTable, ShoalUnsortedTable};
+use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::components::{Statement, Tab, mistake};
 
 /// A table of one partition field, with fields of each role a scan may name
@@ -29,6 +29,18 @@ pub struct Film {
     pub genres: Vec<String>,
 }
 
+/// A film's title alone, as a scan may hand its rows out
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Film")]
+pub struct FilmTitle {
+    /// The film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
+}
+
 /// A sorted table with a field of its own to sum, and one named as a film's is
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
 #[rkyv(derive(Debug))]
@@ -46,6 +58,15 @@ pub struct Review {
     /// How many found it of use
     #[shoal(aggregate)]
     pub votes: u32,
+}
+
+/// A reading's value alone, whose table declares an order
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Reading")]
+pub struct ReadingValue {
+    /// The reading
+    pub value: f64,
 }
 
 /// A table that declares an order of two fields
@@ -92,10 +113,12 @@ pub struct Stills;
 #[shoal::db(client)]
 pub struct MenuDb {
     /// The films
+    #[shoal(projections(FilmTitle))]
     pub film: PersistentUnsortedTable<Film, FileSystem>,
     /// The reviews
     pub review: PersistentSortedTable<Review, FileSystem>,
     /// The readings
+    #[shoal(projections(ReadingValue))]
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
     /// The notices
     pub notice: PersistentUnsortedTable<Notice, FileSystem>,
@@ -147,7 +170,7 @@ const FUNCTIONS: [&str; 6] = ["COUNT(", "SUM(", "MIN(", "MAX(", "AVG(", "APPROX_
 #[test]
 fn a_scan_offers_its_aggregates_and_their_fields() {
     // a table is the commoner, so it is first, and no table a bucket generated is among them
-    let mut sources = vec!["Film", "Review", "Reading", "Notice"];
+    let mut sources = vec!["Film", "Review", "Reading", "Notice", "FilmTitle", "ReadingValue"];
     sources.extend(FUNCTIONS);
     assert_eq!(asked("SCAN "), sources);
     assert_eq!(asked("scan su").first().map(String::as_str), Some("sum("));
@@ -202,6 +225,27 @@ fn a_scan_offers_its_aggregates_and_their_fields() {
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title "), [","]);
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title, "), ["id", "watched", "score"]);
     assert!(asked("SCAN COUNT(*) FROM Film GROUP BY title, id, score, watched ").is_empty());
+}
+
+/// A SCAN offers the schema's projections after its tables, then the table that has the one it names, and that table's clauses but an order's
+/// ([F197](../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_offers_projections_and_the_table_each_is_of() {
+    assert_eq!(asked("SCAN Film"), ["Film", "FilmTitle"]);
+    assert_eq!(said("SCAN ", "FilmTitle"), "projection of Film");
+    assert_eq!(said("SCAN ", "ReadingValue"), "projection of Reading");
+    // a projection names no table, so its FROM is all that may follow it
+    assert_eq!(asked("SCAN FilmTitle "), ["FROM"]);
+    assert_eq!(asked("scan FilmTitle f"), ["from"]);
+    assert!(tab("SCAN FilmTitle ", false).completion.is_open());
+    // and only the table that has it after that
+    assert_eq!(asked("SCAN FilmTitle FROM "), ["Film"]);
+    assert_eq!(asked("SCAN ReadingValue FROM "), ["Reading"]);
+    // whose clauses are a scan's, but for the order's, which hands out no projection
+    assert_eq!(asked("SCAN FilmTitle FROM Film "), ["WHERE", "LIMIT"]);
+    assert_eq!(asked("SCAN ReadingValue FROM Reading "), ["WHERE", "LIMIT"]);
+    assert_eq!(asked("SCAN FilmTitle FROM Film WHERE "), ["title", "watched"]);
+    assert_eq!(asked("SCAN FilmTitle FROM Film WHERE watched = true "), ["AND", "OR", "LIMIT"]);
 }
 
 /// A scan offers a null test after an optional field, of any role, and nothing else after one that is no filter
@@ -294,6 +338,7 @@ fn an_ordered_scan_offers_placement_then_order_fields() {
 /// Statements that run, a token at a time, those the schema has no say in left to be typed
 const TOKENS: &[&[&str]] = &[
     &["SCAN", "Film"],
+    &["SCAN", "FilmTitle", "FROM", "Film", "WHERE", "watched", "=", "true", "AND", "title", "IN", "(", "'a'", ")", "LIMIT", "5"],
     &["SCAN", "Film", "WHERE", "watched", "=", "true", "OR", "watched", "=", "false", "AND", "title", "IN", "(", "'a'", ",", "'b'", ")", "LIMIT", "5"],
     &["SCAN", "COUNT(", "*", ")", ",", "AVG(", "score", ")", "FROM", "Film", "WHERE", "title", "=", "'x'", "GROUP", "BY", "watched"],
     &["SCAN", "COUNT(", "DISTINCT", "title", ")", ",", "APPROX_COUNT_DISTINCT(", "id", ")", ",", "COUNT(", "genres", ",", "id", ")", "FROM", "Film"],
@@ -349,6 +394,8 @@ fn a_statement_that_runs_keeps_the_menu_shut() {
     for whole in [
         "SCAN Film",
         "SCAN Film WHERE watched = true",
+        "SCAN FilmTitle FROM Film",
+        "SCAN FilmTitle FROM Film WHERE watched = true",
         "SCAN COUNT(*) FROM Film",
         "SCAN Notice WHERE note IS NOT NULL",
         "SCAN COUNT(*) FROM Film GROUP BY title",

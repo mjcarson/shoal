@@ -72,7 +72,7 @@ implement them.
 - `ConditionalInsert::if_absent()` is implemented for the row only. An update or a delete of a
   row that must not exist could never do anything, so neither is offered `Absent`.
 - `ConditionalWrite::if_holds(held)` holds the same writes to a value of any field, since
-  [F190](conditions-on-any-field.md).
+  [F190](conditions-on-any-field.md), a `NaN` among them since [F185](conditions-on-a-nan.md).
 
 ```rust
 // create only if nothing is there

@@ -34,7 +34,10 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 26 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md), below~~
 ~~`PROTOCOL_VERSION` is 27 since O203, below~~ ~~`PROTOCOL_VERSION` is 28 since O214, below~~
 ~~`PROTOCOL_VERSION` is 29 since F172, below~~ ~~`PROTOCOL_VERSION` is 30 since F173, below~~ ~~`PROTOCOL_VERSION` is 31 since item 537, below~~
-`PROTOCOL_VERSION` is 32 since [F190](conditions-on-any-field.md), whose cluster nodes propose a write held to any field
+`PROTOCOL_VERSION` is 39 since [F185](conditions-on-a-nan.md), whose cluster nodes propose a write held to a `NaN` only once 39
+is activated (`NAN_HELD_WIRE_VERSION`), for the reason they wait for 32. No frame moved, and every other condition keeps its bytes and its wire. 33 to 38 are each on
+their feature's page and in the table in `CLAUDE.md`.
+~~`PROTOCOL_VERSION` is 32 since~~ 32 came with [F190](conditions-on-any-field.md), whose cluster nodes propose a write held to any field
 of its row only once 32 is activated (`HELD_WIRE_VERSION`): every copy judges a condition at apply, and a build before it
 cannot read one of that kind. No frame moved at 32, and a write held by its table's filter keeps its bytes, so a cluster on
 31 rolls onto it and can roll back until it activates. 31 came with [Resolved #537](../appendix/resolved/standard-scans-granted.md), whose cluster nodes commit

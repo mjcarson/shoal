@@ -31,7 +31,7 @@ pub use network::{GroupNetwork, GroupPeer, ReplicationLink, RpcFailure, ShardNet
 pub use proposal::{BarrierAnswer, PlacementAnswer, ProposalOutcome};
 pub use report::{
     ApplyWaitEnd, ApplyWaits, GroupReport, IntegrityStats, MemberAppends, NodeReplication, OrderCheck,
-    QueryCounters, ReadStats, ReadVerb, ReplicationVerb, RoundStats, ShardReplication, SnapshotStats,
+    QueryCounters, ReadStats, ReadVerb, ReplicationVerb, RoundStats, ShardReplication, SnapshotStats, TableHolding,
 };
 pub use snapshot::{BuiltSnapshot, SnapshotAnswer, SnapshotManifest, SnapshotRpc};
 pub use types::{ApplyOutcome, CommandResult, DataConfig, Remembered, ResultKind};

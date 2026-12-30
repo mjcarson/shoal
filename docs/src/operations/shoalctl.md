@@ -306,6 +306,7 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
+      tab_emoji: false             # no animal beside a tab's name
       history: 0                   # none of the queries run kept on disk, and no session
   theme: gruvbox-dark              # what every cluster is drawn in, one of those built in or of your own
   sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
@@ -319,6 +320,7 @@ shoalctl:
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. The [theme](#themes)'s own if absent, magenta in `dark`, and drawn nowhere in a read-only session |
 | `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent: one that is built in, or [one of your own](#a-theme-of-your-own). `--theme` is over it |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `tab_emoji` | Whether a query tab has an [emoji](#tab-names) beside its name, `true` if absent |
 | `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
 | `sessions.keep`, `sessions.max_age` | How many [sessions](#resuming-a-session) are kept, 100 if absent and none for `0`, and for how long after one changed last: `36h`, `30d`, or as long as there is room if absent. An entry of `inventories` may give either alone |
@@ -444,6 +446,24 @@ With `theme: prod` in the entry of `inventories` for a cluster, that cluster alo
 | `keyword`, `value`, `punctuation` | The words of SHQL in a query, its literals, and its operators, brackets and separators |
 | `unknown` | A word in a query where a field is to be named, that the table has no field of |
 
+## Tab names
+
+Since 2026-12-26 a query tab is named after the table or bucket it last ran a query against ([F187](../features/tab-names.md)). One that ran nothing is `New query`.
+
+- **`Space ,` or a double click on a tab names it yourself**, whatever kind of tab it is. That name stays through every later query. Keeping an empty one goes back
+  to the default, which the prompt names.
+- **A [saved query](#saved-queries)'s name counts as one you gave**, so the tab it opens keeps it until you change it.
+- **A query that is refused, or a write that is only previewed, renames nothing**, nor does a `SET` or a `SOURCE`.
+- **The animal tells tabs of one table apart.** No two open tabs share one while another is free. [`tab_emoji: false`](#settings) turns them off.
+
+While a tab is named:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Keep the name |
+| `Esc` / `Ctrl-c` | Leave the name as it was |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete in it, as in the query box |
+
 ## What a tab is running
 
 Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
@@ -483,15 +503,15 @@ The time is drawn again every 100 ms while any tab runs something, and an idle U
 
 ## Notices
 
-Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its label
+Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its [name](#tab-names)
 ([`Notices`](code:shoalctl/src/notices.rs::Notices)):
 
 ```text
-┌ 1 · New Tab ─────────────────────────────────────────┐
+┌ 1 · 🐟 Movie ────────────────────────────────────────┐
 │✓ SCAN COUNT(*) FROM Movie                            │
 │  150,000 rows in 192ms                               │
 └──────────────────────────────────────────────────────┘
-┌ 2 · New Tab ─────────────────────────────────────────┐
+┌ 2 · 🐢 Movie ────────────────────────────────────────┐
 │… SCAN Movie                                          │
 │  1,000 rows so far, more to read                     │
 └──────────────────────────────────── space j opens it ┘
@@ -678,7 +698,7 @@ shoalctl -i lab.yml resume    # another cluster's; the flags may follow `resume`
 
 - **A session is named by the query that was open last**, and described by its tabs until you say what it is for with `Ctrl-e`. An
   empty description goes back to the one its tabs make. The search is over both.
-- **What comes back** is each tab with its label, its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
+- **What comes back** is each tab with its [name and its emoji](#tab-names), its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
   of the tabs, [the panes](#results-side-by-side) and [the sidebar](#the-schemas-sidebar) with their sizes. A tab says it was not run, and
   `Enter` in its query box runs it. A cluster tab, [the log](#the-log) and [the stats tab](#the-stats-tab) open again and read what they
   show, as they do when they are opened by hand.
@@ -797,6 +817,7 @@ the only file that names a key.
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
 - while [the themes](#themes) are listed: `themes` alone;
+- while [a tab is named](#tab-names): `rename_tab` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
 - while [every key is listed](#the-keys-that-work-where-the-cursor-is): `keys` alone, over any of these;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
@@ -876,6 +897,7 @@ Outside the query box:
 | `Space w` | `Space w` | Clear the query box |
 | `Space t` | `Space t` | Open a new tab |
 | `Space p` | `Space p` | Close the tab |
+| `Space ,` | `Space ,` | [Name the tab](#tab-names) |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
@@ -1124,6 +1146,7 @@ what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](c
   told by the place and not the cell, since the first may scroll a cut column into view under the pointer.
 - **A column you drag keeps its width**, whatever values come after, from 3 up to what the pane has room for. That is past the 40 a
   column is given by itself. A new query's columns start over.
+- **A double click on a tab [names it](#tab-names)**, since 2026-12-26.
 - **A click on a [notice](#notices) goes to its tab**, unless a menu or an open list is over it.
 - **What is drawn over the rows takes the click**: a preview, a form, an export's path, or an open list, which a click outside the box closes.
 
@@ -1364,13 +1387,14 @@ What is offered depends on where the cursor sits in the grammar:
 | In a write's `WHERE` | The key's fields not yet named, and `AND` only while one is left |
 | After a whole write | `IF`, and `AND` after a condition, once a letter of it is typed or by `Ctrl-Space`, so `Enter` runs the statement |
 | In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
-| At a list or map field's value, in a write | `[` or `{` |
-| After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
+| At a list or map field's value, ~~in a write~~ | `[` or `{` |
+| After `SCAN` | Every table, then every projection, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
 | Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
 | Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
 | Inside a `SELECT`'s aggregate | `*` for `COUNT(`, and the aggregate fields for the rest; then a `WHERE` as any `SELECT`'s, and no `LIMIT` |
 | After a `SCAN`'s `WHERE` | The filter fields and every optional field; then `=` and `IN` for a filter field, and `IS NULL` and `IS NOT NULL` for an optional one |
 | After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
+| After a `SCAN`'s projection | `FROM`, then the table it is of, then `WHERE` and `LIMIT` ([F197](../features/shql-scan-projection.md)) |
 | After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
 | In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
 | After `GROUP BY` | The fields that can be a key; after one, `,` and another not yet named, up to six |
@@ -1413,6 +1437,8 @@ is why what is needed comes first.
 - **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
 - Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
 - An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SHOW`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- **A `SCAN` of rows names its table's projections before its fields**, as `Film · as FilmTitle · filter title String`, until it names one or goes on to a clause
+  ([F197](../features/shql-scan-projection.md)). A narrow box leaves out the fields first.
 - `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
 
 ### The query in colour
@@ -1517,8 +1543,8 @@ back, as one [edited in its cell](#editing-a-cell) or [inserted from a form](#in
 **An `IF` holds a write to the row it was meant for** ([F189](../features/shql-conditions.md)). An update's or a delete's
 names any field that is not of the key, each with `=`, joined by `AND`. A write whose condition does not hold changes nothing and
 is told by what was found: `RowExists`, `RowMissing` or `RowMismatch`. A cluster takes conditions on filter fields
-from wire 7 and on any other from wire 32 ([F190](../features/conditions-on-any-field.md)), and one below either refuses
-them by that number.
+from wire 7, on any other from wire 32 ([F190](../features/conditions-on-any-field.md)) and on a `NaN` from wire 39
+([F185](../features/conditions-on-a-nan.md)), and one below any of these refuses them by that number.
 
 ### Editing a cell
 
@@ -1547,8 +1573,9 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 - **An update is held to the row that was shown** by an `IF` of each filter field the answer has, and of the value
   each edited field was shown holding. A row where one of them has changed is refused `RowMismatch`, and one deleted
   `RowMissing`, so **a value somebody else set since is never written over unseen**. A field you did not edit is not held,
-  nor changed. An edited field whose shown value cannot be read back is left out of the `IF`, and the preview names it.
-- **A cluster takes these from wire 32.** One below it refuses the update by that number and the edit stays staged:
+  nor changed. An edited field whose shown value cannot be read back is left out of the `IF`, and the preview names it. One shown as a `NaN` is
+  held to it since [F185](../features/conditions-on-a-nan.md), as a filter field is.
+- **A cluster takes these from wire 32**, and one whose `IF` names a `NaN` from wire 39. One below it refuses the update by that number and the edit stays staged:
   activate the wire (`shoaladm upgrade --activate`) and press `w` again.
 - **They are not a transaction.** Each row's is sent and answered on its own, eight at once. A row that lands is read back
   and shown as the node now has it. One that does not keeps its edits, in red, with the reason on the line under the
@@ -1558,8 +1585,10 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
   Closing the tab or quitting drops them without asking.
 
 A row's key and filter fields are read back out of the text the grid shows
-([`read_debug`](code:shoalctl/src/components/tab/edits.rs::read_debug)). A row with one that cannot be read, such as a struct, is refused by the field's
-name rather than guessed at. A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
+([`read_typed`](code:shoal-proto/src/shared/queries/parser/debug.rs::read_typed)). A row with one that cannot be read, ~~such as a struct,~~ is refused by the field's
+name rather than guessed at. A struct, a variant with data and a map keyed by numbers are read since [F186](../features/typed-grid-values.md), which shows each as SHQL takes it, and so is
+nearly every other type. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md), and `inf`, `-inf` and `NaN` in a float's field since
+[F184](../features/shql-nonfinite-floats.md). A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
 and nanoseconds. `shoalctl/src/components/tab/edits.rs`
 
 ### Inserting and deleting rows
@@ -1608,9 +1637,10 @@ DELETE FROM Film WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND
 
 - **A delete is held to the whole row that was shown**, by an `IF` of ~~each filter field~~ every field the answer has that is not of
   the key, since 2026-12-25. A row changed in any of them since is refused `RowMismatch` and stays, so **no change is deleted
-  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it.
+  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it. One that is a `NaN` is held to since
+  [F185](../features/conditions-on-a-nan.md).
   A key or filter field that cannot be read still refuses the row.
-- **A cluster takes these from wire 32**, as it does an edit. One below it refuses the delete by that number and the row stays:
+- **A cluster takes these from wire 32**, or 39 where the `IF` names a `NaN`, as it does an edit. One below it refuses the delete by that number and the row stays:
   activate the wire, or type a `DELETE` that names filter fields alone.
 - **A deleted row stays where it was, struck through**, until the next query. It cannot be edited, its staged edits go with
   it, and it can be copied, which is how it is put back.
@@ -1645,7 +1675,8 @@ identifier is not, so `from movie` fails while `from Movie` works.
 
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
-scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
+scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), and `SCAN MovieSummary FROM Movie` is sent that projection's
+fields alone ([F197](../features/shql-scan-projection.md)), shown a page
 at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
 cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
 10,000 rows, the line under them saying how many earlier ones it let go, and an [export](#exporting-rows) writes them all
@@ -1705,12 +1736,13 @@ key, so it will tell you which fields can be paged.
 | `IN needs at least one value for field 'x'` | An empty `IN ()` list |
 | `Trailing comma in the IN list for field 'x'` | A comma with no value after it |
 | `Expected ',' or ')' in the IN list for field 'x'` | The list was never closed |
-| `Expected a value for field 'x'` | The literal is malformed — an unterminated string, or a number too large for its type |
+| `Expected a value for field 'x'` | The literal is malformed — an unterminated string~~, or a number too large for its type~~ |
+| `it is larger than any integer type holds` | An integer past a `u128`, or below an `i128` ([F183](../features/shql-wide-integers.md)) |
 | `Unexpected trailing input` | Something follows the query, including a dangling `AND` or `OR` |
 | `Unknown table 'x'` | No table in the schema has that struct name |
 | `Unknown field 'x'` | The table has no field by that name |
 | `'x' is an update field of T, which this WHERE cannot name` | The field is marked neither partition, sort, nor filter, so it is refused by the roles it has |
-| `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type |
+| `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type, such as an integer past what it holds |
 | `Missing partition key in WHERE clause` | The query parsed but constrains no partition key |
 | `'x' is a filter field of T, and SET names update fields alone` | A `SET` named a field that is not marked `#[shoal(update)]`; the message lists those that are |
 | `A write names one row of T by its whole key, and this WHERE lacks 'x'` | An `UPDATE` or a `DELETE` named part of the key |
@@ -1827,14 +1859,15 @@ A mistake marked as it is typed offers its own in the bottom rule: `Unknown tabl
 
 | What is wrong | What is offered |
 | --- | --- |
-| A `SELECT *` with no partition key, or no `WHERE` | The `SCAN` of its filters, its `LIMIT` kept |
+| A `SELECT` with no partition key, or no `WHERE` | The `SCAN` of its filters, of the same projection if it names one, its `LIMIT` kept |
+| A `SCAN` of a projection with no `FROM` | Its `FROM` and the table it is of |
 | A field given twice by `AND` | The `IN` list of its values, each once, where the field was first named |
-| A table, bucket or field that is no name of the schema | The nearest name the clause may use |
+| A table, bucket, projection or field that is no name of the schema | The nearest name the clause may use |
 | A float with no digits on one side of its point | The float with a `0` there, `0.5` for `.5` |
 
 - **Nothing is run.** The query is there to read, `Enter` runs it, and `Ctrl-z` takes the fix back as one edit. The cursor stays where it was in the text.
 - **A `SCAN` is offered only where the binder takes it**: none for a query that names a sort key, a range or part of a key, none under `EXPLAIN`, which takes no
-  `SCAN`, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows.
+  `SCAN`~~, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows~~. A `SELECT` of a projection is offered one since [F197](../features/shql-scan-projection.md).
 - **A name is offered only where one is nearest**, at most a third of its letters away, two swapped counting as one. A field that is real, and of a role the clause does
   not take, is not misspelt and is offered nothing.
 - **A fix is of the query it was offered for** and is never put in another: the first edit takes it away with its error.
@@ -1953,7 +1986,8 @@ What a value is written as ([`RowWriter`](code:shoalctl/src/exports.rs::RowWrite
 | No value | Nothing between the commas | `null` |
 | An empty string | `""` | `""` |
 | A list, a set or a map | Its JSON, quoted as a string is | An array or an object |
-| Anything else, such as a struct | Its debug text | A string of its debug text |
+| A struct, or a variant that holds something, since [F186](../features/typed-grid-values.md) | Its JSON, quoted as a string is | An object |
+| Anything that cannot be read back | Its debug text | A string of its debug text |
 
 CSV begins with a line of the columns' names. JSON is one array with a row a line, and NDJSON a row a line. A name that comes twice has ` (2)` after it
 the second time.
@@ -2023,6 +2057,10 @@ What a CSV value is read as:
 | `""` | An empty string |
 | Anything, for a string | Its text as it is, `1917` and `[Rec]` too |
 | Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
+
+An integer keeps every digit, in CSV and JSON and inside a list or a map, up to what a `u128` holds ([F183](../features/shql-wide-integers.md)).
+An infinity or a `NaN` is the text `inf`, `-inf` or `NaN` in either format, as an export writes it, and is read as the float in a field that takes a float and no text
+([F184](../features/shql-nonfinite-floats.md)).
 
 **Rows are sent in bundles of 100**, one ending at 1 MiB of the file too. ~~32 are in flight~~ Since 2026-12-25 how many rows are in flight follows
 what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
@@ -2105,8 +2143,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
 - **Each field says its type and its roles**, a `?` after a type that may hold no value. A projection's fields are its table's. An aggregate's total
   and a listing are no table's, so theirs say nothing.
 - **A value is all there**, however long. Text keeps its own line ends and is folded after a word. A string that is a JSON object or list is laid out a
-  value a line in colour. A list or a map is on one line if that has room, else an item a line. What cannot be read back, such
-  as a struct, is drawn as it arrived.
+  value a line in colour. A list or a map is on one line if that has room, else an item a line, and so is a
+  struct since [F186](../features/typed-grid-values.md). What cannot be read back is drawn as it arrived.
 - **In the expanded rows up and down go over the fields**, then into the next row, and left and right go to the same field of the row before or
   after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
@@ -2132,7 +2170,7 @@ it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs:
 │compared with Film (held): 1 only here, 1 only there, 1 differs · 3 rows
 ```
 
-- **A split holds a copy of the rows as they are**, in a tab of its own labelled `(held)`, and the keys stay where they were
+- **A split holds a copy of the rows as they are**, in a tab of its own named after the first and `(held)`, and the keys stay where they were
   ([`Tab::held_copy`](code:shoalctl/src/components/tab.rs::Tab::held_copy)). It has no edit staged in the first, and a scan goes on in the first alone:
   the copy's line says that there was more to read. A query run in it makes it a tab like any other. With no rows to hold, the new pane has an empty tab.
 - **There may be any number of panes**, each split again either way until a half would have under 24 columns or 7 lines. Moving to the next tab goes past
@@ -2485,15 +2523,15 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
 - **A table holds** a line for each column, with its type (`?` after it if it is optional) and every role it was declared
   with, then its projections, then its [declared order](../features/declared-order.md) if it has one. A line too wide for the
   sidebar has its type and roles in the foot.
-- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table, or a column or a projection
-  of it, and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
+- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table or a column of it,
+  `SCAN <projection> FROM <table>` for a projection since [F197](../features/shql-scan-projection.md), and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
 - **`Ctrl-t` counts a table's rows** from any line of it, by the statement `SCAN COUNT(*) FROM <table>`, opened and run the same way
   ([`Sidebar::count_under_cursor`](code:shoalctl/src/components/sidebar.rs::Sidebar::count_under_cursor)). The total [moves as it
   runs](#an-aggregates-running-total). A bucket has no such statement, so its line's foot does not name the key.
 - **A declared order's scan is written and not run**, since it needs a value for each field that places a partition:
   `SCAN Reading UNDER sensor = `, the cursor where the first goes.
 - **It opens in a tab of its own**, named after the table or the bucket, unless nothing was typed or run in the active one yet.
-  So no rows, staged edits or running query are lost to it. The tab keeps that name whatever is run in it next.
+  So no rows, staged edits or running query are lost to it. ~~The tab keeps that name whatever is run in it next.~~ Since 2026-12-26 the next query run in it [names it](#tab-names).
 - **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
   comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
 
@@ -2515,7 +2553,8 @@ line under the cursor, and under that when they were read.
   `partial` over the sum of those that can be read. A member that stays down keeps the figures as they were.
 - **A zero is never drawn**, since a table just written says it as an empty one does. The line has its name alone, and the foot
   `nothing counted yet`, or the statement that opens it where no member spoke of it.
-- **A standalone node has none**, since it answers no admin read, and the foot says so.
+- ~~**A standalone node has none**, since it answers no admin read, and the foot says so.~~ **A standalone node has them too**, since
+  [F182](../features/standalone-stats.md) (2026-12-26). One built before that refuses the read, and the foot says so.
 - **A sidebar too narrow** for both drops the bytes, then the count, and never any of a name.
 
 ### From a value to a query
@@ -2560,9 +2599,10 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 - **`f o` starts at the row itself**, since `FROM` includes it, and hands out the order's entries: its placement, order and
   covered fields. `ROWS` added to the statement reads whole rows.
 - **The value is the one the row was shown with**, not one staged over it.
+- **A cell that holds a `NaN` is not searched for**, since it equals nothing and the statement would find no row. An infinity is ([F184](../features/shql-nonfinite-floats.md)).
 - **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
   field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: ~~a partition
-  key of several fields,~~ the rows past a sort key of several, and a list or a map in a `WHERE`.
+  key of several fields,~~ ~~a list or a map in a `WHERE`~~ ([F186](../features/typed-grid-values.md)) and the rows past a sort key of several.
 
 ### Browsing a bucket
 
@@ -2885,7 +2925,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 11, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 15, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 11, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2927,7 +2967,7 @@ rows.
   edited in place~~ and a cell is [edited in place](#editing-a-cell) since 2026-12-23, as rows are [inserted from a form and
   deleted from the grid](#inserting-and-deleting-rows).
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
-  name a partition key; `SCAN <table> [WHERE <filter fields and null tests>] [LIMIT n]` browses a table a page at a
+  name a partition key; `SCAN [<projection> FROM] <table> [WHERE <filter fields and null tests>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. ~~An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)).~~ An aggregate's `SCAN` draws [its total as it runs](#an-aggregates-running-total) since

@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ↻ ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] ↻ 🐙[] [Black on Blue BOLD] Book [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[Magenta]SCAN[White] Book [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│

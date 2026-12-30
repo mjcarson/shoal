@@ -6,7 +6,7 @@
 
 use winnow::prelude::*;
 
-use super::{is_ident_continue, is_total, select_from, ws, ColumnInfo, FieldRole, ParsedAggregate, Span};
+use super::{is_ident_continue, is_total, select_from, ws, ColumnInfo, FieldRole, ParsedAggregate, ParsedProjection, Span};
 use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::traits::{QuerySupport, TableSchemaSupport};
 
@@ -95,6 +95,44 @@ pub fn rename_table<S: QuerySupport>(name: &str, span: Span) -> Option<ShqlFix> 
     rename(name, span, S::table_names().iter().copied().filter(|table| !generated(table)))
 }
 
+/// Refuse a name that is no projection of the table a statement reads, naming those it has
+///
+/// # Arguments
+///
+/// * `named` - The projection as it was written
+/// * `table` - The table
+/// * `known` - The table's projections
+/// * `query` - The statement
+#[must_use]
+pub fn refused_projection(named: &ParsedProjection, table: &str, known: &[&str], query: &str) -> ShqlParseError {
+    let message = format!("'{}' is not a projection of {table}. Its projections are: {known:?}", named.name);
+    let span = (named.start, named.end);
+    // one that is nearly one of them is most likely meant as it
+    ShqlParseError::new(message, span.0, span.1, query).with_fix(rename(&named.name, span, known.iter().copied()))
+}
+
+/// Refuse a `SCAN` whose table is none of the schema's, saying so of a projection that was given no `FROM`
+/// ([F197](../../../../../docs/src/features/shql-scan-projection.md))
+///
+/// # Arguments
+///
+/// * `name` - The table as it was written
+/// * `span` - Where it was written
+/// * `query` - The statement
+#[must_use]
+pub fn refused_scan_table<S: QuerySupport>(name: &str, span: Span, query: &str) -> ShqlParseError {
+    // a projection alone names no table, though only one table has it
+    if let Some((projection, table)) = S::projection_names().iter().find(|(projection, _)| *projection == name) {
+        let from = format!("{projection} FROM {table}");
+        // the clauses after it are the table's to judge, so the fix is offered only where they pass
+        let fix = ShqlFix::new(span.0, span.1, from.clone());
+        let taken = fix.apply(query).is_some_and(|scan| S::parse_scan(&scan).is_ok());
+        let message = format!("'{name}' is a projection of {table}, not a table: SCAN {from}");
+        return ShqlParseError::new(message, span.0, span.1, query).with_fix(taken.then_some(fix));
+    }
+    ShqlParseError::new(format!("Unknown table '{name}'"), span.0, span.1, query).with_fix(rename_table::<S>(name, span))
+}
+
 /// The fix of a misspelt field of a `WHERE`: the nearest that clause may name
 ///
 /// A field the table has is no misspelling, whatever its role, so it is offered none.
@@ -153,8 +191,8 @@ pub fn rename_column<T: TableSchemaSupport>(name: &str, span: Span, usable: impl
 /// Offer the `SCAN` of its filters with the refusal of a `SELECT` that names no partition key
 ///
 /// It is offered only where the binder takes it, so never for a `SELECT` that names a key, a range or a table no scan reaches, or that is
-/// wrong in another way too. Nor is it for one that names a projection, since a `SCAN` answers whole rows. One of aggregates is
-/// offered the `SCAN` of the same ones.
+/// wrong in another way too. One of a projection is offered the `SCAN` of that projection
+/// ([F197](../../../../../docs/src/features/shql-scan-projection.md)), and one of aggregates the `SCAN` of the same ones.
 ///
 /// # Arguments
 ///
@@ -175,12 +213,13 @@ pub fn offer_scan<S: QuerySupport>(error: ShqlParseError, query: &str) -> ShqlPa
         let taken = fix.apply(query).is_some_and(|scan| S::parse_scan(&scan).is_ok());
         return error.with_fix(taken.then_some(fix));
     }
-    // only a `SELECT *` asks for what a scan answers
-    let Ok((None, table)) = select_from.parse_next(&mut parsable) else {
+    let Ok((projection, table)) = select_from.parse_next(&mut parsable) else {
         return error;
     };
+    // a scan names its projection as a SELECT does, and whole rows by naming none
+    let source = projection.map_or_else(|| table.clone(), |projection| format!("{projection} FROM {table}"));
     // the clauses after the table are written alike in both, so they stay as they are
-    let fix = ShqlFix::new(start, query.len() - parsable.len(), format!("SCAN {table}"));
+    let fix = ShqlFix::new(start, query.len() - parsable.len(), format!("SCAN {source}"));
     let taken = fix.apply(query).is_some_and(|scan| S::parse_scan(&scan).is_ok());
     error.with_fix(taken.then_some(fix))
 }

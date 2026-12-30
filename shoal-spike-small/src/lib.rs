@@ -61,7 +61,7 @@ pub struct StripeRow {
 }
 
 /// The label a stripe chunk carries: the row's sequence and a tag from the write's identity
-#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize, DeepSizeOf, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize, DeepSizeOf, serde::Serialize, serde::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct Label {
     /// The sequence of the write that last changed the chunk

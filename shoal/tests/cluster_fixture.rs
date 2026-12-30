@@ -35277,7 +35277,8 @@ async fn a_scan_beside_writes_is_held_to_the_oracle() -> Result<(), FixtureError
             tablet: number("tablet").expect("a page's tablet") as u16,
             boundary: number("boundary").expect("a page's boundary"),
             asked: number("asked").expect("when a page was asked"),
-            answered: number("answered").expect("when a page was answered"),
+            // the verb asks a page at a time, each once it has the last
+            settled: number("answered").expect("when a page was answered"),
             after: number("after"),
             next: number("next"),
             partitions,
@@ -36637,7 +36638,8 @@ fn scan_history(
                 tablet: read.tablet,
                 boundary,
                 asked: nanos(facts.asked),
-                answered: nanos(facts.answered),
+                // a floor is the scan's once it took the page in, and not as its answer came (Resolved #563)
+                settled: nanos(facts.settled),
                 after: read.after,
                 next: read.next,
                 partitions,

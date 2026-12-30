@@ -14,9 +14,11 @@
 //!    `QuerySupport` impl for the tables and fields it knows about. It is only available with
 //!    the `shql-complete` feature since it fuzzy matches with `nucleo-matcher`.
 
+#[cfg(feature = "shql-complete")]
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{is_ident_continue, is_ident_start};
+use super::{is_ident_continue, is_ident_start, nonfinite};
 use crate::shared::levels::LatencyLevel;
 
 #[cfg(feature = "shql-complete")]
@@ -24,10 +26,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 #[cfg(feature = "shql-complete")]
 use nucleo_matcher::{Config, Matcher};
 #[cfg(feature = "shql-complete")]
-use serde_json::Value;
-
-#[cfg(feature = "shql-complete")]
-use super::{ColumnInfo, ColumnRole, FieldRole, TypeValidator};
+use super::{ColumnInfo, ColumnRole, FieldRole, Literal, TypeValidator};
 #[cfg(feature = "shql-complete")]
 use crate::shared::traits::QuerySupport;
 
@@ -255,9 +254,30 @@ fn is_literal(token: &Token) -> bool {
     match token {
         Token::String | Token::Number => true,
         // the literals that are spelled as words
-        Token::Ident(word) => ["true", "false", "null"].iter().any(|literal| is_keyword(word, literal)),
+        Token::Ident(word) => is_literal_word(word),
         _ => false,
     }
+}
+
+/// Whether a word is a literal: a boolean, a null, an infinity or a `NaN`
+///
+/// # Arguments
+///
+/// * `word` - The word, in any case
+pub(super) fn is_literal_word(word: &str) -> bool {
+    ["true", "false", "null"].iter().any(|literal| is_keyword(word, literal)) || nonfinite(word).is_some()
+}
+
+/// How long the infinity some text begins with is, if a sign and then the whole of its word are there
+///
+/// # Arguments
+///
+/// * `text` - The text
+fn signed_infinity(text: &str) -> Option<usize> {
+    // one with no sign is a word as any other is
+    let word = text.strip_prefix(['-', '+'])?;
+    let len = text.len() - word.trim_start_matches(is_ident_continue).len();
+    nonfinite(&text[..len]).map(|_| len)
 }
 
 /// The table an aggregate being typed is of, from the `FROM` after the cursor, if there is one
@@ -382,6 +402,12 @@ pub(super) fn tokenize_placed(head: &str) -> Vec<(Token, Range<usize>)> {
                     chars.next();
                 }
                 Token::Ident(head[index..end].to_string())
+            }
+            // an infinity and the sign before it, which are one number
+            _ if signed_infinity(&head[index..]).is_some() => {
+                // the sign is taken already, and the word goes on for as long as one does
+                while chars.next_if(|(_, next)| is_ident_continue(*next)).is_some() {}
+                Token::Number
             }
             // a numeric literal, which can't start an identifier so it must be a number
             _ => {
@@ -626,6 +652,8 @@ pub(super) struct Walk {
     scanning: scan::ScanWalk,
     /// How far they have got as a `SHOW`
     showing: show::ShowWalk,
+    /// How many lists and maps of a read's value are still open
+    nested: usize,
 }
 
 impl Default for Walk {
@@ -636,6 +664,7 @@ impl Default for Walk {
             writing: WriteWalk::default(),
             scanning: scan::ScanWalk::default(),
             showing: show::ShowWalk::default(),
+            nested: 0,
         }
     }
 }
@@ -652,6 +681,23 @@ impl Walk {
         let current = std::mem::replace(&mut self.expecting, Expecting::Nothing);
         // there is no recovering from a malformed statement, and nothing after a finished one
         if current == Expecting::Nothing {
+            return;
+        }
+        // a read's value may be a list or a map, which ends once every one it opened is closed
+        if matches!(current, Expecting::Value { .. } | Expecting::ValueList { .. })
+            && (self.nested > 0 || matches!(token, Token::OpenNested))
+        {
+            match token {
+                Token::OpenNested => self.nested += 1,
+                Token::CloseNested => self.nested -= 1,
+                // anything may be between its brackets
+                _ => (),
+            }
+            self.expecting = match current {
+                open if self.nested > 0 => open,
+                Expecting::ValueList { field } => Expecting::ListContinuation { field },
+                _ => self.scanning.settle(Expecting::Continuation),
+            };
             return;
         }
         // a write has a walk of its own past its first keyword, and so do a scan with a listing, and a SHOW
@@ -706,24 +752,14 @@ impl Walk {
             (Expecting::OpenList { field }, Token::OpenParen) => Expecting::ValueList { field },
             // a literal value, completing this condition
             (Expecting::Value { .. }, Token::String | Token::Number) => Expecting::Continuation,
-            // a bare true/false/null literal, which also completes this condition
-            (Expecting::Value { .. }, Token::Ident(word))
-                if is_keyword(word, "true")
-                    || is_keyword(word, "false")
-                    || is_keyword(word, "null") =>
-            {
-                Expecting::Continuation
-            }
+            // a literal that is a word, which also completes this condition
+            (Expecting::Value { .. }, Token::Ident(word)) if is_literal_word(word) => Expecting::Continuation,
             // a literal value inside a list, which can be followed by another
             (Expecting::ValueList { field }, Token::String | Token::Number) => {
                 Expecting::ListContinuation { field }
             }
-            // a bare true/false/null literal inside a list
-            (Expecting::ValueList { field }, Token::Ident(word))
-                if is_keyword(word, "true")
-                    || is_keyword(word, "false")
-                    || is_keyword(word, "null") =>
-            {
+            // a literal that is a word inside a list
+            (Expecting::ValueList { field }, Token::Ident(word)) if is_literal_word(word) => {
                 Expecting::ListContinuation { field }
             }
             // a comma joining another value onto this list
@@ -801,13 +837,13 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             break;
         }
     }
-    let Walk { expecting, writing, .. } = walk;
+    let Walk { expecting, writing, nested, .. } = walk;
     // an aggregate's table comes after it, so look for it past the cursor
     if matches!(expecting, Expecting::Scan(ExpectingScan::Argument { .. })) {
         context.table = table_after(&query[cursor..]);
     }
     // inside a list or a map anything could be typed, so there is nothing to offer
-    context.expecting = if writing.nested > 0 { Expecting::Nothing } else { expecting };
+    context.expecting = if writing.nested + nested > 0 { Expecting::Nothing } else { expecting };
     context
 }
 
@@ -943,10 +979,10 @@ pub(super) fn short_type_name(name: &str) -> String {
 fn probe_type_name(validator: TypeValidator) -> Option<String> {
     // try one literal of each shape until one of them deserializes
     [
-        Value::Bool(true),
-        Value::Number(0.into()),
-        Value::String(String::new()),
-        Value::Null,
+        Literal::Bool(true),
+        Literal::Int(0),
+        Literal::String(String::new()),
+        Literal::Null,
     ]
     .iter()
     .find_map(|value| validator(value).ok())
@@ -963,7 +999,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
     // build the literals this field accepts
     let mut suggestions = Vec::new();
     // booleans are the only values we can offer in full
-    if let Ok(name) = validator(&Value::Bool(true)) {
+    if let Ok(name) = validator(&Literal::Bool(true)) {
         let detail = short_type_name(&name);
         suggestions.push(Suggestion::new(
             "true",
@@ -973,7 +1009,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
         suggestions.push(Suggestion::new("false", SuggestionKind::Value, detail));
     }
     // a nullable field can be matched against null
-    if let Ok(name) = validator(&Value::Null) {
+    if let Ok(name) = validator(&Literal::Null) {
         suggestions.push(Suggestion::new(
             "null",
             SuggestionKind::Value,
@@ -981,7 +1017,7 @@ fn value_suggestions(validator: TypeValidator) -> Vec<Suggestion> {
         ));
     }
     // a string field at least gets its opening quote
-    if let Ok(name) = validator(&Value::String(String::new())) {
+    if let Ok(name) = validator(&Literal::String(String::new())) {
         suggestions.push(Suggestion::new(
             "'",
             SuggestionKind::Value,
@@ -1079,12 +1115,17 @@ fn is_keyed(column: &ColumnInfo) -> bool {
 /// * `field` - The field
 #[cfg(feature = "shql-complete")]
 fn field_values<S: QuerySupport>(context: &CompletionContext, field: &str) -> Vec<Suggestion> {
-    context
-        .table
-        .as_ref()
-        .and_then(|table| S::table_field_validator(table, field))
-        .map(value_suggestions)
-        .unwrap_or_default()
+    let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {
+        return Vec::new();
+    };
+    let mut values = value_suggestions(validator);
+    // the opening of a list or a map, where the field is one
+    for (opening, empty) in [("[", Literal::List(Vec::new())), ("{", Literal::Map(BTreeMap::new()))] {
+        if let Ok(name) = validator(&empty) {
+            values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
+        }
+    }
+    values
 }
 
 /// Build every candidate that could follow the cursor in a part only a write has
@@ -1162,19 +1203,8 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
         ExpectingWrite::InsertEnd => optional("IF"),
         ExpectingWrite::Not => vec![keyword_suggestion("NOT", &context.word)],
         ExpectingWrite::Exists => vec![keyword_suggestion("EXISTS", &context.word)],
-        // the literals this field will accept, with the opening of a list or a map where it is one
-        ExpectingWrite::Value { field } => {
-            let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {
-                return Vec::new();
-            };
-            let mut values = value_suggestions(validator);
-            for (opening, empty) in [("[", Value::Array(Vec::new())), ("{", Value::Object(serde_json::Map::new()))] {
-                if let Ok(name) = validator(&empty) {
-                    values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
-                }
-            }
-            values
-        }
+        // the literals this field will accept
+        ExpectingWrite::Value { field } => field_values::<S>(context, field),
     }
 }
 
@@ -1225,6 +1255,13 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
     }
 }
 
+/// Every projection of the schema, each with the table it is of
+#[cfg(feature = "shql-complete")]
+fn projections<S: QuerySupport>() -> impl Iterator<Item = Suggestion> {
+    let named = S::projection_names().iter();
+    named.map(|(projection, table)| Suggestion::new(*projection, SuggestionKind::Projection, format!("projection of {table}")))
+}
+
 /// Build every candidate that could follow the cursor, before any filtering
 ///
 /// # Arguments
@@ -1257,13 +1294,7 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
         // so every projection is offered and binding is what rejects one of another table
         Expecting::Star => {
             std::iter::once(Suggestion::new("*", SuggestionKind::Keyword, "all columns"))
-                .chain(S::projection_names().iter().map(|(projection, table)| {
-                    Suggestion::new(
-                        *projection,
-                        SuggestionKind::Projection,
-                        format!("projection of {table}"),
-                    )
-                }))
+                .chain(projections::<S>())
                 // or for totals of them, and no row at all (F195)
                 .chain(scan::functions(&context.word, true))
                 .collect()

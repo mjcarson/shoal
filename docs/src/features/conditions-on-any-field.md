@@ -78,16 +78,18 @@ is held to every field shown that is not of its key, since 2026-12-25.
 - **Every field's type must be `PartialEq` with itself.** The row need not be. A schema with a field that is not stops
   compiling, with the error at that field.
 - **Equality alone** ([todos](../appendix/todos.md#conditions-beyond-equality)).
-- **A `NaN` never equals itself**, so a write held to one is always refused.
+- ~~**A `NaN` never equals itself**, so a write held to one is always refused. shoalctl holds none to one ([F184](shql-nonfinite-floats.md)).~~ Since
+  [F185](conditions-on-a-nan.md) `if_holds` makes a condition of another kind of values with a `NaN` in them, from wire 39. A `Holds` is judged as it was.
 - **An `Update` changes no field it is not given**, so a change somebody made to another field is neither refused nor
   written over. Name the field to hold it too.
 - ~~**shoalctl's deletes are held to filter fields alone.** A row changed in any other field since it was shown is deleted,
   which its preview says.~~ They are held to every field shown since 2026-12-25.
-- **shoalctl holds nothing to a value it cannot read back**, such as a struct's, nor a delete to a field its answer does not
+- **shoalctl holds nothing to a value it cannot read back**, ~~such as a struct's~~ which few are since [F186](typed-grid-values.md), nor a delete to a field its answer does not
   show. The preview names the field.
 
 ## Invariants to uphold
 
+- **What `is_held` answers never changes**, since a `Holds` in a log is judged again at replay ([F185](conditions-on-a-nan.md)).
 - **`is_held` and `is_held_archived` judge every row alike**, or a replica holding the row resident and one holding it on
   disk part ways at the same log entry.
 - **A cluster never proposes a `Holds` below wire 32.** `WriteCondition::wire` names what each kind needs, so a new kind
@@ -120,5 +122,5 @@ A `Holds` costs the read of the fields it names.
 
 ## Related
 
-[F68](conditional-writes.md), the conditions; [F189](shql-conditions.md), the `IF`;
+[F68](conditional-writes.md), the conditions; [F185](conditions-on-a-nan.md), one held to a `NaN`; [F189](shql-conditions.md), the `IF`;
 [rolling compatibility](rolling-compatibility.md), the wire versions; [shoalctl](../operations/shoalctl.md#editing-a-cell).

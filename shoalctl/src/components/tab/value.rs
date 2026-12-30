@@ -3,8 +3,7 @@
 //! A cell being edited and a field of the form a row is inserted from are both one of these, so what a field takes is
 //! judged the same in each.
 
-use shoal::serde_json::Value;
-use shoal::shared::queries::parser::{self, ColumnInfo, TypeValidator};
+use shoal::shared::queries::parser::{self, ColumnInfo, Literal, TypeValidator};
 
 use super::typed::TypedText;
 use crate::keymap::Action;
@@ -23,7 +22,7 @@ pub struct ValueEditor {
     /// Whether anything was typed, since text left alone changes nothing
     touched: bool,
     /// The value the text is, or why it is none the field's type can hold
-    value: Result<Value, String>,
+    value: Result<Literal, String>,
 }
 
 impl ValueEditor {
@@ -35,11 +34,11 @@ impl ValueEditor {
     /// * `validator` - What judges a value of its type
     /// * `holds` - The value it holds, if it has one
     #[must_use]
-    pub fn open(info: &ColumnInfo, validator: TypeValidator, holds: Option<Value>) -> Self {
+    pub fn open(info: &ColumnInfo, validator: TypeValidator, holds: Option<Literal>) -> Self {
         // a string is typed by its characters and anything else as its literal
         let text = match &holds {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Null) if takes_any_text(validator) => String::new(),
+            Some(Literal::String(text)) => text.clone(),
+            Some(Literal::Null) if takes_any_text(validator) => String::new(),
             Some(value) => parser::literal(value),
             None => String::new(),
         };
@@ -52,7 +51,7 @@ impl ValueEditor {
             validator,
             typed: TypedText::new(text),
             touched: false,
-            value: Ok(holds.unwrap_or(Value::Null)),
+            value: Ok(holds.unwrap_or(Literal::Null)),
         }
     }
 
@@ -85,7 +84,7 @@ impl ValueEditor {
     /// # Errors
     ///
     /// What the field takes, which the text is not.
-    pub fn value(&self) -> Result<&Value, &str> {
+    pub fn value(&self) -> Result<&Literal, &str> {
         self.value.as_ref().map_err(String::as_str)
     }
 
@@ -140,11 +139,11 @@ impl ValueEditor {
     ///
     /// When its type has to hold one.
     pub fn set_null(&mut self) -> Result<(), String> {
-        if (self.validator)(&Value::Null).is_err() {
+        if (self.validator)(&Literal::Null).is_err() {
             return Err(format!("{} takes {}, and never null", self.field, self.takes));
         }
         self.touched = true;
-        self.value = Ok(Value::Null);
+        self.value = Ok(Literal::Null);
         Ok(())
     }
 
@@ -161,7 +160,7 @@ impl ValueEditor {
 /// * `validator` - What judges a value of the type
 fn takes_any_text(validator: TypeValidator) -> bool {
     // a time or a variant is a string too, though never an empty one
-    validator(&Value::String(String::new())).is_ok()
+    validator(&Literal::String(String::new())).is_ok()
 }
 
 /// Read what was typed as a value of a type, if it is one
@@ -170,8 +169,8 @@ fn takes_any_text(validator: TypeValidator) -> bool {
 ///
 /// * `text` - What was typed
 /// * `validator` - What judges a value of the type
-fn typed_value(text: &str, validator: TypeValidator) -> Option<Value> {
-    let bare = Value::String(text.to_owned());
+fn typed_value(text: &str, validator: TypeValidator) -> Option<Literal> {
+    let bare = Literal::String(text.to_owned());
     // text typed for a string is that string, whatever it reads as
     let literal = match takes_any_text(validator) {
         true => None,

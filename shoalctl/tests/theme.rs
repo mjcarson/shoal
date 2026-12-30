@@ -16,7 +16,7 @@ use shoal::shared::objects::Attributes;
 use shoal::shared::protocol::object::ObjectOutcome;
 use shoalctl::AppEvent;
 use shoalctl::app::{App, Mode};
-use shoalctl::components::{PageRead, ScanRead, StatusBar};
+use shoalctl::components::{OCEAN, OTHERS, PageRead, ScanRead, StatusBar};
 use shoalctl::guard::Access;
 use shoalctl::history::{Event as Kept, History, Place};
 use shoalctl::keymap::{Action, Preset};
@@ -92,6 +92,11 @@ fn settled(text: &str) -> String {
             // a spinner is at any of its marks, and a watch between two runs has one of its own
             '⠀'..='⣿' | '↻' => {
                 settled.push('↻');
+                next.len_utf8()
+            }
+            // a tab's emoji is picked at random
+            _ if OCEAN.contains(&next) || OTHERS.contains(&next) => {
+                settled.push(OCEAN[0]);
                 next.len_utf8()
             }
             _ => {
@@ -441,6 +446,11 @@ async fn what_is_opened_over_it_is_drawn_as_it_was() {
     shot!(ui, "palette");
     typed(&mut ui, "screen");
     shot!(ui, "palette-not-from-here");
+    ui.press(KeyCode::Esc);
+    // the name of the tab, typed over the rows
+    ui.app.perform(Action::RenameTab);
+    typed(&mut ui, "mine");
+    shot!(ui, "rename");
     ui.press(KeyCode::Esc);
     // a history, with nothing typed, a match and none
     let mut history = History::default();

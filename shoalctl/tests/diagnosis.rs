@@ -9,7 +9,7 @@ use deepsize2::DeepSizeOf;
 use films::{PATIENCE, Session, film};
 use ratatui::style::Modifier;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::{ShoalSortedTable, ShoalUnsortedTable};
+use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::AppEvent;
 use shoalctl::components::{Diagnosis, PAUSE, Statement, TabKind, mistake};
 use std::time::{Duration, Instant};
@@ -36,6 +36,18 @@ pub struct Film {
     pub score: f64,
     /// A note, which has no role and may be left out
     pub note: Option<String>,
+}
+
+/// A film's title alone, as a scan may hand its rows out
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Film")]
+pub struct FilmTitle {
+    /// The film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
 }
 
 /// A table whose partition and sort keys are each of two fields
@@ -79,6 +91,32 @@ pub struct Reading {
     pub value: f64,
 }
 
+/// Where a stop is
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DeepSizeOf, Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
+#[rkyv(compare(PartialEq), derive(Debug))]
+pub struct Place {
+    /// The street it is on
+    pub street: String,
+    /// The number in it
+    pub number: u32,
+}
+
+/// A table keyed by bytes, with a filter field that is a struct and one that is a list
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "SchemaDb")]
+pub struct Stop {
+    /// The code on its sign
+    #[shoal(partition)]
+    pub code: Vec<u8>,
+    /// Where the stop is
+    #[shoal(filter)]
+    pub place: Place,
+    /// The lines that stop there
+    #[shoal(filter)]
+    pub lines: Vec<u32>,
+}
+
 /// Names the bucket the films' posters are in
 pub struct Posters;
 
@@ -86,11 +124,14 @@ pub struct Posters;
 #[shoal::db(client)]
 pub struct SchemaDb {
     /// The films
+    #[shoal(projections(FilmTitle))]
     pub film: PersistentUnsortedTable<Film, FileSystem>,
     /// The seats
     pub seat: PersistentSortedTable<Seat, FileSystem>,
     /// The readings
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
+    /// The stops
+    pub stop: PersistentUnsortedTable<Stop, FileSystem>,
     /// The films' posters
     pub posters: Bucket<Posters>,
 }
@@ -127,8 +168,14 @@ const GOOD: &[&str] = &[
     "SELECT * FROM Seat WHERE cinema = 1 AND screen = 2",
     "SELECT * FROM Seat WHERE taken_by = 'me' AND number IN (1, 2) AND row = 'a' AND cinema = 1 AND screen = 2",
     "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
+    "SELECT * FROM Stop WHERE code = [1, 2] AND place = {'street': 'it''s, a}', 'number': 3} AND lines = [1, 22] LIMIT 4",
+    "SELECT * FROM Stop WHERE code IN ([1], [2, 3])",
+    "SCAN Stop WHERE lines = [] OR lines = [7]",
     "SCAN Film",
     "SCAN Film WHERE watched = false LIMIT 5",
+    "SCAN FilmTitle FROM Film",
+    "scan FilmTitle\nfrom Film where watched = true and note is null limit 5;",
+    "WATCH 5s SCAN FilmTitle FROM Film",
     "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
     "SCAN COUNT(*) FROM Film GROUP BY watched, title",
     "SCAN Film WHERE note IS NULL AND watched = true LIMIT 5",
@@ -142,6 +189,13 @@ const GOOD: &[&str] = &[
     "UPDATE Film SET title = 'a', overview = 'b' WHERE id = 1 IF watched = true AND score = 2.5",
     "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -2.5e-3 AND watched = true",
     "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1E+9)",
+    // a whole number is a float's too, however large
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -170141183460469231731687303715884105728",
+    // and so is a word that is a float
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -infinity AND watched = true",
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = inf",
+    "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', +INF)",
+    "DELETE FROM Film WHERE id = 1 IF score = NaN",
     "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a' AND number = 3 IF taken_by = null",
     "LIST Posters",
     "LIST Posters LIMIT 100",
@@ -200,6 +254,12 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT COUNT(*) FROM Flim WHERE id = 1", "Flim"),
         ("SCAN Flim UNDER sensor = 1", "Flim"),
         ("UPDATE Flim SET title = 'a' WHERE id = 1", "Flim"),
+        // a projection of no such table, one the table has not, and one that is given no FROM at all
+        ("SCAN FilmTitle FROM Flim", "Flim"),
+        ("SCAN FilmTitel FROM Film", "FilmTitel"),
+        ("SCAN FilmTitle FROM Seat", "FilmTitle"),
+        ("SCAN FilmTitle WHERE watched = true", "FilmTitle"),
+        ("SCAN FilmTitle FRMO", "FRMO"),
         // a field tested for a value it always has, and one tested where only a scan does
         ("SCAN Film WHERE title IS NULL", "title"),
         ("SELECT * FROM Film WHERE id = 1 AND note IS NOT NULL", "note"),
@@ -224,18 +284,29 @@ fn a_mistake_is_marked_where_it_is() {
         ("SCAN PostersObjectMeta", "PostersObjectMeta"),
         // a field the table has not, or whose role the clause does not take
         ("SELECT * FROM Film WHERE bogus = 1", "bogus"),
+        // an integer past its field's type, and one past every type's, each marked whole
+        ("SELECT * FROM Film WHERE id = 18446744073709551616", "18446744073709551616"),
+        ("SELECT * FROM Film WHERE id = 340282366920938463463374607431768211456", "340282366920938463463374607431768211456"),
         ("SELECT * FROM Film WHERE id = 1 AND overview = 'a'", "overview"),
         ("SELECT * FROM Seat WHERE cinema = 1 AND bogus = 2", "bogus"),
         // a value its field cannot hold, and a comparison there is none of
         ("SELECT * FROM Film WHERE id = 'a'", "'a'"),
         ("SELECT * FROM Film WHERE watched = 1", "1"),
         ("SELECT * FROM Film WHERE id != 1", "!= 1"),
+        // a list and a struct whose values are none of their types'
+        ("SCAN Stop WHERE lines = ['a']", "['a']"),
+        ("SELECT * FROM Stop WHERE code = [1, 256] LIMIT 5", "[1, 256]"),
+        ("SELECT * FROM Stop WHERE place = {'street': 'a'} AND code = [1]", "{'street': 'a'}"),
         // a number no digit typed after it makes a float, and one left before it was whole
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = .5", ".5"),
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e400", "1e400"),
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 5. ", "5."),
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e- AND watched = true", "1e-"),
         ("SELECT * FROM Film WHERE id = 1e9", "1e9"),
+        // a float that is a word, given to a field that is none
+        ("SELECT * FROM Film WHERE id = -inf", "-inf"),
+        ("SELECT * FROM Film WHERE id = 1 AND title = inf LIMIT 5", "inf"),
+        ("DELETE FROM Film WHERE id = 1 IF watched = NaN AND score = 1.0", "NaN"),
         // a mistake early in a query of several lines, on its own line alone
         ("SELECT * FROM Film WHERE id != 1\nLIMIT 5", "!= 1"),
         // shoalctl's own statements, once the word is left

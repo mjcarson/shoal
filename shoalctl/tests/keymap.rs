@@ -117,26 +117,26 @@ async fn closing_the_first_tab_shows_the_next() {
     app.tabs.add_tab();
     app.tabs.add_tab();
     for (tab, label) in app.tabs.tabs.iter_mut().zip(["one", "two", "three"]) {
-        tab.label = label.to_owned();
+        tab.name.give(label);
     }
     // the first closed, the second is shown rather than the third
     app.tabs.set_active(0);
     press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
     assert_eq!(
-        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        app.tabs.get_active().map(|tab| tab.name.plain()),
         Some("two")
     );
     // the first of two closed, the other is shown
     press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
     assert_eq!(
-        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        app.tabs.get_active().map(|tab| tab.name.plain()),
         Some("three")
     );
     // and the last of several closed, the one before it is shown
     app.tabs.add_tab();
     press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
     assert_eq!(
-        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        app.tabs.get_active().map(|tab| tab.name.plain()),
         Some("three")
     );
 }
@@ -150,8 +150,8 @@ async fn closing_the_first_of_two_tabs_shows_the_other() {
     app.tabs.set_active(0);
     press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
     assert_eq!(
-        app.tabs.get_active().map(|tab| tab.label.as_str()),
-        Some("New Tab")
+        app.tabs.get_active().map(|tab| tab.name.plain()),
+        Some("New query")
     );
 }
 
@@ -923,6 +923,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "List the saved queries" => app.contexts() == [Context::Saved],
                     "List the sessions kept, to resume one" => app.contexts() == [Context::Sessions],
                     "List the themes, each drawn as the cursor comes to it" => app.contexts() == [Context::Themes],
+                    "Name the tab" => app.contexts() == [Context::RenameTab],
                     "Find an action, a table or a saved query" => app.contexts() == [Context::Palette],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused

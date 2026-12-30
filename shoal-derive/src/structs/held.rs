@@ -88,3 +88,69 @@ pub fn archived_checks(all_fields: &[(syn::Ident, syn::Type)]) -> Vec<proc_macro
         })
         .collect()
 }
+
+/// Build each field's check of a row, for `is_held_same` ([F185](../../../docs/src/features/conditions-on-a-nan.md))
+///
+/// Each is by `HeldProbe`, which asks the field's type if it tells a `NaN` that is the same, and compares by its equality
+/// if it does not.
+///
+/// # Arguments
+///
+/// * `all_fields` - Every field of the row (ident, type)
+pub fn same_checks(all_fields: &[(syn::Ident, syn::Type)]) -> Vec<proc_macro2::TokenStream> {
+    all_fields
+        .iter()
+        .map(|(ident, ty)| {
+            quote_spanned! {ty.span()=>
+                if let Some(expected) = &held.#ident {
+                    if !(&::shoal::shared::queries::HeldProbe::<#ty>::new()).is_same(expected, &row.#ident) {
+                        return false;
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Build each field's check of an archived row, for `is_held_same_archived`
+///
+/// A field named is read out of the archive and compared as `is_held_same` compares it, as [`archived_checks`] does.
+///
+/// # Arguments
+///
+/// * `all_fields` - Every field of the row (ident, type)
+pub fn same_archived_checks(all_fields: &[(syn::Ident, syn::Type)]) -> Vec<proc_macro2::TokenStream> {
+    all_fields
+        .iter()
+        .map(|(ident, ty)| {
+            quote_spanned! {ty.span()=>
+                if let Some(expected) = &held.#ident {
+                    let found = ::shoal::rkyv::deserialize::<#ty, ::shoal::rkyv::rancor::Error>(&row.#ident);
+                    if !found.is_ok_and(|found| (&::shoal::shared::queries::HeldProbe::<#ty>::new()).is_same(expected, &found)) {
+                        return false;
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Build each field's check for a `NaN` in what it is held to, for `names_nan`
+///
+/// # Arguments
+///
+/// * `all_fields` - Every field of the row (ident, type)
+pub fn nan_checks(all_fields: &[(syn::Ident, syn::Type)]) -> Vec<proc_macro2::TokenStream> {
+    all_fields
+        .iter()
+        .map(|(ident, ty)| {
+            quote_spanned! {ty.span()=>
+                if let Some(expected) = &held.#ident {
+                    if (&::shoal::shared::queries::HeldProbe::<#ty>::new()).is_nan(expected) {
+                        return true;
+                    }
+                }
+            }
+        })
+        .collect()
+}

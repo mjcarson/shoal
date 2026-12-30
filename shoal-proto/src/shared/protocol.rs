@@ -313,7 +313,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([F196](../../../docs/src/features/null-tests.md)). No peer frame moved, and a scan that asks nothing of the kind
 /// keeps its bytes: no node of a cluster answers one that does until [`NULL_TESTS_WIRE_VERSION`] is activated, since a
 /// build before it refuses the page by name.
-pub const PROTOCOL_VERSION: u8 = 38;
+///
+/// Went to 39 when a write came to be held to a `NaN`
+/// ([F185](../../../docs/src/features/conditions-on-a-nan.md)). No frame moved, and a write held to no `NaN` keeps its
+/// bytes and its wire: no node of a cluster proposes the new kind of condition until [`NAN_HELD_WIRE_VERSION`] is
+/// activated, since a build before it cannot read one.
+pub const PROTOCOL_VERSION: u8 = 39;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -504,6 +509,11 @@ pub const TOTALS_WIRE_VERSION: u8 = 37;
 /// refused by name, so no scan is answered by some of its nodes and refused by others
 /// ([F196](../../../docs/src/features/null-tests.md)). A standalone node answers one from its start.
 pub const NULL_TESTS_WIRE_VERSION: u8 = 38;
+
+/// The wire version a cluster takes a write held to a `NaN` at: below it such a write is refused by name before it is
+/// proposed, since every replica judges a condition at apply and a build before it cannot read this kind
+/// ([F185](../../../docs/src/features/conditions-on-a-nan.md))
+pub const NAN_HELD_WIRE_VERSION: u8 = 39;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

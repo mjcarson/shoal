@@ -814,7 +814,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_plan_move_that_
 # race through three nodes, a refused retry, a compaction and restart, the wire 7 gate - is four
 # `conditional` tests in the fixture. a cluster refuses one until `activate 7`. one held to any field
 # (F190, `if_holds`) needs `activate 32`: `held_write` in the fixture, and `frozen_bytes` after any
-# change to `WriteCondition`
+# change to `WriteCondition`. one held to a `NaN` (F185) needs `activate 39`: its gate is `shoalctl_nonfinite_floats`'s, on a
+# cluster of one (ports 24825 and 24826), and what is the same is `held::tests` in shoal-proto
+cargo test -p shoal-proto --lib held::
+cargo test -p shoal-client-check --test nonfinite_floats
+cargo test -p tmdb-dataset --test shoalctl_nonfinite_floats
 cargo test -p shoal --test conditional_writes
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional held_write
 cargo test -p shoal-core --lib frozen_bytes
@@ -2350,6 +2354,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 from_another_clie
 cargo test -p shoalctl --test running
 cargo test -p tmdb-dataset --test shoalctl_running
 cargo test -p shoal --test scans a_dropped_client_closes_its_scans_connections
+# a standalone node's figures (F182): what its tables and bucket hold once compacted and after a restart, narrowed, and its rates; the
+# tracker over shards with no groups; and a bench by `--addr` that reads them
+cargo test -p shoal --test standalone_stats
+cargo test -p shoal-core --lib stats
+cargo test -p bench-dataset --test bench_run
 # a table's largest and busiest partitions (F193): the sketch and the folds; a standalone node's, in memory, archived and restarted;
 # three members' put together, and wire 35's gate; the statement in shoalctl's menu, and its rows over a real node
 cargo test -p shoal-core --lib -- server::partitions server::shard::partitions
@@ -2546,6 +2555,24 @@ cargo test -p tmdb-dataset --test shoalctl_writes
 cargo test -p shoalctl --test edits
 cargo test -p shoalctl --test rows
 cargo test -p tmdb-dataset --test shoalctl_edits
+# integers past 64 bits in SHQL (F183): a literal read as its JSON is and past it, bound with no engine, an import's digits, and a
+# row keyed by one imported, edited and deleted from the grid on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib literal
+cargo test -p shoal-client-check --test wide_integers
+cargo test -p shoalctl --lib a_wide_integer
+cargo test -p tmdb-dataset --test shoalctl_wide_integers
+# infinity and NaN in SHQL (F184): each parsed, printed and refused by what is no float, bound with no engine, read by the field's
+# type from the grid and from a file, and rows holding them copied, edited, deleted, exported and imported on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib nonfinite
+cargo test -p shoal-client-check --test nonfinite_floats
+cargo test -p shoalctl --lib nonfinite
+cargo test -p tmdb-dataset --test shoalctl_nonfinite_floats
+# a row's fields shown as what reads back (F186): each type's text and literal, a read's `WHERE` over lists and maps, a struct
+# shown and named with no engine, and a row keyed by one edited, copied, opened and deleted from the grid on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib parser::
+cargo test -p shoal-client-check --test typed_values
+cargo test -p shoalctl --test drill --test diagnosis
+cargo test -p tmdb-dataset --test shoalctl_typed_values
 # a bucket browsed as a tree of its paths (2026-12-23): the tree, its orders and its keys over posted pages; 10,000 objects in
 # 100 directories walked on a standalone node; and the UI opened by hand on such a node, gone with it
 cargo test -p shoalctl --test buckets
@@ -2635,6 +2662,11 @@ cargo test -p shoal --test cluster_fixture -- a_client_pinned_from_another
 # `Shoal::route_of` held to the route table; and on a cluster of three, held to the member that answered
 cargo test -p shoalctl --lib components::tab::progress
 cargo test -p shoalctl --test route
+# the floors a scan's pages carry, over the same nodes, and how the oracle judges them (Resolved #563, 2026-12-26); and the fixture's two
+# rows that failed while it judged them by when an answer came
+cargo test -p shoalctl --test route a_page_carries_the_floors
+cargo test -p shoal-model --lib scan
+cargo test -p shoal --test cluster_fixture -- a_scan_never_reads_below_its_groups_floor a_scan_survives_a_rebalance
 cargo test -p shoal-client --lib routing
 cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
 # the cluster's figures as a tab (2026-12-24): its cells held to `shoaladm stats`' own, when it is read, and its keys, over
@@ -2693,6 +2725,9 @@ cargo test -p shoalctl --test notices
 # `XDG_STATE_HOME` and `XDG_CONFIG_HOME` in a scratch directory: quit and `resume`, `kill -9` and `resume <id>`, and one session opened twice
 cargo test -p shoalctl --lib resume
 cargo test -p shoalctl --test resume
+# a tab's name and emoji (F187): named by each kind of statement, by the user and by a saved query, and clicked beside an emoji. By hand, on a
+# standalone node: `SCAN Movie`, `space ,`, a double click on a tab, then quit and `resume`
+cargo test -p shoalctl --test tab_names
 # the theme (2026-12-24): no file that draws names a colour, and 120 screens held to `shoalctl/tests/screens/`. A look changed on purpose
 # is written anew by the third, its diff read before it is committed; a number, a time and an id are masked in the files
 cargo test -p shoalctl --lib theme

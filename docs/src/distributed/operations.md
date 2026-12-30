@@ -76,7 +76,7 @@ sequenceDiagram
 | `Grant { principal, table, privileges }`, `Revoke { principal, table, privileges }`, `Grants` | What each principal may do to each table, committed in the policy and held by every coordinator; `Grants` is whole to an admin and a principal's own to anyone else ([F77](../features/authorization.md)) |
 | `Walk { table, tablet, low, high, after, limit, bytes, at_least }` | One page of a tablet's rows, or a key range of them, read from the copy the node asked holds: the keys and each partition's live rows, the applied index the page began at, whether the copy led, and the cursor; refused by name from a copy that is starting, installing, quarantined or behind `at_least`. Answered by the shard hosting the tablet, never the control thread, and on a cluster to `cluster.admins` alone ([F87](../features/tablet-walk.md)) |
 
-A standalone node answers every kind `Unavailable`~~.~~, but a `Walk`, which it answers to a connection that is not authenticated ([F87](../features/tablet-walk.md)). A client sends one with `Shoal::admin`;
+A standalone node answers every kind `Unavailable`~~.~~, but a `Walk`, which it answers to a connection that is not authenticated ([F87](../features/tablet-walk.md)), `Running`, `Stop` and `Partitions` ([F192](../features/running-operations.md), [F193](../features/hot-partitions.md)), and `Stats` about itself ([F182](../features/standalone-stats.md)). A client sends one with `Shoal::admin`;
 the cluster tab of `shoalctl` sends most of them from a command line
 ([shoalctl](../operations/shoalctl.md#the-cluster-tab)). Three operations run on a stopped
 directory rather than through the frame: `force_recover`, `export_standalone` and a rehome.

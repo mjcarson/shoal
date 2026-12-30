@@ -11,6 +11,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use serde_json::json;
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
+use shoal::client::scans::PageFacts;
 use shoal::shared::identity::{NodeId, TableId};
 use shoal::shared::placement::{TABLET_COUNT, tablet_of, tablet_range};
 use shoal::shared::protocol::admin::{self, TopologyFrame};
@@ -28,6 +29,7 @@ use shoalctl::app::App;
 use shoalctl::keymap::Action;
 use shoalctl::script::{self, Output, Script, Shown};
 use shoalctl::session::{Reads, Session};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -60,6 +62,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The get these tests send, which each stub answers with all three rows
 const GET: &str = "SELECT * FROM Movie WHERE id IN (1, 2, 3)";
+
+/// The boundary the last page of any stub was read at, each page's one past the one before it, as copies that go on applying
+static BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 /// A stub node, and what it was asked
 #[derive(Default)]
@@ -136,13 +141,15 @@ fn half_read(page: &ScanPage, topology: Option<&TopologyFrame>) -> ScanAnswer {
     named.sort_unstable();
     named.dedup();
     let map = |tablet: &u16| named.iter().position(|named| Some(*named) == group(*tablet)).expect("its group") as u8;
+    // past every page answered before it, so never below a floor
+    let boundary = BOUNDARY.fetch_add(1, Ordering::SeqCst) + 1;
     ScanAnswer {
         reached: Some(tablet_range(last).1),
         rows_read: 10,
         partitions_read: 10,
         layout: page.layout,
         map: page.groups.then(|| tablets.iter().map(map).collect()),
-        groups: named.iter().map(|group| ScanFloor { group: *group, boundary: 1 }).collect(),
+        groups: named.iter().map(|group| ScanFloor { group: *group, boundary }).collect(),
         ..ScanAnswer::empty(page.page, page.body, ended)
     }
 }
@@ -415,6 +422,40 @@ async fn a_scan_lists_its_pages_by_member() {
         assert_eq!(read.pages, node.lock().unwrap().pages, "{addr}");
         assert!(shown.contains(&format!("{} pages · 0 rows · ", read.pages)), "{shown}");
     }
+}
+
+/// A page carries the floors its scan had taken in when it asked, and not that of a page that had come and was yet to be taken in
+/// ([item 563](../../docs/src/appendix/resolved/a-page-below-a-floor-not-yet-held.md))
+///
+/// The reader pauses after each page with others in flight, so some come while nobody polls the scan, and the next page is asked
+/// before they are taken in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_carries_the_floors_its_scan_had_taken_in() {
+    let ui = Ui::open(3).await;
+    let shoal = Shoal::<RouteDbClient>::new(&ui.addrs[0]).await.expect("failed to connect");
+    let scan = RouteDbClient::parse_scan("SCAN Movie").expect("a scan");
+    let several = shoal.scan_shql(scan).streams_per_shard(4).pages_in_flight(6);
+    let mut running = several.start().await.expect("the scan started");
+    // read it to its end, a pause after each page
+    let mut pages = Vec::new();
+    while let Some(page) = running.next_page_with_facts().await {
+        pages.push(page.expect("no refusal").1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // each group's floor is the highest boundary of its pages taken in before the page was asked
+    let mut overtaken = 0;
+    for page in &pages {
+        for group in page.groups.iter().map(|floor| floor.group) {
+            let boundary = |facts: &PageFacts| facts.groups.iter().find(|floor| floor.group == group).map(|floor| floor.boundary);
+            let held = pages.iter().filter(|other| other.settled < page.asked).filter_map(boundary).max();
+            let carried = page.floors.iter().find(|floor| floor.group == group).map(|floor| floor.boundary);
+            assert_eq!(carried, held, "a page of group {group:x} was asked at another floor than its scan had taken in");
+            // what had come by then, taken in or not
+            let came = pages.iter().filter(|other| other.answered < page.asked).filter_map(boundary).max();
+            overtaken += usize::from(came > held);
+        }
+    }
+    assert!(overtaken > 0, "no page of {} was asked with another come and not taken in", pages.len());
 }
 
 /// `EXPLAIN` says where a read and a write would be sent and why, by the session's level and pin, and sends nothing

@@ -799,6 +799,9 @@ pub trait TableRowFormat {
     fn headers() -> Vec<&'static str>;
 
     /// Convert this row's field values to strings for display
+    ///
+    /// Each is text that [`read_typed`](crate::shared::queries::parser::read_typed) reads back as the field's value, or refuses
+    /// ([F186](../../../docs/src/features/typed-grid-values.md)).
     fn row_values(&self) -> Vec<String>;
 
     /// Convert some of this row's field values to strings, as [`TableRowFormat::row_values`] does, reading
@@ -1068,6 +1071,32 @@ pub trait ShoalTableSupport:
     /// * `held` - The fields the condition names, and what each has to hold
     /// * `row` - The archived row to judge
     fn is_held_archived(held: &Self::Held, row: &<Self as rkyv::Archive>::Archived) -> bool;
+
+    /// Whether a row holds every value a condition expects of it, a `NaN` being held by any other (F185)
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The fields the condition names, and what each has to hold
+    /// * `row` - The row to judge
+    fn is_held_same(held: &Self::Held, row: &Self) -> bool;
+
+    /// Whether an archived row holds every value a condition expects of it, a `NaN` being held by any other (F185)
+    ///
+    /// Each field named is read out of the archive and compared as [`ShoalTableSupport::is_held_same`] compares it.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The fields the condition names, and what each has to hold
+    /// * `row` - The archived row to judge
+    fn is_held_same_archived(held: &Self::Held, row: &<Self as rkyv::Archive>::Archived) -> bool;
+
+    /// Whether a condition names a value with a `NaN` in it, which [`ShoalTableSupport::is_held`] says no row holds and
+    /// [`ShoalTableSupport::is_held_same`] says one may (F185)
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The fields the condition names, and what each has to hold
+    fn names_nan(held: &Self::Held) -> bool;
 }
 
 /// A subset of a tables row that a get can be answered with instead of the whole row

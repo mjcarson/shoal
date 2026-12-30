@@ -4,6 +4,7 @@
 
 use serde_json::json;
 
+use super::super::{make_validator, Literal, TypeValidator};
 use super::{
     LITERAL_NESTING_CAP, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, WriteField,
     is_write, literal, nests_too_deep, parse_literal,
@@ -37,7 +38,7 @@ fn refused(statement: &str) -> (String, &str) {
 ///
 /// * `name` - The name of the field
 /// * `value` - Its value
-fn field(name: &str, value: serde_json::Value) -> WriteField {
+fn field<V: Into<Literal>>(name: &str, value: V) -> WriteField {
     WriteField::new(name, value)
 }
 
@@ -167,7 +168,7 @@ fn a_printed_write_parses_back_to_itself() {
         json!(["a", ["b's"], 1.0, null]),
         json!({"it's": {"deep": [1, 2.0]}, "": false}),
     ];
-    for value in values {
+    for value in values.map(Literal::from) {
         // on its own, as a cell being edited holds it
         assert_eq!(parse_literal(&literal(&value)).expect("a literal"), value);
         // in each place a statement holds a value, with a condition and without one
@@ -250,8 +251,8 @@ fn a_literal_nested_past_the_cap_is_refused() {
     for _ in 1..LITERAL_NESTING_CAP {
         value = json!([value]);
     }
-    assert!(!nests_too_deep(&value, 0));
-    assert!(nests_too_deep(&json!({ "a": value }), 0));
+    assert!(!nests_too_deep(&value.clone().into(), 0));
+    assert!(nests_too_deep(&json!({ "a": value }).into(), 0));
 }
 
 /// Each malformed write is refused at the part that is wrong
@@ -467,13 +468,116 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
 /// A literal on its own is all of the text it is in
 #[test]
 fn a_literal_on_its_own_is_the_whole_text() {
-    assert_eq!(parse_literal(" ['a', 2] ").expect("a literal"), json!(["a", 2]));
+    assert_eq!(parse_literal(" ['a', 2] ").expect("a literal"), Literal::from(json!(["a", 2])));
     // a float is read by its exponent, and printed without one
     let float = parse_literal("-2.5e-3").expect("a literal");
-    assert_eq!((literal(&float).as_str(), float), ("-0.0025", json!(-0.0025)));
+    assert_eq!((literal(&float).as_str(), float), ("-0.0025", Literal::from(-0.0025)));
     assert_eq!(literal(&parse_literal("1e9").expect("a literal")), "1000000000.0");
     for (text, blamed) in [("5 6", 2), ("", 0), ("-", 0), ("'a", 0), ("[1", 2), (" 5.", 1), ("[1, 1e]", 4)] {
         let error = parse_literal(text).expect_err("text that is no literal");
         assert_eq!(error.start, blamed, "'{text}': {error}");
     }
+}
+
+/// An integer past 64 bits is parsed, printed and parsed back as itself, and a field too small for one refuses it
+/// naming its type ([F183](../../../../../../docs/src/features/shql-wide-integers.md))
+#[test]
+fn a_wide_integer_is_written_as_itself() {
+    let wide = [
+        u128::MAX.to_string(),
+        (u128::from(u64::MAX) + 1).to_string(),
+        i128::MAX.to_string(),
+        i128::MIN.to_string(),
+        (i128::from(i64::MIN) - 1).to_string(),
+    ];
+    for digits in wide {
+        // on its own, and in each place a statement holds a value
+        let value = parse_literal(&digits).unwrap_or_else(|error| panic!("{digits}: {error}"));
+        assert_eq!(literal(&value), digits);
+        for statement in [
+            format!("INSERT INTO Movie (id, tags) VALUES ({digits}, [{digits}, 1])"),
+            format!("UPDATE Movie SET data = {{'a': {digits}}} WHERE id = {digits} IF title = {digits}"),
+            format!("DELETE FROM Movie WHERE id = {digits}"),
+        ] {
+            let write = parse(&statement);
+            assert_eq!(write.to_string(), statement);
+            assert_eq!(parse(&write.to_string()), write);
+        }
+    }
+    // one past what a field holds is refused by its type
+    let refused_by = |validator: TypeValidator, digits: &str, says: &str| {
+        let error = validator(&parse_literal(digits).expect("a literal")).expect_err("a type too small for it");
+        assert!(error.contains(says), "{error}");
+    };
+    refused_by(make_validator::<u64>(), "18446744073709551616", "expected u64");
+    refused_by(make_validator::<i64>(), "-9223372036854775809", "expected i64");
+    refused_by(make_validator::<Option<u32>>(), "18446744073709551616", "expected u32");
+    refused_by(make_validator::<u128>(), "-1", "u128");
+    refused_by(make_validator::<i128>(), "340282366920938463463374607431768211455", "i128");
+    refused_by(make_validator::<String>(), "18446744073709551616", "expected a string");
+    // and one no type holds is blamed whole, for what is wrong with it
+    let (message, blamed) = refused("DELETE FROM Movie WHERE id = 340282366920938463463374607431768211456");
+    assert!(message.contains("larger than any integer type holds"), "{message}");
+    assert_eq!(blamed, "340282366920938463463374607431768211456");
+    let (message, _) = refused("DELETE FROM Movie WHERE id = -170141183460469231731687303715884105729");
+    assert!(message.contains("larger than any integer type holds"), "{message}");
+}
+
+/// An infinity and a `NaN` are parsed, printed and parsed back as themselves, for both types of float
+/// ([F184](../../../../../../docs/src/features/shql-nonfinite-floats.md))
+#[test]
+fn a_nonfinite_float_is_written_as_itself() {
+    // what a type makes of a literal, as its bits' own text, since a NaN equals nothing
+    let read = |text: &str| {
+        let value = parse_literal(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        let narrow = value.read::<f32>().expect("an f32");
+        let optional = value.read::<Option<f64>>().expect("an f64 there may be none of");
+        (literal(&value), format!("{narrow:?}"), format!("{optional:?}"))
+    };
+    // each as it is printed, in every way it may be spelled
+    for (printed, spelled) in [
+        ("inf", &["inf", "INF", "+inf", "infinity", "Infinity", "+Infinity"][..]),
+        ("-inf", &["-inf", "-Inf", "-infinity", "-INFINITY"][..]),
+        ("NaN", &["NaN", "nan", "NAN"][..]),
+    ] {
+        for text in spelled {
+            assert_eq!(read(text), (printed.to_owned(), printed.to_owned(), format!("Some({printed})")), "{text}");
+        }
+        // in each place a statement holds a value, inside a list and a map too
+        for statement in [
+            format!("INSERT INTO Movie (id, tags) VALUES ({printed}, [{printed}, 1.5])"),
+            format!("UPDATE Movie SET data = {{'a': {printed}}}, title = {printed} WHERE id = 1 IF title = {printed}"),
+            format!("DELETE FROM Movie WHERE id = 1 IF title = {printed} AND year = {printed}"),
+        ] {
+            let write = parse(&statement);
+            assert_eq!(write.to_string(), statement);
+            assert_eq!(parse(&write.to_string()), write);
+        }
+    }
+    // a float past the largest there is is still refused rather than taken for one
+    let (message, blamed) = refused("DELETE FROM Movie WHERE id = 1e400");
+    assert!(message.contains("larger than a float can hold"), "{message}");
+    assert_eq!(blamed, "1e400");
+    // and what is only the start of a word, or a sign with none of these after it, is no value
+    for text in ["infx", "inf_", "-infx", "infinit", "nano", "-NaN", "+nan", "- inf", "--inf", "in", "-i"] {
+        assert!(parse_literal(text).is_err(), "'{text}' was read");
+    }
+}
+
+/// A field that is no float refuses an infinity and a `NaN` naming its type, and never takes the word for a string
+#[test]
+fn a_nonfinite_float_is_refused_by_what_is_no_float() {
+    let refused_by = |validator: TypeValidator, says: &str| {
+        for text in ["inf", "-inf", "NaN"] {
+            let error = validator(&parse_literal(text).expect("a literal")).expect_err("a type that is no float");
+            assert!(error.contains(&format!("floating point `{text}`")) && error.contains(says), "{error}");
+        }
+    };
+    refused_by(make_validator::<u64>(), "expected u64");
+    refused_by(make_validator::<i128>(), "expected i128");
+    refused_by(make_validator::<Option<u32>>(), "expected u32");
+    refused_by(make_validator::<bool>(), "expected a boolean");
+    refused_by(make_validator::<String>(), "expected a string");
+    refused_by(make_validator::<Option<String>>(), "expected a string");
+    refused_by(make_validator::<Vec<f64>>(), "expected a sequence");
 }

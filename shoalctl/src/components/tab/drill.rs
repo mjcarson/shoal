@@ -2,16 +2,14 @@
 //! field, its partition or how many rows are in it, or the rows after its own
 //!
 //! Nothing here draws or sends anything. An action on a cell is a statement written out of what its row shows, for the
-//! query box to hold and run. A value is read back out of its debug text by [`read_debug`], and one that cannot be is
+//! query box to hold and run. A value is read back out of its debug text by [`read_typed`], and one that cannot be is
 //! refused, as an edit's is, since a key read wrong is another row's.
 //!
 //! **A statement is bound to the schema before it is handed out**, so none is ever run that SHQL would refuse.
 
-use shoal::serde_json::Value;
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, read_typed};
 use shoal::traits::QuerySupport;
 
-use super::edits::read_debug;
 use super::grid::{Grid, Shape, Written};
 use crate::components::sidebar::Opened;
 use crate::keymap::Action;
@@ -255,7 +253,7 @@ impl Drill {
             Drill::Order => S::parse_ordered(&query).map(drop),
         };
         bound.map_err(|error| format!("SHQL refuses {query}: {}", error.message))?;
-        Ok(Opened { label: table.to_owned(), cursor: query.len(), query, runs: true })
+        Ok(Opened { label: table.to_owned(), given: false, cursor: query.len(), query, runs: true })
     }
 }
 
@@ -297,14 +295,10 @@ fn shown_literal<S: QuerySupport>(grid: &Grid, number: u64, table: &str, name: &
         return Err(format!("this answer does not show '{name}', which the query has to name"));
     };
     // what is read has to be a value of the field's type, or it is not what the row holds
-    let judge = S::table_field_validator(table, name);
-    let value = read_debug(shown).filter(|value| judge.is_none_or(|judge| judge(value).is_ok()));
-    match value {
+    match read_typed(shown, S::table_field_validator(table, name)) {
         None => Err(format!("'{name}' holds a value that cannot be written as SHQL")),
-        // a write has a literal of these, and a WHERE does not
-        Some(Value::Array(_) | Value::Object(_)) => {
-            Err(format!("'{name}' holds a list or a map, which a WHERE cannot name"))
-        }
+        // which would run, and find not even this row
+        Some(value) if value.holds_nan() => Err(format!("'{name}' holds a NaN, which equals nothing, so no WHERE finds it")),
         Some(value) => Ok(parser::literal(&value)),
     }
 }

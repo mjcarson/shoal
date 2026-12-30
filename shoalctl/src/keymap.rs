@@ -200,6 +200,9 @@ actions! {
     ScrollRight, "scroll_right", "Scroll right";
     NewTab, "new_tab", "Open a new tab";
     CloseTab, "close_tab", "Close the tab";
+    RenameTab, "rename_tab", "Name the tab";
+    KeepName, "keep_name", "Keep the tab's name";
+    CloseRename, "close_rename", "Leave the tab's name as it was";
     NextTab, "next_tab", "Next tab";
     PreviousTab, "previous_tab", "Previous tab";
     OpenClusterTab, "open_cluster_tab", "Open a cluster tab";
@@ -270,6 +273,8 @@ pub enum Context {
     Saved,
     /// The name to save a query under is being typed
     SaveQuery,
+    /// The name a tab is given is being typed
+    RenameTab,
     /// The sessions kept are listed
     Sessions,
     /// What a session is for is being typed
@@ -332,6 +337,7 @@ impl Context {
         Context::HistorySearch,
         Context::Saved,
         Context::SaveQuery,
+        Context::RenameTab,
         Context::Sessions,
         Context::DescribeSession,
         Context::Themes,
@@ -368,6 +374,7 @@ impl Context {
             Context::HistorySearch => "history_search",
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
+            Context::RenameTab => "rename_tab",
             Context::Sessions => "sessions",
             Context::DescribeSession => "describe_session",
             Context::Themes => "themes",
@@ -422,6 +429,7 @@ impl Context {
                 &[(Action::RunSaved, "run"), (Action::EditSaved, "edit"), (Action::DeleteSaved, "delete"), (Action::CloseSaved, "close")]
             }
             Context::SaveQuery => &[(Action::KeepQuery, "save"), (Action::SwitchWhose, "whose"), (Action::CloseSave, "close")],
+            Context::RenameTab => &[(Action::KeepName, "keep"), (Action::CloseRename, "leave")],
             Context::Sessions => &[
                 (Action::ResumeSession, "resume"),
                 (Action::DescribeSession, "describe"),
@@ -524,6 +532,7 @@ impl Context {
                 | Context::HistorySearch
                 | Context::Saved
                 | Context::SaveQuery
+                | Context::RenameTab
                 | Context::Sessions
                 | Context::DescribeSession
                 | Context::Themes
@@ -760,6 +769,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::HistorySearch, Action::ShowKeys, &["f1"]),
     (Context::Saved, Action::ShowKeys, &["f1"]),
     (Context::SaveQuery, Action::ShowKeys, &["f1"]),
+    (Context::RenameTab, Action::ShowKeys, &["f1"]),
     (Context::Sessions, Action::ShowKeys, &["f1"]),
     (Context::DescribeSession, Action::ShowKeys, &["f1"]),
     (Context::Themes, Action::ShowKeys, &["f1"]),
@@ -833,6 +843,14 @@ const SHARED: &[PresetBinding] = &[
     (Context::SaveQuery, Action::CursorRight, &["right"]),
     (Context::SaveQuery, Action::CursorStart, &["home"]),
     (Context::SaveQuery, Action::CursorEnd, &["end"]),
+    (Context::RenameTab, Action::KeepName, &["enter"]),
+    (Context::RenameTab, Action::CloseRename, &["esc", "ctrl-c"]),
+    (Context::RenameTab, Action::DeleteBefore, &["backspace"]),
+    (Context::RenameTab, Action::DeleteAt, &["delete"]),
+    (Context::RenameTab, Action::CursorLeft, &["left"]),
+    (Context::RenameTab, Action::CursorRight, &["right"]),
+    (Context::RenameTab, Action::CursorStart, &["home"]),
+    (Context::RenameTab, Action::CursorEnd, &["end"]),
     (Context::Sessions, Action::ResumeSession, &["enter"]),
     (Context::Sessions, Action::DescribeSession, &["ctrl-e"]),
     (Context::Sessions, Action::DeleteSession, &["ctrl-d"]),
@@ -1025,6 +1043,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::ClearQuery, &["space w"]),
     (Context::Normal, Action::NewTab, &["space t"]),
     (Context::Normal, Action::CloseTab, &["space p"]),
+    // tmux's own key for it
+    (Context::Normal, Action::RenameTab, &["space ,"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenSaved, &["space g"]),
     (Context::Normal, Action::OpenSessions, &["space u"]),

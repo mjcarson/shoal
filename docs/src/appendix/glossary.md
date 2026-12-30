@@ -370,7 +370,8 @@ shard is already holding ([F27](../features/grouped-responses.md)).
 
 **Conditional write** — An insert, a delete or an update applied only if the row under its key is
 as its writer expects: `Absent`, `Matches` the table's own filter, or `Holds` a value in any of its fields
-([F190](../features/conditions-on-any-field.md)) (`WriteCondition`). Judged
+([F190](../features/conditions-on-any-field.md)), or `HoldsSame` where that value has a `NaN` in it
+([F185](../features/conditions-on-a-nan.md)) (`WriteCondition`). Judged
 where the write is applied: at apply in committed order on a cluster, and as the table handles
 it on a standalone node. A write whose condition does not hold is a *refusal*
 ([F68](../features/conditional-writes.md)).
@@ -585,8 +586,9 @@ version moved by hand beside a golden test, never mixed into a fingerprint, and 
 answer in partitions, a body of **chunks**, each a 32 byte head and a partition or a piece of one padded to
 sixteen ([F132](../features/whole-partitions-in-answers.md)).
 
-**Projection** — A struct naming a subset of a table's fields, which a get can ask to be answered
-with instead of whole rows. Declared with `#[derive(ShoalProjection)]` and listed on the database
+**Projection** — A struct naming a subset of a table's fields, which a get or a scan can ask to be answered
+with instead of whole rows, in SHQL as `SELECT <projection> FROM` or `SCAN <projection> FROM`
+([F197](../features/shql-scan-projection.md)). Declared with `#[derive(ShoalProjection)]` and listed on the database
 field holding its table. A projection reads only the fields it names out of an archived row, and
 answers in a response variant of its own so the client can name its type. ~~It must carry its
 table's partition key.~~ It may leave its table's partition key out
@@ -985,7 +987,7 @@ boundary and checksum.
 **SHQL** — Shoal Query Language. A small ~~`SELECT`-only~~ parser, of writes of one row too since
 [F188](../features/shql-writes.md) (`INSERT`, `UPDATE`, `DELETE`, each with an `IF` since [F189](../features/shql-conditions.md)): `SELECT <*|projection> FROM t
 WHERE f = v [AND ...] [LIMIT n]`. Equality and `IN` on any field, plus `<`, `<=`, `>`, `>=` on a sort key;
-`WHERE` mandatory, no `ORDER BY`. Rows come back partition by partition in the order the query
+`WHERE` mandatory, no `ORDER BY`. A value may be a list or a map since [F186](../features/typed-grid-values.md). Rows come back partition by partition in the order the query
 named them, and in sort-key order within each, so a `LIMIT` takes the first of those. See
 [SHQL](../api/shql.md).
 

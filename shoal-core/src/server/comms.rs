@@ -1,11 +1,12 @@
 //! Handles communication between shoal shards and nodes
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kanal::{AsyncReceiver, AsyncSender};
 
 use crate::server::cancel::CancelBoard;
+use crate::server::control::stats::NodeStatsTracker;
 use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::ServerMsg;
@@ -26,6 +27,9 @@ pub(super) struct Comms<S: ShoalDatabase> {
     /// The scans this node is reading pages of, which any shard lists and stops
     /// ([F192](../../../docs/src/features/running-operations.md))
     running: Arc<RunningBoard>,
+    /// What a standalone node's rates are taken from, whichever shard a read of them reaches
+    /// ([F182](../../../docs/src/features/standalone-stats.md))
+    figures: Arc<Mutex<NodeStatsTracker>>,
 }
 
 /// # Safety
@@ -52,7 +56,18 @@ impl<S: ShoalDatabase> Comms<S> {
         let cancels = Arc::new(CancelBoard::default());
         // and of the scans they read pages of
         let running = Arc::new(RunningBoard::default());
-        Comms { shards, held, cancels, running }
+        // and the readings a standalone node's rates are taken from
+        let figures = Arc::new(Mutex::new(NodeStatsTracker::default()));
+        Comms { shards, held, cancels, running, figures }
+    }
+
+    /// What a standalone node's rates are taken from, shared by every shard of the node (F182)
+    ///
+    /// Ticked only by a read of the node's figures. A cluster node's are its control thread's, and
+    /// this one stays empty there.
+    #[must_use]
+    pub fn figures(&self) -> &Arc<Mutex<NodeStatsTracker>> {
+        &self.figures
     }
 
     /// The scans this node is reading pages of, shared by every shard of the node (F192)
@@ -192,6 +207,7 @@ impl<S: ShoalDatabase> Clone for Comms<S> {
             held: self.held.clone(),
             cancels: self.cancels.clone(),
             running: self.running.clone(),
+            figures: self.figures.clone(),
         }
     }
 }

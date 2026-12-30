@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[White on DarkGray] ↻ ¯\_(ツ[] [White on DarkGray])_/¯ [] [Black on Blue BOLD] New Tab [] [Black on Green BOLD] + [] │
+[]│[White on DarkGray] ↻ 🐙[] [White on DarkGray] Book [] [Black on Blue BOLD] 🐙[Black on Green BOLD] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│

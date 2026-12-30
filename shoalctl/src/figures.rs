@@ -331,6 +331,24 @@ mod tests {
         assert_eq!(figures.standing(), "read 0s ago");
     }
 
+    /// A standalone node's answer is every member's, though its one member is in no cluster and has no id
+    #[test]
+    fn a_standalone_nodes_figures_are_whole() {
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let read = read(json!({
+            "source": "leader", "answered_by": nil, "leader": nil,
+            "members": [{
+                "node": nil, "role": "standalone", "health": "up", "state": "up", "report_age_ms": 0,
+                "stats": {
+                    "node": nil, "hostname": "jove",
+                    "tables": [{ "table": "Film", "tablets": 4096, "tablets_led": 4096, "partitions": 60, "bytes": 6000, "partitions_led": 60, "bytes_led": 6000 }]
+                }
+            }]
+        }));
+        assert_eq!(read.missing, None);
+        assert_eq!(read.tables["Film"], Holding { count: 60, bytes: 6000 });
+    }
+
     /// A member that cannot be read, however that shows, leaves the last figures of them all and marks them stale
     #[test]
     fn a_member_that_cannot_be_read_leaves_the_figures_stale() {

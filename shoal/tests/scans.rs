@@ -1986,7 +1986,7 @@ async fn a_scan_hands_out_every_live_partition_once() -> Result<(), TestError> {
                 break;
             };
             let page = page?;
-            let answered = acked.load(Ordering::SeqCst);
+            let settled = acked.load(Ordering::SeqCst);
             // where the scan stands in the tablet after the page, from its token
             let token = ScanToken::decode(&scan.checkpoint()).expect("a scan's own token reads");
             let next = if token.unfinished.contains(*tablet) {
@@ -2008,7 +2008,7 @@ async fn a_scan_hands_out_every_live_partition_once() -> Result<(), TestError> {
                 tablet: *tablet,
                 boundary: asked,
                 asked,
-                answered,
+                settled,
                 after,
                 next,
                 partitions,
@@ -2418,6 +2418,39 @@ async fn shql_scan_names_filters_and_refuses_a_key() -> Result<(), TestError> {
     // and a SELECT that names no key is still an error, never a scan
     for query in ["SELECT * FROM Film", "SELECT * FROM Film WHERE year = 1985", "SCAN Film"] {
         assert!(DriveDbClient::parse(query).is_err(), "{query} parsed as a query");
+    }
+    drop(pool);
+    Ok(())
+}
+
+/// SHQL's `SCAN` of a projection hands out only its fields, under a filter on a field it leaves out and under a limit
+/// ([F197](../../docs/src/features/shql-scan-projection.md))
+#[tokio::test]
+async fn shql_scans_a_projection_of_its_table() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 400, 500).await?;
+    // each statement, the films it keeps and how many of them it hands out
+    let kept = |year: Option<u32>| rows.iter().filter(|row| year.is_none_or(|year| row.year == year)).count();
+    for (query, year, count) in [
+        ("SCAN FilmTitle FROM Film", None, kept(None)),
+        ("SCAN FilmTitle FROM Film WHERE year = 1985", Some(1985), kept(Some(1985))),
+        ("SCAN FilmTitle FROM Film WHERE year = 1985 LIMIT 3;", Some(1985), 3),
+    ] {
+        let scan = DriveDbClient::parse_scan(query).expect(query);
+        assert_eq!(scan.headers, ["id", "title"], "{query}");
+        let mut scanned = client.scan_shql(scan).start().await?;
+        let mut ids = BTreeSet::new();
+        while let Some(row) = scanned.next().await {
+            let row = row?;
+            // the film's own title beside its key, and nothing of the year it was kept by or of its body
+            let id = row[0].parse::<u64>().expect("an id");
+            let film = rows.iter().find(|film| film.id == id).expect("a film that was written");
+            assert_eq!(row, [id.to_string(), format!("{:?}", film.title)], "{query}");
+            assert!(year.is_none_or(|year| film.year == year), "{query} kept {film:?}");
+            assert!(ids.insert(id), "{query} handed out {id} twice");
+        }
+        assert_eq!(ids.len(), count, "{query}");
     }
     drop(pool);
     Ok(())

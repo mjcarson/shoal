@@ -9,17 +9,18 @@
 use std::ops::Range;
 
 use super::complete::{
-    is_keyword, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, Token, Walk,
+    is_keyword, is_literal_word, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, Token, Walk,
 };
 use super::hint::{schema_hint, SchemaHint};
 use super::{AggregateFunction, ColumnInfo, ColumnRole};
 use crate::shared::traits::QuerySupport;
 
 /// Every word of SHQL that is no name
-pub const KEYWORDS: [&str; 44] = [
+pub const KEYWORDS: [&str; 47] = [
     "SELECT", "FROM", "WHERE", "AND", "OR", "IN", "LIMIT", "SCAN", "UNDER", "TO", "ROWS", "GROUP", "BY", "COUNT", "SUM", "MIN", "MAX",
     "AVG", "APPROX_COUNT_DISTINCT", "DISTINCT", "INSERT", "INTO", "VALUES", "IF", "NOT", "EXISTS", "UPDATE", "SET", "DELETE", "LIST",
     "SHOW", "LARGEST", "BUSIEST", "PARTITIONS", "OF", "OVER", "IS", "TRUE", "FALSE", "NULL", "AT", "CRITICAL", "STANDARD", "BULK",
+    "INF", "INFINITY", "NAN",
 ];
 
 /// What a part of a statement is
@@ -96,7 +97,7 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
         Expecting::Scan(Scan::Aggregate) => Place::Function,
         Expecting::Star
         | Expecting::Table
-        | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket)
+        | Expecting::Scan(Scan::Source | Scan::ProjectionTable | Scan::AggregateTable | Scan::Bucket)
         | Expecting::Show(ExpectingShow::Table) => Place::Name,
         // the NULL of a null test is no value
         Expecting::Scan(Scan::Null | Scan::NotNull) => Place::Keyword,
@@ -191,7 +192,7 @@ fn paint_word(place: Place, word: &str, next: Option<&Token>, typing: bool, fiel
             };
             match field {
                 Some(field) if place == Place::Lost && (compared || !is_known(word)) => field,
-                _ if ["TRUE", "FALSE", "NULL"].iter().any(|literal| is_keyword(word, literal)) => Paint::Value,
+                _ if is_literal_word(word) => Paint::Value,
                 _ if is_known(word) => Paint::Keyword,
                 _ => Paint::Name,
             }

@@ -60,6 +60,9 @@ pub struct SchemaHint {
     pub table: &'static str,
     /// What it would be refused for leaving out, in the order it would be typed
     pub needs: Vec<Need>,
+    /// The projections of the table that a `SCAN` of rows may still name before it, none once it names one or has a clause
+    /// ([F197](../../../../../docs/src/features/shql-scan-projection.md))
+    pub projections: Vec<&'static str>,
     /// Every field it may name, each once, those of the same roles together
     pub fields: Vec<HintField>,
 }
@@ -191,6 +194,8 @@ struct Read<'a> {
     given: Vec<Given<'a>>,
     /// The fields it names with no value beside them: an `INSERT`'s, an aggregate's and what those are grouped by
     listed: Vec<&'a str>,
+    /// Whether it is no more than a `SCAN` and its table, whose rows may still be cut to a projection
+    bare: bool,
 }
 
 /// The word a token is, if it is one
@@ -262,8 +267,11 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
     } else if is_keyword(first, "UPDATE") {
         (Kind::Update, 1)
     } else if is_keyword(first, "SCAN") {
+        // a FROM right after its first name says that is a projection, and the table is what follows (F197)
+        let projected = word(tokens.get(2)).is_some_and(|word| is_keyword(word, "FROM"));
         match called {
             true => (Kind::Aggregate, after("FROM")?),
+            false if projected => (Kind::Scan, 3),
             false => (Kind::Scan, 1),
         }
     } else {
@@ -319,7 +327,8 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
             given.push(Given { clause, field: name, bounded });
         }
     }
-    Some(Read { kind, table, given, listed: names })
+    let bare = kind == Kind::Scan && at == 1 && clause == Clause::Start;
+    Some(Read { kind, table, given, listed: names, bare })
 }
 
 /// What a statement would be refused for leaving out
@@ -425,6 +434,9 @@ pub fn schema_hint<S: QuerySupport>(query: &str) -> Option<SchemaHint> {
     let table = S::served().tables.into_iter().find(|table| *table == read.table)?;
     let columns = S::table_columns(table)?;
     let needs = needs(&read, &columns);
+    // what its rows may be cut to, said while the table's name is still the last thing typed
+    let of = S::projection_names().iter().filter(|(_, of)| read.bare && *of == table);
+    let projections = of.map(|(projection, _)| *projection).collect();
     // every name in the statement that is a field's, wherever it is
     let named: BTreeSet<&str> = read.given.iter().map(|given| given.field).chain(read.listed.iter().copied()).collect();
     let mut fields: Vec<HintField> = columns
@@ -444,5 +456,5 @@ pub fn schema_hint<S: QuerySupport>(query: &str) -> Option<SchemaHint> {
         let ranks: Vec<u8> = field.roles.iter().copied().map(rank).collect();
         (spare, ranks.is_empty(), ranks)
     });
-    Some(SchemaHint { table, needs, fields })
+    Some(SchemaHint { table, needs, projections, fields })
 }

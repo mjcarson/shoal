@@ -247,7 +247,7 @@ fn drawn(app: &mut App<DrillDbClient>, width: u16, height: u16) -> Vec<String> {
 /// * `app` - The UI
 fn active(app: &App<DrillDbClient>) -> (&str, &str) {
     let tab = app.tabs.get_active().expect("there is a tab");
-    (&tab.query, &tab.label)
+    (&tab.query, tab.name.plain())
 }
 
 /// The first tab, which the rows are shown in
@@ -605,10 +605,23 @@ async fn the_plain_preset_asks_the_same() {
     ran(&plain, "SCAN COUNT(*) FROM Film WHERE year = -1979", "Film");
 }
 
+/// A list is named as any value is, since a read's `WHERE` takes one (F186)
+#[tokio::test]
+async fn a_list_is_scanned_for() {
+    for (pressed, query) in [
+        ("ff", "SCAN Film WHERE genres = ['Horror']"),
+        ("fc", "SCAN COUNT(*) FROM Film WHERE genres = ['Horror']"),
+    ] {
+        let mut app = over("Film", &FILM, &ALIEN, "genres").await;
+        keys(&mut app, pressed);
+        ran(&app, query, "Film");
+    }
+}
+
 /// What SHQL has no words for, and what the answer does not show, is refused by name and opens nothing
 #[tokio::test]
 async fn what_shql_cannot_name_is_refused_by_name() {
-    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 9] = [
+    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 7] = [
         // a key of several fields that the answer shows in part
         ("Reading", &["site", "day"], &["\"a\"", "2"], "site", "fp", "does not show 'sensor'"),
         ("Shelf", &["aisle", "item"], &["1", "\"a\""], "item", "fn", "does not show 'warehouse'"),
@@ -616,8 +629,6 @@ async fn what_shql_cannot_name_is_refused_by_name() {
         // a projection of a sorted row without its partition, and of a declared order without all of it
         ("Credit", &["year"], &["1979"], "year", "fn", "does not show 'person'"),
         ("Reading", &["site", "day"], &["\"a\"", "2"], "day", "fo", "does not show 'sensor'"),
-        ("Film", &FILM, &ALIEN, "genres", "ff", "'genres' holds a list or a map"),
-        ("Film", &FILM, &ALIEN, "genres", "fc", "'genres' holds a list or a map"),
         // a value that is none of its field's type is never written as one
         ("Film", &["id"], &["Odd { a: 1 }"], "id", "fp", "'id' holds a value that cannot be written"),
         ("Film", &["id"], &["\"348\""], "id", "fp", "'id' holds a value that cannot be written"),

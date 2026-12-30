@@ -71,16 +71,13 @@ async fn until(ui: &mut Session, so: impl Fn(&Session) -> bool) {
 /// * `ui` - The UI
 /// * `time` - How long
 async fn pass(ui: &mut Session, time: Duration) {
-    // a wait for an event that is given up may lose the one that comes just then, and with it the watch's next run, so the end of the
-    // time is an event too
-    let (since, events) = (std::time::Instant::now(), ui.app.events());
-    tokio::spawn(async move {
-        tokio::time::sleep(time).await;
-        let _ = events.send(shoalctl::AppEvent::Tick).await;
-    });
-    while since.elapsed() < time {
-        ui.app.step(&mut ui.terminal).await.expect("failed to draw");
-    }
+    let stepping = async {
+        loop {
+            ui.app.step(&mut ui.terminal).await.expect("failed to draw");
+        }
+    };
+    // the step given up at the end of the time loses nothing
+    let _: Result<(), _> = tokio::time::timeout(time, stepping).await;
 }
 
 /// How many runs of the first tab's watch have ended, none where it watches nothing

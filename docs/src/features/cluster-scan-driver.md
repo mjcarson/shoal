@@ -86,7 +86,7 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
 - **A checkpoint carries every floor**, a resumed scan begins from them, and `split(n)`'s parts are held to the same
   floors and writes.
 - **`next_page_with_facts()`** hands each page out with what it was (`PageFacts`): the node and slot it was asked of,
-  when it was asked, which is when its floors were held (Resolved #411), and when answered, the bytes its body held (since 2026-12-24), the floors it carried, each group's boundary, and each tablet it read with its group,
+  when it was asked, which is when its floors were held (Resolved #411), when answered, and when the scan took it in, which is when it raised them ([Resolved #563](../appendix/resolved/a-page-below-a-floor-not-yet-held.md)), the bytes its body held (since 2026-12-24), the floors it carried, each group's boundary, and each tablet it read with its group,
   the key it began after and the key its next page begins after, which is what [M22's oracle](../future-work/scans/contract.md#the-contract)
   is fed. `ScanStats` counts the pages dropped and the tablets refused.
 

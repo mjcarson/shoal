@@ -471,6 +471,28 @@ fn a_write_with_nothing_to_offer_expects_nothing() {
     }
 }
 
+/// Nothing is expected inside a list or a map of a read's either, and what follows a whole one is what follows any value
+/// ([F186](../../../../../../docs/src/features/typed-grid-values.md))
+#[test]
+fn a_read_is_walked_past_a_list_or_a_map() {
+    for open in ["[", "[1, ", "{'a': ", "[{'a': [1]}, ", "[[1], "] {
+        for before in ["SELECT * FROM Movie WHERE data = ", "SCAN Movie WHERE data IN ([1], ", "SELECT * FROM Movie WHERE data > "] {
+            assert_eq!(at_end(&format!("{before}{open}")).expecting, Expecting::Nothing, "{before}{open}");
+        }
+    }
+    for whole in ["[]", "[1, 'a, ]']", "{'a': [1], 'b': null}"] {
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data = {whole} ")).expecting, Expecting::Continuation);
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data = {whole} AND ")).expecting, Expecting::Field);
+        let filtered = Expecting::Scan(ExpectingScan::FilterEnd { aggregated: false });
+        assert_eq!(at_end(&format!("SCAN Movie WHERE data = {whole} ")).expecting, filtered);
+        let list = at_end(&format!("SELECT * FROM Movie WHERE data IN ({whole} ")).expecting;
+        assert_eq!(list, Expecting::ListContinuation { field: "data".to_owned() });
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data IN ({whole}, 1) ")).expecting, Expecting::Continuation);
+    }
+    // one closed that was never opened is no value
+    assert_eq!(at_end("SELECT * FROM Movie WHERE data = ] ").expecting, Expecting::Nothing);
+}
+
 /// A number is one token with its exponent, so what follows it is expected as after any other
 #[test]
 fn an_exponent_is_part_of_its_number() {
@@ -664,7 +686,10 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
         "SCAN Movie LIMIT 5 ",
         "SCAN Movie GROUP ",
         "SCAN Movie ROWS ",
-        "SCAN Movie FROM ",
+        "SCAN MovieTitle FROM Movie UNDER ",
+        "SCAN MovieTitle FROM Movie FROM ",
+        "SCAN MovieTitle FROM Movie GROUP ",
+        "SCAN COUNT(*) FROM Movie FROM ",
         "SCAN Movie(",
         "SCAN SUM(* ",
         "SCAN SUM(year, ",
@@ -685,6 +710,23 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
     ] {
         assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
+}
+
+/// A name before a scan's FROM is a projection's, and the table's fields and clauses are of what follows it
+/// ([F197](../../../../../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_projection_stands_before_the_table_of_a_scan() {
+    let expecting = |typed: &str, table: Option<&str>, expecting: ExpectingScan| {
+        let context = at_end(typed);
+        assert_eq!((context.expecting, context.table.as_deref()), (Expecting::Scan(expecting), table), "after '{typed}'");
+    };
+    // which of the two a name is, only a FROM says
+    expecting("SCAN MovieTitle ", Some("MovieTitle"), ExpectingScan::TableEnd { aggregated: false });
+    expecting("SCAN MovieTitle FROM ", None, ExpectingScan::ProjectionTable);
+    expecting("scan MovieTitle from Movie ", Some("Movie"), ExpectingScan::ProjectionTableEnd);
+    expecting("SCAN MovieTitle FROM Movie WHERE ", Some("Movie"), ExpectingScan::FilterField);
+    expecting("SCAN MovieTitle FROM Movie WHERE year = 1 ", Some("Movie"), ExpectingScan::FilterEnd { aggregated: false });
+    assert_eq!(at_end("SCAN MovieTitle FROM Movie LIMIT ").expecting, Expecting::LimitCount);
 }
 
 /// Each token is kept with the bytes it was read from, and nothing but whitespace is between two
@@ -712,4 +754,23 @@ fn a_token_says_where_it_was() {
         }
         assert!(query[last..at].trim().is_empty(), "{at}");
     }
+}
+
+/// An infinity and a `NaN` are values as any number is, a sign before one among them
+/// ([F184](../../../../../../docs/src/features/shql-nonfinite-floats.md))
+#[test]
+fn a_nonfinite_float_is_a_value() {
+    for float in ["inf", "-inf", "+Infinity", "NaN", "nan"] {
+        // in a read, in a list, and in a write on its own and nested
+        let context = at_end(&format!("SELECT * FROM Movie WHERE score = {float} "));
+        assert_eq!(context.expecting, Expecting::Continuation, "{float}");
+        let context = at_end(&format!("SELECT * FROM Movie WHERE score IN ({float} "));
+        assert_eq!(context.expecting, Expecting::ListContinuation { field: "score".to_owned() }, "{float}");
+        for value in [float.to_owned(), format!("[1, {float}]")] {
+            let context = at_end(&format!("UPDATE Movie SET score = {value} "));
+            assert_eq!(context.expecting, Expecting::Write(ExpectingWrite::SetEnd), "{value}");
+        }
+    }
+    // a word that only begins as one is no value
+    assert_eq!(at_end("SELECT * FROM Movie WHERE score = -infx ").expecting, Expecting::Nothing);
 }

@@ -18,8 +18,9 @@ use rkyv::Archive;
 use shoal::client::scans::PageFacts;
 use shoal::serde_json::{self, Value};
 use shoal::shared::placement::TABLET_COUNT;
-use shoal::shared::queries::parser::TypeValidator;
+use shoal::shared::queries::parser::{Literal, TypeValidator, read_debug, read_typed};
 use shoal::traits::QuerySupport;
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::AppEvent;
-use crate::components::{Statement, Written, read_debug, refusal};
+use crate::components::{Statement, Written, refusal};
 use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::Session;
@@ -140,11 +141,11 @@ impl Field {
     /// * `shown` - The debug text
     fn read_field(&self, shown: &str) -> Cell {
         match read_debug(shown) {
-            Some(Value::Null) => Cell::Null,
-            Some(Value::String(text)) => Cell::Text(text),
+            Some(Literal::Null) => Cell::Null,
+            Some(Literal::String(text)) => Cell::Text(text),
             // an empty set and an empty map are written alike, so which it is goes by the field's type
-            Some(Value::Object(map)) if map.is_empty() && self.is_a_list() => Cell::Json("[]".to_owned()),
-            Some(value) => Cell::Json(value.to_string()),
+            Some(Literal::Map(map)) if map.is_empty() && self.is_a_list() => Cell::Json("[]".to_owned()),
+            Some(value) => Cell::Json(value.to_json()),
             None => {
                 // a number past what is read back is still its digits
                 let mut bare = shown;
@@ -165,19 +166,18 @@ impl Field {
     /// # Arguments
     ///
     /// * `shown` - The text it arrived as
-    pub(crate) fn value(&self, shown: &str) -> Option<Value> {
-        let value = match read_debug(shown)? {
+    pub(crate) fn value(&self, shown: &str) -> Option<Literal> {
+        match read_debug(shown)? {
             // an empty set and an empty map are written alike, so which it is goes by the field's type
-            Value::Object(map) if map.is_empty() && self.is_a_list() => Value::Array(Vec::new()),
-            value => value,
-        };
-        self.validator.is_none_or(|judge| judge(&value).is_ok()).then_some(value)
+            Literal::Map(map) if map.is_empty() && self.is_a_list() => Some(Literal::List(Vec::new())),
+            _ => read_typed(shown, self.validator),
+        }
     }
 
     /// Whether this column's type takes a list and no map
     fn is_a_list(&self) -> bool {
         self.validator.is_some_and(|judge| {
-            judge(&Value::Array(Vec::new())).is_ok() && judge(&Value::Object(serde_json::Map::new())).is_err()
+            judge(&Literal::List(Vec::new())).is_ok() && judge(&Literal::Map(BTreeMap::new())).is_err()
         })
     }
 }
@@ -627,7 +627,10 @@ mod tests {
             ("340282366920938463463374607431768211455", "340282366920938463463374607431768211455"),
             ("Some(340282366920938463463374607431768211455)", "340282366920938463463374607431768211455"),
             ("2026-12-23T23:46:13Z", "\"2026-12-23T23:46:13Z\""),
+            // a float JSON has no number for is its text, in a list too (F184)
             ("NaN", "\"NaN\""),
+            ("Some(-inf)", "\"-inf\""),
+            ("[inf, 1.5, NaN]", "[\"inf\",1.5,\"NaN\"]"),
             ("Point { x: 1 }", "\"Point { x: 1 }\""),
         ] {
             assert_eq!(of(shown), format!("{{\"v\":{json}}}\n"), "{shown}");
@@ -652,7 +655,7 @@ mod tests {
     /// An empty set is a list and an empty map a map, by what the field's type takes
     #[test]
     fn an_empty_set_is_no_map() {
-        let lists: TypeValidator = |value| if value.is_array() { Ok(String::new()) } else { Err("a list".to_owned()) };
+        let lists: TypeValidator = |value| if matches!(value, Literal::List(_)) { Ok(String::new()) } else { Err("a list".to_owned()) };
         let mut set = field("v");
         assert_eq!(written(Format::Ndjson, vec![set.clone()], &[&["{}"]]), "{\"v\":{}}\n");
         set.validator = Some(lists);

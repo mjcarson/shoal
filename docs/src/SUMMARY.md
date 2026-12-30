@@ -255,6 +255,13 @@
   - [F194. `GROUP BY` several fields](features/group-by-several-fields.md)
   - [F195. Totals of a partition, folded on its shard](features/partition-totals.md)
   - [F196. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
+  - [F197. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
+  - [F182. A standalone node's figures](features/standalone-stats.md)
+  - [F183. Integers past 64 bits in SHQL](features/shql-wide-integers.md)
+  - [F184. Infinity and NaN in SHQL](features/shql-nonfinite-floats.md)
+  - [F185. A conditional write held to a `NaN`](features/conditions-on-a-nan.md)
+  - [F186. Grid values read back as what they are](features/typed-grid-values.md)
+  - [F187. Tabs named by what they query](features/tab-names.md)
 
 # Direction
 
@@ -878,6 +885,7 @@
   - [560. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
   - [561. A page's answer timed when it was read](appendix/resolved/a-pages-answer-timed-when-read.md)
   - [562. The cluster tab signed in to the leader](appendix/resolved/cluster-tab-leader-signed-in.md)
+  - [563. A page below a floor not yet held](appendix/resolved/a-page-below-a-floor-not-yet-held.md)
   - [564. An import's receive and the guard](appendix/resolved/import-receive-guard.md)
   - [565. A dropped client's scan connection](appendix/resolved/dropped-scans-connections.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)

@@ -821,6 +821,11 @@ go through `shoal`.**
   scans' pace. **The busiest** are counted in `Shard::handle_query` alone, since a parked query runs again past it, in a sketch of
   4,096 (`server/partitions.rs`), **and only while somebody asks**: the list of counts is empty otherwise. The winners alone have a
   record read, for their key. `judge_table` says who may read a table whole, for a scan and this. Wire 35
+- Since [F182](docs/src/features/standalone-stats.md) a standalone node answers `AdminKind::Stats` about itself, as the leader of a
+  cluster of one (`shard/stats.rs`). Each shard is asked for its report by a `ServerMsg::Figures` **only when somebody reads**, and a
+  task folds them with the one `NodeStatsTracker` in `Comms`, which starts again after 30 s unread. **A shard that does not answer
+  refuses the read**, since a sum without it makes a table look smaller. `ShardReplication::tables` says what a shard with no groups
+  holds, **and is empty on a cluster node**, whose copies it would count as led. Per-table write rates read zero there
 - Since [F194](docs/src/features/group-by-several-fields.md) a group is by up to six fields, answered by a cluster only once wire 36 is
   activated (`GROUP_FIELDS_WIRE_VERSION`). **An ask of no field or one keeps version 1's bytes**, and one of several is version 2 in
   the same 80. Its key is `GroupKey::Several`, **the last variant, so one field's answer keeps its bytes**, and a row's borrowed key
@@ -893,6 +898,15 @@ go through `shoal`.**
   disk judge alike. **A variant appended to `WriteCondition` is boxed**, so no earlier query or intent moves a byte
   (`a_filterless_tables_conditions_archive_to_frozen_bytes`). SHQL binds an `IF` of filter fields alone to `Matches`,
   which wire 7 takes. Wire 32
+- Since [F185](docs/src/features/conditions-on-a-nan.md) `if_holds` makes `WriteCondition::HoldsSame` of values with a `NaN` in
+  them (`names_nan`), which any `NaN` in its place holds: **a cluster proposes one only once wire 39 is activated**
+  (`NAN_HELD_WIRE_VERSION`). Judged by `is_held_same` and `is_held_same_archived`, through `HeldProbe`, which asks a field's
+  `HeldField` and otherwise its `==`. **What a logged condition answers never changes**: `is_held` stays `==`, `HeldField`'s impls
+  stay as they are, and a new judgement is a new variant behind a wire of its own. Wire 39
+- Since [F186](docs/src/features/typed-grid-values.md) `TableRowFormat` hands out each field as text `read_typed` reads back as
+  its value, or refuses (`parser/debug.rs`): its debug text where that reads back, else its literal (`Literal::of`) in the same
+  notation. **Every table and projection field type is `serde::Serialize`.** **`is_plain` lists only types whose debug text always
+  reads back**, since they are not checked. A read's `WHERE` takes lists and maps, parsed by the client alone
 - Since [O203](docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted
   partition's chain keeps the live rows of its base and pieces (`ChainEntry::rows`), logged as a boxed
   `MapIntent::Counted` and paged in a counted slot, 32 bytes, its page's format word 1: **a cluster counts a chain only

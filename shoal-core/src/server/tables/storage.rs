@@ -989,6 +989,22 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
         fs_map.usage_over(tablets)
     }
 
+    /// The bytes, partitions and chains a table's archives hold on this shard, summed in place from
+    /// its map's counters ([F182](../../../docs/src/features/standalone-stats.md)). Nothing for a
+    /// table with no map.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table
+    #[must_use]
+    pub fn table_usage(&self, table_name: N) -> fs::GroupUsage {
+        let map = self.map.borrow();
+        let Some(ArchiveMapKinds::FileSystem(fs_map)) = map.get(&table_name) else {
+            return fs::GroupUsage::default();
+        };
+        fs_map.usage_total()
+    }
+
     /// Which state a table's usage counters are in, so a sum taken over them is taken again only
     /// once they changed; none for a table with no map
     /// ([O199](../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))

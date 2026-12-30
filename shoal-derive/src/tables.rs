@@ -163,6 +163,10 @@ pub(super) fn add(
     let held_name = format_ident!("{}Held", name);
     let held_checks = crate::structs::held::checks(all_fields);
     let held_archived_checks = crate::structs::held::archived_checks(all_fields);
+    // and the same for one that names a `NaN` (F185)
+    let same_checks = crate::structs::held::same_checks(all_fields);
+    let same_archived_checks = crate::structs::held::same_archived_checks(all_fields);
+    let nan_checks = crate::structs::held::nan_checks(all_fields);
     // hold each field of a type the derive knows by name for lookup, past its type's cut-over (O207)
     let looked_up: Vec<_> = filter_fields
         .iter()
@@ -385,6 +389,31 @@ pub(super) fn add(
             fn is_held_archived(held: &Self::Held, row: &<Self as ::shoal::rkyv::Archive>::Archived) -> bool {
                 #(#held_archived_checks)*
                 true
+            }
+
+            /// Whether a row holds every value a condition expects of it, a `NaN` being held by any other (F185)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn is_held_same(held: &Self::Held, row: &Self) -> bool {
+                use ::shoal::shared::queries::{SameByEquality as _, SameInside as _};
+                #(#same_checks)*
+                true
+            }
+
+            /// Whether an archived row holds every value a condition expects of it, each field named read out of it
+            /// and compared as a resident row's is, a `NaN` being held by any other (F185)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn is_held_same_archived(held: &Self::Held, row: &<Self as ::shoal::rkyv::Archive>::Archived) -> bool {
+                use ::shoal::shared::queries::{SameByEquality as _, SameInside as _};
+                #(#same_archived_checks)*
+                true
+            }
+
+            /// Whether a condition names a value with a `NaN` in it (F185)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn names_nan(held: &Self::Held) -> bool {
+                use ::shoal::shared::queries::{SameByEquality as _, SameInside as _};
+                #(#nan_checks)*
+                false
             }
         }
 

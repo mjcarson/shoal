@@ -1,8 +1,9 @@
 //! The edits staged on a grid's rows: a value typed in its cell, and the `UPDATE`s they make
 //!
-//! Nothing here draws or sends anything. A grid holds its rows as the text they arrived as, which is rust's
-//! debug text, so what an edit is held to, its row's key and its filter fields, is read back out of that text by
-//! [`read_debug`]. **What it cannot read is refused and never guessed at**, since a key read wrong is another row.
+//! Nothing here draws or sends anything. A grid holds its rows as the text they arrived as, so what an edit is held to, its
+//! row's key and its filter fields, is read back out of that text by [`read_typed`]. Each value is written so that it reads
+//! back as itself or not at all ([F186](../../../../docs/src/features/typed-grid-values.md)). **What cannot be read is refused
+//! and never guessed at**, since a key read wrong is another row.
 //!
 //! An edit is held to the value it replaces beside its row's filter fields, so what another writer set in between is
 //! never written over unseen ([F190](../../../../docs/src/features/conditions-on-any-field.md)). A delete takes the whole
@@ -11,172 +12,14 @@
 //! An edit takes its row's key and filter fields as its cell is opened, so it does not need its row afterwards: a
 //! scan's grid may let it go.
 
-use shoal::serde_json::{Map, Value};
 use shoal::shared::queries::parser::{
-    self, ColumnInfo, LITERAL_NESTING_CAP, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
+    self, ColumnInfo, Literal, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField, read_typed,
 };
 use std::time::Instant;
 use uuid::Uuid;
 
 use super::round::Round;
 use super::value::ValueEditor;
-
-/// Read a value back out of the debug text a row's field was shown as
-///
-/// Strings, numbers, booleans, options, lists, sets and maps keyed by strings are read as what they are, and a bare
-/// word or a time as its text. `None` is anything else, such as a struct, or a number a literal cannot hold.
-///
-/// # Arguments
-///
-/// * `text` - The debug text
-#[must_use]
-pub fn read_debug(text: &str) -> Option<Value> {
-    let mut rest = text;
-    let value = debug_value(&mut rest, 0)?;
-    // text that goes on past a value is of something this does not know
-    rest.is_empty().then_some(value)
-}
-
-/// Read one value off the front of some debug text
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read
-/// * `depth` - How many lists and maps this value is inside
-fn debug_value(rest: &mut &str, depth: usize) -> Option<Value> {
-    // held to what a literal may nest, since this calls itself for each
-    if depth > LITERAL_NESTING_CAP {
-        return None;
-    }
-    if rest.starts_with('"') {
-        return debug_string(rest).map(Value::String);
-    }
-    // an option is the value in it
-    if let Some(inner) = rest.strip_prefix("Some(") {
-        *rest = inner;
-        let value = debug_value(rest, depth + 1)?;
-        *rest = rest.strip_prefix(')')?;
-        return Some(value);
-    }
-    if let Some(inner) = rest.strip_prefix('[') {
-        *rest = inner;
-        return debug_items(rest, ']', depth);
-    }
-    if let Some(inner) = rest.strip_prefix('{') {
-        *rest = inner;
-        return debug_items(rest, '}', depth);
-    }
-    // anything else runs to where a list, a map or an option goes on
-    let end = rest
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | ':')))
-        .unwrap_or(rest.len());
-    let (word, after) = rest.split_at(end);
-    *rest = after;
-    debug_word(word)
-}
-
-/// Read what a bare word of debug text is
-///
-/// # Arguments
-///
-/// * `word` - The word
-fn debug_word(word: &str) -> Option<Value> {
-    match word {
-        "" => return None,
-        "None" => return Some(Value::Null),
-        "true" => return Some(Value::Bool(true)),
-        "false" => return Some(Value::Bool(false)),
-        _ => {}
-    }
-    // a whole number is held exactly or not at all
-    let digits = word.strip_prefix('-').unwrap_or(word);
-    if digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return word
-            .parse::<i64>()
-            .map(Value::from)
-            .or_else(|_| word.parse::<u64>().map(Value::from))
-            .ok();
-    }
-    // a float starts as a number does, so a word that reads as one, such as `inf`, stays a word
-    if digits.starts_with(|c: char| c.is_ascii_digit())
-        && let Ok(float) = word.parse::<f64>()
-    {
-        return float.is_finite().then(|| Value::from(float));
-    }
-    // a unit variant, a time or an id is written as its text
-    Some(Value::String(word.to_owned()))
-}
-
-/// Read the items of a list, a set or a map, past its opening bracket and through its closing one
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read
-/// * `close` - The closing bracket
-/// * `depth` - How many lists and maps it is inside
-fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Value> {
-    let mut items = Vec::new();
-    let mut entries = Map::new();
-    // an empty one is told by its brackets alone
-    if let Some(after) = rest.strip_prefix(close) {
-        *rest = after;
-        return Some(if close == '}' { Value::Object(entries) } else { Value::Array(items) });
-    }
-    loop {
-        let item = debug_value(rest, depth + 1)?;
-        // only a map's items have a value after a colon, and a literal's keys are strings
-        if close == '}' && let Some(after) = rest.strip_prefix(": ") {
-            *rest = after;
-            let Value::String(key) = item else { return None };
-            entries.insert(key, debug_value(rest, depth + 1)?);
-        } else {
-            items.push(item);
-        }
-        if let Some(after) = rest.strip_prefix(close) {
-            *rest = after;
-            break;
-        }
-        *rest = rest.strip_prefix(", ")?;
-    }
-    // some of each is neither
-    match (items.is_empty(), entries.is_empty()) {
-        (false, true) => Some(Value::Array(items)),
-        (true, false) => Some(Value::Object(entries)),
-        _ => None,
-    }
-}
-
-/// Read a quoted string, every escape rust writes in one undone
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read, at the opening quote
-fn debug_string(rest: &mut &str) -> Option<String> {
-    let mut text = String::new();
-    let mut chars = rest.strip_prefix('"')?.chars();
-    loop {
-        match chars.next()? {
-            '"' => break,
-            '\\' => text.push(match chars.next()? {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '0' => '\0',
-                same @ ('\\' | '"' | '\'') => same,
-                // a character by its number, as `\u{200b}`
-                'u' => {
-                    let (code, after) = chars.as_str().strip_prefix('{')?.split_once('}')?;
-                    chars = after.chars();
-                    char::from_u32(u32::from_str_radix(code, 16).ok()?)?
-                }
-                _ => return None,
-            }),
-            other => text.push(other),
-        }
-    }
-    *rest = chars.as_str();
-    Some(text)
-}
 
 /// Read a field of a row back out of the text it is shown as, as its type
 ///
@@ -190,8 +33,7 @@ fn debug_string(rest: &mut &str) -> Option<String> {
 ///
 /// Text no value can be read from, or whose value the field's type does not take.
 fn read_shown(name: &str, shown: &str, validator: Option<TypeValidator>) -> Result<WriteField, String> {
-    read_debug(shown)
-        .filter(|value| validator.is_none_or(|validator| validator(value).is_ok()))
+    read_typed(shown, validator)
         .map(|value| WriteField::new(name, value))
         .ok_or_else(|| format!("'{name}' holds a value that cannot be written as SHQL, so its row can be neither edited nor deleted"))
 }
@@ -276,7 +118,7 @@ pub struct CellEditor {
     /// The cell's column, by its place in the grid
     column: usize,
     /// The value the grid shows, if it could be read
-    shown: Option<Value>,
+    shown: Option<Literal>,
     /// The value as it is typed
     typed: ValueEditor,
 }
@@ -298,8 +140,8 @@ impl CellEditor {
         column: usize,
         info: &ColumnInfo,
         validator: TypeValidator,
-        shown: Option<Value>,
-        staged: Option<Value>,
+        shown: Option<Literal>,
+        staged: Option<Literal>,
     ) -> Self {
         // start from what the cell says now
         let typed = ValueEditor::open(info, validator, staged.or_else(|| shown.clone()));
@@ -351,7 +193,7 @@ pub struct Edit {
     /// The field and the value it is to hold
     set: WriteField,
     /// The value it was shown holding, which its update is held to, if that could be read
-    shown: Option<Value>,
+    shown: Option<Literal>,
     /// What has become of it
     state: EditState,
 }
@@ -359,7 +201,7 @@ pub struct Edit {
 impl Edit {
     /// The value the cell is to hold
     #[must_use]
-    pub fn value(&self) -> &Value {
+    pub fn value(&self) -> &Literal {
         &self.set.value
     }
 
@@ -456,8 +298,8 @@ impl Edits {
     /// The `UPDATE` of each edited row, in the order the rows were first edited, held to its row's filter fields and to
     /// the value each field it sets was shown holding
     ///
-    /// A field whose shown value could not be read is set without being held to anything: its update's `SET` names it
-    /// and its `IF` does not, which is how the preview tells it.
+    /// A field whose shown value could not be read is set without being held to anything: its update's `SET` names it and its
+    /// `IF` does not, which is how the preview tells it.
     #[must_use]
     pub fn updates(&self) -> Vec<(EditedRow, ParsedWrite)> {
         let mut updates: Vec<(EditedRow, ParsedUpdate)> = Vec::new();
@@ -478,7 +320,7 @@ impl Edits {
             };
             let update = &mut updates[at].1;
             // hold the field to what it was shown holding, once, whether it is a filter field already or edited twice
-            if let Some(shown) = &edit.shown
+            if let Some(shown) = edit.shown.as_ref()
                 && update.condition.iter().all(|field| field.name != edit.set.name)
             {
                 update.condition.push(WriteField::new(edit.set.name.as_str(), shown.clone()));
@@ -598,60 +440,29 @@ impl Edits {
 
 #[cfg(test)]
 mod tests {
-    use shoal::serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
+    use shoal::shared::queries::parser::make_validator;
 
     use super::*;
 
-    /// A value is read back out of the text rust prints it as, whatever it holds
+    /// An edit and a delete are held to a `NaN` as to any value (F185), in a filter field and in the one that is edited, and
+    /// a `NaN` typed over a `NaN` is no edit (F184)
     #[test]
-    fn a_value_is_read_back_out_of_its_debug_text() {
-        // each of these is what a row's field is shown as
-        let map = BTreeMap::from([("it's: \"a\", b}", vec![Some(1), None]), ("", vec![])]);
-        let set = BTreeSet::from(["a, b", "]"]);
-        for (text, value) in [
-            (format!("{:?}", "a \"b\" \\ 'c'\n\r\t\0\u{200b}\u{7f} é"), json!("a \"b\" \\ 'c'\n\r\t\0\u{200b}\u{7f} é")),
-            (format!("{:?}", ""), json!("")),
-            (format!("{:?}", "None"), json!("None")),
-            (format!("{:?}", u64::MAX), json!(u64::MAX)),
-            (format!("{:?}", i64::MIN), json!(i64::MIN)),
-            (format!("{:?}", 1e21), json!(1e21)),
-            (format!("{:?}", -0.5), json!(-0.5)),
-            (format!("{:?}", 8.0), json!(8.0)),
-            (format!("{:?}", Some(Some(true))), json!(true)),
-            (format!("{:?}", None::<u8>), json!(null)),
-            (format!("{:?}", [["a, ]"], ["b"]]), json!([["a, ]"], ["b"]])),
-            (format!("{map:?}"), json!({"it's: \"a\", b}": [1, null], "": []})),
-            (format!("{set:?}"), json!(["]", "a, b"])),
-            ("2026-11-05T09:30:00.5Z".to_owned(), json!("2026-11-05T09:30:00.5Z")),
-            ("Released".to_owned(), json!("Released")),
-        ] {
-            assert_eq!(read_debug(&text).as_ref(), Some(&value), "{text}");
-        }
-    }
-
-    /// Text no literal is of is refused, and never read as something near it
-    #[test]
-    fn text_that_is_no_value_is_refused() {
-        let nested = "[".repeat(LITERAL_NESTING_CAP + 5) + &"]".repeat(LITERAL_NESTING_CAP + 5);
-        for text in [
-            "",
-            "Point { x: 1, y: 2 }",
-            "Carved(3)",
-            "\"unended",
-            "\"a\" b",
-            "[1, 2",
-            "{1: 2}",
-            "'c'",
-            "340282366920938463463374607431768211455",
-            "1e999",
-            nested.as_str(),
-        ] {
-            assert_eq!(read_debug(text), None, "{text}");
-        }
-        // what is no number is left a word, which no number's type takes
-        for text in ["NaN", "inf", "-inf"] {
-            assert_eq!(read_debug(text), Some(json!(text)));
-        }
+    fn a_write_is_held_to_a_nan() {
+        let float: TypeValidator = make_validator::<f64>();
+        let row = |low| EditedRow::read(1, "Gauge", [("id", "1", None)], [("low", low, Some(float))]).expect("a row that reads");
+        let info = ColumnInfo::of::<f64>("high", &[]);
+        // what an edit of a cell from one value to another is sent as
+        let sent = |low, shown: f64, typed: &str| {
+            let mut editor = CellEditor::open(row(low), 2, &info, float, Some(Literal::from(shown)), None);
+            editor.typed.clear_text();
+            typed.chars().for_each(|c| editor.typed_mut().type_char(c));
+            let mut edits = Edits::default();
+            edits.stage(editor).expect("a float");
+            edits.updates().iter().map(|(_, update)| update.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(sent("-inf", f64::INFINITY, "1.5"), ["UPDATE Gauge SET high = 1.5 WHERE id = 1 IF low = -inf AND high = inf"]);
+        assert_eq!(sent("NaN", f64::NAN, "-inf"), ["UPDATE Gauge SET high = -inf WHERE id = 1 IF low = NaN AND high = NaN"]);
+        assert!(sent("1.0", f64::NAN, "nan").is_empty() && sent("1.0", f64::INFINITY, "Infinity").is_empty());
+        assert_eq!(row("NaN").delete(Vec::new()).to_string(), "DELETE FROM Gauge WHERE id = 1 IF low = NaN");
     }
 }

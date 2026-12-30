@@ -3887,27 +3887,6 @@ established**.
 interval the groups run at; failing that, retry a short round once on the leader before refusing,
 since a refusal costs the client a round trip and a retry costs the leader one heartbeat.
 
-### 563. A page of a scan can be judged below a floor its scan did not hold yet
-
-`shoal-client/src/client/scans.rs`, `settle_cluster` and `launch_cluster`; `shoal/tests/cluster_fixture.rs`, `scan_history`
-
-**Low as far as is known: a test that fails about two runs in five on an idle host.**
-`a_scan_never_reads_below_its_groups_floor` fails with *BelowFloor { boundary: 61, floor: 121 }*. The oracle takes a scan's floor as
-the highest boundary of the group's pages `answered` before a page was `asked`. Since
-[Resolved #561](resolved/a-pages-answer-timed-when-read.md) `answered` is when a page's answer came off its connection, where it was
-when the scan took the page in. A scan raises its floors only as it takes a page in, so one that came a moment before another page
-was asked is a floor to the oracle and not yet one to the scan.
-
-**Established by running it**, on 2026-12-24 on jove, alone: 10 of 25 runs failed at `820b1a7a`. In each of the four histories kept from the tree
-after it, the higher answer came 43 to 125 microseconds before the page below it was asked. `a_scan_survives_a_rebalance` fails the same way, *BelowFloor { boundary: 83, floor: 84 }*,
-in the fixture's run for [F196](../features/null-tests.md) on 2026-12-25 and in 1 of 8 alone after. In the history kept from the first the higher answer came 106 ms before, not
-microseconds: that test stops polling its scan for 50 ms and more between pages, and an answer that comes meanwhile waits to be taken in. That this is the same cause is **by reading**, and
-whether that row failed before F196, whose scans with no null test send the bytes they did, was not run. That the scan never asks below a floor it holds is
-read from the source, and `d6c53cb4` (#561) being where it began is **not established**: the commit before it was not run.
-
-**Fix direction:** have [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts) say when the scan took a page in beside when it
-came, and judge floors by that; or take in every page that has come before another is asked, which would make the oracle's reading true.
-
 ### 567. A cluster scan's lanes can differ by a few tablets more than a run
 
 `shoal-proto/src/shared/scan_lanes.rs`, `deal_runs`; `shoal-client/src/client/scans/cluster/tests.rs`, `a_members_lane_holds_runs_of_its_slots_tablets_in_key_order`
@@ -3958,6 +3937,20 @@ cause is **by reading**.
 
 **Fix direction:** ask again after `StaleVersion` too, as the closure already reads the version anew for each try. The operation's id is kept, so a request that did land
 is answered as repeated.
+
+### 570. An import into a node that loses its room has a bundle or two more turned away than its test allows
+
+`shoalctl/src/imports/pace.rs`; `shoalctl/tests/imports.rs`, `rows_are_sent_again_as_fast_as_they_are_taken`
+
+**Low: a test is red about once in twelve runs, and no row is lost or sent twice.** The test's node comes to have room for two bundles while 3,200 rows are in flight. It
+holds the bundles turned away from then on to two in five of those sent. A failure is 97 to 101 of 241 to 245, where 96 to 98 are allowed, and each of those runs had
+landed every row by then.
+
+**Reproduced** on 2026-12-26 on jove, in [F184](../features/shql-nonfinite-floats.md)'s run and then alone, the two builds in turn: 4 of 60 runs at `9a240a9e`, the commit before F184,
+and 6 of 60 with it. So it is older than F184, and whether the pace or the test's bound is at fault is **not established**.
+
+**Fix direction:** print the window and its cuts over a failing run (each is a DEBUG event). If they are as the pace means them to be, give the bound the bundles that were in flight
+as the room went.
 
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 
