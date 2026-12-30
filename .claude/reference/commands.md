@@ -2319,6 +2319,14 @@ cargo test -p shoal-proto --lib -- groups
 cargo test -p shoal --test scan_groups a_count_by_two_fields_is_each_pairs_rows
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 group_by_several_refused_below_wire_36
 cargo test -p shoalctl --test drill several_columns_are_counted_by_together
+# what F191 and F194 cost, on titan (2026-12-25, group-counts-lab), from jove: neither titan nor hyperion resolves there, and europa answers as
+# europa2, so each is reached by a jump. A worktree a side beside the repo (shoal-gc-f175-a and so on), the timing patched onto F194's two; build.sh
+# gives each a target dir of its own, since in a shared one cargo takes the last side's crates as fresh. lab.sh stops titan's tmdb node, and its
+# unit puts it back however it ends
+bash shoal-spike-scan/results/group-counts/build.sh   # four binaries, their digests all different
+scp -o ProxyJump=europa2 target/lab/group-counts/bin/* titan:/var/tmp/group-counts/bin/   # and inproc.sh and lab.sh beside bin
+ssh -J europa2 titan 'cd /var/tmp/group-counts && sh lab.sh quick "f175 f178" "A B"'   # then: lab.sh runs "f175 f178" "A B B A A B B A A B B A"
+python3 -I shoal-spike-scan/results/group-counts/inproc-report.py <the runs fetched>
 # a partition's totals (F195): the terms and the answer; each total held to a fold of its get's rows; wire 37's gate; shoalctl's f c
 cargo test -p shoal-proto --lib -- totals
 cargo test -p shoal --test partition_totals
@@ -2608,9 +2616,16 @@ cargo test -p shoalctl --test script
 cargo test -p tmdb-dataset --test shoalctl_scripts   # and the UI opened in a pty where nothing names an inventory (Resolved #555)
 # rows imported (2026-12-24): the readers of CSV and JSON and the refused file; what refuses a file, what is sent again, a cancel and the
 # preview, over `shoalctl/tests/films/mod.rs`, whose node fails the inserts a test names; and 100,000 rows and a round trip on a node
-cargo test -p shoalctl --lib imports
-cargo test -p shoalctl --test imports
+cargo test -p shoalctl --lib imports     # `imports::pace` too: how many rows are in flight, over a made-up cluster and its clock
+cargo test -p shoalctl --test imports    # a stub that takes a while, or has room for so many rows (`films::Load`)
 cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
+# an import's pace on the lab (2026-12-25), on side clusters of titan, hyperion and europa with their storage on NVMe and on /hdd, the tmdb
+# cluster stopped meanwhile and started again by the unit's ExecStopPost. Build on jove, copy `target/lab/import-pace/bin` and the scripts to
+# the same path on europa, and run there; side A keeps 32 bundles in flight (`side-a.patch` on 5fe4f43b). About 30 minutes for six pairs
+SIDES=B bash shoalctl/results/import-pace/build.sh <commit>
+bash lab.sh 2000000 400000 300000 0 6      # rows: NVMe narrow, NVMe wide, disk narrow, disk wide; pairs. 0 leaves one out
+LOG=debug bash lab.sh 0 0 0 100000 6       # each round of the pace in its import's log; disks stall under this one (item 568)
+python3 -I report.py captures/*/runs.txt   # `sudo systemctl stop shoal-import-pace` ends a run early and restores the hosts
 # how a session reads (2026-12-24): `SET`'s level, page, deadline and node, over stub nodes that keep each query's options and every page; and
 # `Shoal::pinned` on a cluster of three
 cargo test -p shoalctl --lib session

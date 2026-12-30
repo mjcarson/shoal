@@ -115,6 +115,8 @@ Run against copies of the unfixed files, it names all of them.
 - **Never race a bare kanal receive.** That means no `select!`, no `timeout` and no `race`
   around a `.recv()` future, anywhere, tests included. Race a `KeptReceiver`'s `next`. The guard
   test fails otherwise.
+- **A tokio receive may be raced, through a function whose parameter names tokio's receiver.** The guard goes by the name
+  `.recv()` and cannot tell whose it is ([Resolved #564](import-receive-guard.md)). The type keeps the function to tokio's.
 - **A `KeptReceiver` must outlive every race it takes part in**, or the value in its pending
   receive is lost when it is dropped. Hold it in the struct or loop that owns the channel, not
   in a temporary inside the race. `into_receiver` drops a pending receive for the same reason,

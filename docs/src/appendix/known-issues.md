@@ -3908,21 +3908,6 @@ read from the source, and `d6c53cb4` (#561) being where it began is **not establ
 **Fix direction:** have [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts) say when the scan took a page in beside when it
 came, and judge floors by that; or take in every page that has come before another is asked, which would make the oracle's reading true.
 
-### 564. The guard against raced receives fails on an import's tokio channel
-
-`shoalctl/src/imports.rs`, `run`; `shoal-channel/tests/no_raced_receives.rs`
-
-**Low: nothing is lost, but a test is red.** `no_bare_kanal_receive_is_raced` fails, naming the `select!` of `imports::run` (`:866`) and the
-receive kept as its arm (`:885`). That receive is of a `tokio::sync::mpsc` channel, which keeps a value whose `recv()` was dropped, where
-[a kanal one loses it](resolved/kanal-receive-races.md). The guard goes by the name `.recv()` and cannot tell the two apart. While it is
-red it says nothing of a kanal receive raced after it.
-
-**Established by running it**, on 2026-12-24, in a workspace run and again alone. [Imports](../operations/shoalctl.md#importing-rows)
-(`820b1a7a`) brought it, whose change was tested by crate, without `shoal-channel`'s.
-
-**Fix direction:** have the import read its bundles as `shoaladm/src/cluster/stats/tui.rs` reads its own, by a function that awaits the
-receive, with a word on why it may be raced; or teach the guard which receivers are tokio's.
-
 ### 567. A cluster scan's lanes can differ by a few tablets more than a run
 
 `shoal-proto/src/shared/scan_lanes.rs`, `deal_runs`; `shoal-client/src/client/scans/cluster/tests.rs`, `a_members_lane_holds_runs_of_its_slots_tablets_in_key_order`
@@ -3939,6 +3924,40 @@ The cause is **by reading**. F196 changed nothing of the deal, which is as [O213
 
 **Fix direction:** hold the start to the bound too, by a copy that is not preferred where every preferred one is a run ahead; or say in the doc and the test what the
 deal does promise. Seed the test's scans, so that a failure repeats.
+
+
+### 568. A cluster whose logs are on disks can take no write for half a minute under sustained wide writes
+
+`shoal-core/src/server/wal/`, `shoal-core/src/server/tables/storage/`; not established which
+
+**Medium: a client's writes time out for longer than it goes on trying, whatever its pace.** A cluster of three with all its storage on one hard disk a
+node takes 50,000 to 60,000 rows of about 1.7 KB in eight to ten seconds. Then groups commit nothing for 5 to 30 s and more, even with a
+hundred rows in flight. Writes are answered `OutcomeUnknown` or `NotLeader`, leases lapse, and groups elect.
+
+**Reproduced** on 2026-12-25 on titan, hyperion and europa, by [the lab runs of an import's pace](../../../shoalctl/results/import-pace/README.md). Of twelve
+imports of 100,000 such rows, nine were given up after a row was tried for 30 s, five of the six that kept 32 bundles in flight and four of the six
+that followed the cluster. While it lasts, one or two of the three disks are 89 to 100% busy at 1 to 3 MB a second, each write taking 240 to 940 ms, where the import
+that met no stall wrote 26 MB a second. 300,000 narrow rows (6 to 43 s) never brought it about.
+
+**The cause is not known.** Those figures are a disk that seeks for nearly all of its time, and a shard's log, its archives and its
+compactions share it here.
+
+**Fix direction:** find which files are written during a stall (`biosnoop` or the nodes' own storage figures), then keep what is not the log off its
+disk or paced behind it. Until then, [the log belongs on an SSD](../future-work/scans/host-settings-priced.md).
+
+### 569. A bootstrap over slow disks can be refused for a version that moved under it
+
+`shoaladm/src/deploy/ops.rs`, `initialize` and `riding_elections`
+
+**Low: `bootstrap` ends with an error and a cluster half made, and works when it is run again from nothing.** It says *initialize was refused: stale version: the request
+was written against topology version 9 and the cluster is at 10*. `initialize` reads the topology's version and then sends its request against it. A
+change committed between the two makes it stale, and `riding_elections` asks again only after `NotLeader`.
+
+**Reproduced** on 2026-12-25: five bootstraps of [a side cluster with its storage on disks](../../../shoalctl/results/import-pace/README.md), and none of the same cluster on NVMe. The
+cause is **by reading**.
+
+**Fix direction:** ask again after `StaleVersion` too, as the closure already reads the version anew for each try. The operation's id is kept, so a request that did land
+is answered as repeated.
 
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 

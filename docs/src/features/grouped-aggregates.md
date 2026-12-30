@@ -113,7 +113,8 @@ A cluster answers one from wire 33 (`GROUP_WIRE_VERSION`), and a standalone node
 - **A grouped page's filter has 80 bytes less room**, since the ask shares the spec's 64 KiB.
 - **`{Row}Group` is generated beside every table's row**, so a schema that has a type of that name must rename it.
 - **A float's sum is not reproducible bit for bit**, as F156's is not.
-- **Its cost is unmeasured**, [below](#performance).
+- ~~**Its cost is unmeasured**~~ Measured on 2026-12-25, [below](#performance). **An archived group reads about three times as often as a sum of the same rows**
+  ([O257](../appendix/optimizations.md#o257-an-archived-group-reads-in-walks-cut-by-groups-it-never-makes)).
 
 ## Invariants to uphold
 
@@ -132,9 +133,38 @@ A cluster answers one from wire 33 (`GROUP_WIRE_VERSION`), and a standalone node
 
 ## Performance
 
-**Unmeasured, and no speed is claimed.** It was built on jove, which is no lab host. A plain aggregate's page gains a check or two
-a page and a branch a row. The before and after the lab owes (a plain count and sum against the commit before, and what a grouped count costs beside them) is
-the node `group-counts-lab` in reef's `shoalctl` plan.
+~~**Unmeasured, and no speed is claimed.**~~ Measured on 2026-12-25 ([the record](../../../shoal-spike-scan/results/group-counts/README.md)), in process on titan (Zen1, 4 cores):
+two shards on cpus 2 and 4, the client on 6 and 7, storage on its 970 EVO, the `performance` governor, its tmdb node stopped. Six rounds a side, each the median of
+three runs, and the whole again.
+
+**A plain count and a plain sum are no slower.** The commit before F191 (`2dabdb1d`) against it (`f0f6f190`), 200,000 unsorted rows and 100,000 sorted. Every range
+overlaps in both sets, as those of the scans of rows and the gets beside them do.
+
+| Way | Before, s | After, s | After / before | The second set |
+| --- | --- | --- | --- | --- |
+| resident count | 0.234 [0.230, 0.236] | 0.237 [0.235, 0.239] | 1.013 | 1.028 |
+| resident sum of two fields | 0.248 [0.240, 0.255] | 0.250 [0.238, 0.253] | 1.006 | 1.000 |
+| resident sorted count | 0.042 [0.038, 0.043] | 0.039 [0.038, 0.041] | 0.917 | 1.079 |
+| archived count | 0.336 [0.330, 0.340] | 0.333 [0.317, 0.339] | 0.993 | 0.997 |
+| archived sum of two fields | 2.116 [2.092, 2.146] | 2.143 [2.118, 2.189] | 1.013 | 1.005 |
+| archived sorted count | 0.037 [0.035, 0.043] | 0.043 [0.038, 0.047] | 1.149 | 0.977 |
+
+**What a group costs beside a count and a sum of the same 200,000 rows**, at F194's commit (`2a21af9d`), the first set's medians:
+
+| Way | Resident, s | Of the sum | Archived, s | Of the sum | Archive reads a run |
+| --- | --- | --- | --- | --- | --- |
+| count | 0.148 | 0.64 | 0.309 | 0.19 | 0 |
+| sum of one field | 0.232 | 1.00 | 1.600 | 1.00 | 291 |
+| by five integers | 0.244 | 1.05 | 2.624 | 1.64 | 969 |
+| by five strings, one of them none | 0.246 | 1.06 | 2.642 | 1.65 | 969 |
+| by 100,000 UUIDs | 0.378 | 1.63 | 3.651 | 2.28 | 2,191 |
+| `COUNT(DISTINCT ..)` of those | 0.334 | 1.44 | 3.681 | 2.30 | 2,066 |
+| `APPROX_COUNT_DISTINCT(..)` of those | 0.256 | 1.10 | 2.953 | 1.85 | 1,301 |
+
+- **Resident, a group by few values is about a sum.** Many values cost their pages (24 against 10) and the client's fold of 12.5 MB of answers.
+- **Archived, a group by even five values costs 1.6 times a sum**, since its walks are cut short and read more often
+  ([O257](../appendix/optimizations.md#o257-an-archived-group-reads-in-walks-cut-by-groups-it-never-makes)).
+- **An estimate saves the answer's bytes**, 165 KB against 6.1 MB, and about a fifth of the time.
 
 ## Tests
 

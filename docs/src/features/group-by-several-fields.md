@@ -78,7 +78,7 @@ value counts toward the page's bound, and toward the most a row could add to it,
 - **The groups are as many as the pairs met**, up to the product of the fields' values, and the client holds every one, as
   [F191's](grouped-aggregates.md#limitations) does.
 - **No subtotals**: no `ROLLUP`, `CUBE` or `GROUPING SETS`.
-- **Its cost is unmeasured**, [below](#performance).
+- ~~**Its cost is unmeasured**~~ Measured on 2026-12-25, [below](#performance).
 
 ## Invariants to uphold
 
@@ -90,8 +90,24 @@ value counts toward the page's bound, and toward the most a row could add to it,
 
 ## Performance
 
-**Unmeasured, and no speed is claimed.** It was built on jove, which is no lab host. A count by one field gains a branch a row. Its
-before and after is owed by the node `group-counts-lab` in reef's `shoalctl` plan.
+~~**Unmeasured, and no speed is claimed.**~~ Measured on 2026-12-25 with [F191's](grouped-aggregates.md#performance), on the same host and by the same rounds
+([the record](../../../shoal-spike-scan/results/group-counts/README.md)): the commit before (`d416b23d`) against F194 (`2a21af9d`).
+
+**Two resident ways are a few percent slower, in both sets with disjoint ranges.** The rest overlap, archived ones among them.
+
+| Resident way | Before, s | After, s | After / before | The second set |
+| --- | --- | --- | --- | --- |
+| sum, which F194 does not touch | 0.228 [0.218, 0.234] | 0.232 [0.221, 0.235] | 1.018 | 1.036 |
+| by five integers | 0.237 [0.228, 0.254] | 0.244 [0.233, 0.250] | 1.031 | 1.041 |
+| by five strings | 0.238 [0.231, 0.252] | 0.246 [0.236, 0.251] | 1.033 | 1.033 |
+| by 100,000 UUIDs | 0.371 [0.365, 0.376] | 0.378 [0.373, 0.384] | 1.018 | 1.012 |
+| **the exact distinct count of those** | 0.322 [0.321, 0.326] | 0.334 [0.327, 0.350] | **1.038, disjoint** | **1.058, disjoint** |
+| **a sorted table's rows by four strings** | 0.102 [0.094, 0.104] | 0.105 [0.104, 0.105] | **1.026, disjoint** | **1.030, disjoint** |
+
+The plain sum leans the same way with its ranges overlapping, so some of it may be the build's layout and not F194's
+([O258](../appendix/optimizations.md#o258-a-group-by-one-field-a-few-percent-slower-since-it-may-be-by-several)).
+
+**Two fields cost 1.10 times one of them resident** (0.269 s by five integers and five strings together, 25 groups, against 0.244 by the integers) **and 1.12 times archived** (2.936 s against 2.624).
 
 ## Tests
 

@@ -598,3 +598,214 @@ async fn what_cannot_be_grouped_is_refused_by_name() -> Result<(), TestError> {
     drop(client);
     Ok(())
 }
+
+/// How many runs each way of [`what_a_count_by_group_costs`] takes, its median the one printed
+const GROUP_RUNS: usize = 3;
+
+/// What every shard of a node's scan pages did since it started, read through each shard
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn group_walks(pool: &shoal::ShoalPool<GroupDb>) -> shoal::shared::protocol::stats::ScanFigures {
+    // each shard's figures, summed as the control thread sums them
+    let mut figures = shoal::shared::protocol::stats::ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: shoal::shared::protocol::stats::ScanFigures =
+            serde_json::from_value(answer.expect("a shard's walk figures")).expect("walk figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// Wait until a sum over both tables' rows takes none of them from memory, which a node that evicts what it
+/// archived reaches soon after its start
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+async fn wait_groups_archived(
+    client: &Shoal<GroupDbClient>,
+    pool: &shoal::ShoalPool<GroupDb>,
+) -> Result<(), TestError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        // a page by group reads every row it folds, and counts what it took from memory
+        let before = group_walks(pool);
+        client
+            .aggregate_groups(VisitScan::new(), Grouped::new().by(VisitGroup::Release))
+            .start()
+            .await?
+            .total()
+            .await?;
+        client
+            .aggregate_groups(EventScan::new(), Grouped::new().by(EventGroup::Kind))
+            .start()
+            .await?
+            .total()
+            .await?;
+        if group_walks(pool).scan.resident == before.scan.resident {
+            return Ok(());
+        }
+        assert!(std::time::Instant::now() < deadline, "the rows never left memory");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Time one way of totalling a table, each run's total held to what it should be, and print its row
+///
+/// # Arguments
+///
+/// * `$node` - The node, whose reads are counted over every run
+/// * `$state` - Whether the rows were resident or archived
+/// * `$way` - How they were totalled
+/// * `$scan` - The scan, built anew for each run
+/// * `$check` - What its total must be, outside the time
+macro_rules! time_way {
+    ($node:expr, $state:expr, $way:expr, $scan:expr, $check:expr) => {{
+        let before = group_walks($node);
+        let mut took = Vec::with_capacity(GROUP_RUNS);
+        let mut last = (0, 0);
+        for _ in 0..GROUP_RUNS {
+            // from the scan's start to its whole total, folded by the client
+            let started = std::time::Instant::now();
+            let mut scan = $scan.start().await?;
+            let total = scan.total().await?;
+            took.push(started.elapsed());
+            $check(&total);
+            last = (scan.stats().pages, scan.stats().bytes);
+        }
+        took.sort();
+        let reads = group_walks($node).scan.reads - before.scan.reads;
+        println!(
+            "| {} | {} | {:.4} | {:.4} | {} | {} | {} |",
+            $state,
+            $way,
+            took[GROUP_RUNS / 2].as_secs_f64(),
+            took[GROUP_RUNS - 1].as_secs_f64(),
+            last.0,
+            last.1,
+            reads / GROUP_RUNS as u64
+        );
+    }};
+}
+
+/// What a count by group costs beside a plain count and a sum of the same rows, resident and archived: by a field of
+/// few integers, of few strings and of a value to every two rows, a sorted table's by a field of few strings, and a
+/// distinct count, exact and estimated ([F191](../../docs/src/features/grouped-aggregates.md)). With
+/// `SHOAL_GROUPS_SEVERAL` set, by two fields too ([F194](../../docs/src/features/group-by-several-fields.md)), which a
+/// build before F194 would answer by the second alone. A measurement, not a check
+///
+/// `SHOAL_AGGREGATE_DIR=/opt/shoal/groups SHOAL_AGGREGATE_EXCLUDE_CORES=0,3 taskset -c 6,7 cargo test --release -p shoal --test scan_groups -- --ignored --nocapture --exact what_a_count_by_group_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a count by group costs, printed rather than judged"]
+async fn what_a_count_by_group_costs() -> Result<(), TestError> {
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_AGGREGATE_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // resident: room for every row, so the first reads are of memory
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    // the physical cores its shards keep off, which places them: a taskset places only the client's threads
+    conf.resources.exclude_cores = std::env::var("SHOAL_AGGREGATE_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    utils::place_timing(&mut conf);
+    let (client, pool) = utils::start_with_conf::<GroupDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
+    // and archived after a restart that evicts what it archived
+    conf.resources.memory = 1;
+    // the visits, two a session, and half as many events, ten a host
+    let rows: u64 = std::env::var("SHOAL_GROUPS_ROWS").map_or(200_000, |rows| rows.parse().expect("a count of rows"));
+    let several = std::env::var_os("SHOAL_GROUPS_SEVERAL").is_some();
+    let visits: Vec<Visit> = (0..rows).map(visit).collect();
+    insert!(client, visits);
+    let events: Vec<Event> = (0..rows / 20).flat_map(|host| (0..10).map(move |at| event(host, at))).collect();
+    insert!(client, events);
+    // what each total must come to
+    let summed: f64 = visits.iter().filter_map(|visit| visit.took).sum();
+    let releases = counted(visits.iter().map(|visit| GroupKey::Int(visit.release.into())));
+    let countries = counted(visits.iter().map(|visit| country_key(visit.country.as_deref())));
+    let sessions = visits.iter().map(|visit| visit.session).collect::<HashSet<_>>().len();
+    let kinds = counted(events.iter().map(|event| GroupKey::Text(event.kind.clone())));
+    let pairs = visits.iter().map(|visit| (visit.release, visit.country.clone())).collect::<HashSet<_>>().len();
+    println!("| State | Way | Median seconds | Slowest seconds | Pages | Answer bytes | Archive reads a run |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+    let mut pool = Some(pool);
+    let mut client = Some(client);
+    for state in ["resident", "archived"] {
+        // archived: after a restart, which compacted every log, and once eviction has let every row go
+        if state == "archived" {
+            pool.take().expect("a node").exit()?;
+            client.take();
+            let (restarted, started) = utils::start_with_conf::<GroupDb>(conf.clone()).await?;
+            wait_groups_archived(&restarted, &started).await?;
+            client = Some(restarted);
+            pool = Some(started);
+        }
+        let client = client.as_ref().expect("a client");
+        let node = pool.as_ref().expect("a node");
+        // the plain totals a group is read beside
+        let count = || client.aggregate(VisitScan::new(), shoal::aggregates::Aggregates::new());
+        time_way!(node, state, "count", count(), |total: &shoal::aggregates::Partial| {
+            assert_eq!(total.rows, rows);
+        });
+        let sum = || client.aggregate(VisitScan::new(), shoal::aggregates::Aggregates::new().sum(VisitAggregate::Took));
+        time_way!(node, state, "sum", sum(), |total: &shoal::aggregates::Partial| {
+            assert_eq!(total.values[0].value.map(|sum| sum.as_f64()), Some(summed));
+        });
+        // by one field: few integers, few strings, and a value to every two rows
+        let by = |field: VisitGroup| client.aggregate_groups(VisitScan::new(), Grouped::new().by(field));
+        time_way!(node, state, "by few integers", by(VisitGroup::Release), |groups: &Groups| {
+            assert_eq!(rows_by_key(groups), releases);
+        });
+        time_way!(node, state, "by few strings", by(VisitGroup::Country), |groups: &Groups| {
+            assert_eq!(rows_by_key(groups), countries);
+        });
+        time_way!(node, state, "by many uuids", by(VisitGroup::Session), |groups: &Groups| {
+            assert_eq!((groups.len(), groups.rows()), (sessions, rows));
+        });
+        // the distinct values of the last, held whole and estimated
+        let distinct = || client.aggregate_groups(VisitScan::new(), Grouped::new().distinct(VisitGroup::Session));
+        time_way!(node, state, "distinct uuids", distinct(), |groups: &Groups| {
+            let one = groups.get(&GroupKey::Null).expect("the one group of a count of no field");
+            assert_eq!(one.columns[0].count(), sessions as u64);
+        });
+        let approx = || client.aggregate_groups(VisitScan::new(), Grouped::new().approx_distinct(VisitGroup::Session));
+        time_way!(node, state, "distinct uuids, estimated", approx(), |groups: &Groups| {
+            let one = groups.get(&GroupKey::Null).expect("the one group of a count of no field");
+            let off = (one.columns[0].count() as f64 - sessions as f64).abs();
+            assert!(off <= sessions as f64 * SKETCH_ERROR * 4.0, "estimated off by {off}");
+        });
+        // the sorted table, ten rows a partition
+        let sorted = || client.aggregate(EventScan::new(), shoal::aggregates::Aggregates::new());
+        time_way!(node, state, "sorted count", sorted(), |total: &shoal::aggregates::Partial| {
+            assert_eq!(total.rows, events.len() as u64);
+        });
+        let by_kind = || client.aggregate_groups(EventScan::new(), Grouped::new().by(EventGroup::Kind));
+        time_way!(node, state, "sorted by few strings", by_kind(), |groups: &Groups| {
+            assert_eq!(rows_by_key(groups), kinds);
+        });
+        // last, so what comes before it is the same on a build that cannot answer it
+        if several {
+            let both = || {
+                let asked = Grouped::new().by(VisitGroup::Release).by(VisitGroup::Country);
+                client.aggregate_groups(VisitScan::new(), asked)
+            };
+            time_way!(node, state, "by integers and strings", both(), |groups: &Groups| {
+                assert_eq!((groups.len(), groups.rows()), (pairs, rows));
+            });
+        }
+    }
+    pool.take().expect("a node").exit()?;
+    Ok(())
+}
