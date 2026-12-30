@@ -337,7 +337,7 @@ window is the sum of its seconds.
 
 ## Alternatives rejected
 
-**SHQL as the generic path.** It is SELECT only, parsed on the client, and cannot name a
+**SHQL as the generic path.** It ~~is~~ was SELECT only ([F188](shql-writes.md) added writes), parsed on the client, and cannot name a
 composite key. It would have given generic reads and no inserts.
 
 **`FromStr` on `TableNames`, and a match on it in the driver.** That maps a name to a variant,

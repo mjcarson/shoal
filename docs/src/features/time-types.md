@@ -42,6 +42,9 @@ Each one:
   key, a filter, an update or a plain field, since a filter compares an archived row's time against
   a value (`PartialEq<UtcDateTime> for ArchivedUtcDateTime`), and a row holding one derives
   `DeepSizeOf` (the types own their impl, of no heap).
+- **Prints as the literal that names it**, archived or not: `2026-11-05T09:30:00Z`. ~~An archived one printed its parts~~ until
+  2026-12-23, which is what shoalctl's grid showed and [an edit](../operations/shoalctl.md#editing-a-cell) reads a row's key from. Parts that name no
+  time are still printed as parts.
 
 ```rust
 use shoal::time::{NaiveDate, UtcDateTime};

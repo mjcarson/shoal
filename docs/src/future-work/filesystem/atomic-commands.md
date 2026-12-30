@@ -19,7 +19,8 @@ such command is in a WAL.
   ([C13](../../distributed/protocol.md#the-contract)).
 - **A write is a command applied in committed order** by every replica's `apply`
   ([F40](../../features/replication.md)).
-- **A condition is an equality on filter fields**, `Absent` or `Matches`
+- **A condition is an equality on filter fields**, `Absent` or `Matches`, or on any field since
+  [F190](../../features/conditions-on-any-field.md), `Holds`
   (`shoal-proto/src/shared/queries/condition.rs:19-27`), judged at apply against the state every earlier
   committed command left, and its refusal kept with the write's identity in the retry table
   ([F68](../../features/conditional-writes.md#where-the-condition-is-judged)).

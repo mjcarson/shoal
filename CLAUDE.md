@@ -529,6 +529,7 @@ standalone node always has it.
 | | | 29 | a scrub's steps count what they passed over (F172) |
 | | | 30 | the `critical` grant (F173) |
 | | | 31 | the `standard` grant (item 537) |
+| | | 32 | a write held to any field of its row (F190) |
 
 ### Wire protocol
 

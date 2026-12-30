@@ -369,7 +369,8 @@ whether a query is parked on a disk read, and whether a get may be answered out 
 shard is already holding ([F27](../features/grouped-responses.md)).
 
 **Conditional write** — An insert, a delete or an update applied only if the row under its key is
-as its writer expects: `Absent`, or `Matches` the table's own filter (`WriteCondition`). Judged
+as its writer expects: `Absent`, `Matches` the table's own filter, or `Holds` a value in any of its fields
+([F190](../features/conditions-on-any-field.md)) (`WriteCondition`). Judged
 where the write is applied: at apply in committed order on a cluster, and as the table handles
 it on a standalone node. A write whose condition does not hold is a *refusal*
 ([F68](../features/conditional-writes.md)).
@@ -968,7 +969,8 @@ one step by the next start at the same count and refused by name by any other. N
 snapshot manifest [F43](../features/node-recovery.md) sends with a stream, which names a file's
 boundary and checksum.
 
-**SHQL** — Shoal Query Language. A small `SELECT`-only parser: `SELECT <*|projection> FROM t
+**SHQL** — Shoal Query Language. A small ~~`SELECT`-only~~ parser, of writes of one row too since
+[F188](../features/shql-writes.md) (`INSERT`, `UPDATE`, `DELETE`, each with an `IF` since [F189](../features/shql-conditions.md)): `SELECT <*|projection> FROM t
 WHERE f = v [AND ...] [LIMIT n]`. Equality and `IN` on any field, plus `<`, `<=`, `>`, `>=` on a sort key;
 `WHERE` mandatory, no `ORDER BY`. Rows come back partition by partition in the order the query
 named them, and in sort-key order within each, so a `LIMIT` takes the first of those. See

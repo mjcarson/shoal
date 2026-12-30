@@ -1,7 +1,7 @@
 //! What a conditional write expects to find, and why one was refused
 //!
 //! A conditional write is applied only if the row stored under its key is as its writer
-//! expects: absent, or present and matching a set of filters. The condition is judged where the
+//! expects: absent, or present and matching a set of filters or holding a set of values. The condition is judged where the
 //! write is applied - at apply in committed order on every replica of a tablet group, or as the
 //! write is handled on a standalone node - so every replica derives the same answer, and a
 //! write that is refused changes nothing and answers with a [`ConditionRefusal`] a caller can
@@ -12,6 +12,7 @@
 
 use rkyv::{Archive, Deserialize, Serialize};
 
+use crate::shared::protocol::{CONDITIONAL_WIRE_VERSION, HELD_WIRE_VERSION};
 use crate::shared::traits::ShoalTableSupport;
 
 /// What a conditional write expects to find stored under its row's key
@@ -25,9 +26,28 @@ pub enum WriteCondition<T: ShoalTableSupport> {
     /// named for one field are alternatives, and every field named has to match. A filter that
     /// names no field matches any row, so this with an empty filter means "a row exists".
     Matches(T::Filters),
+    /// A row is stored under the key and holds these values, in any of its fields
+    ///
+    /// Every field named has to hold the one value given for it, and one that names no field matches any row
+    /// ([F190](../../../../docs/src/features/conditions-on-any-field.md)). Appended, since rkyv derives this enum's
+    /// encoding from its order, and boxed, so it adds a relative pointer and no more to the enum's inline size: every
+    /// write held by the two before it archives to the bytes it always did, which
+    /// `a_filterless_tables_conditions_archive_to_frozen_bytes` holds.
+    Holds(Box<T::Held>),
 }
 
 impl<T: ShoalTableSupport> WriteCondition<T> {
+    /// The wire version a cluster has to have activated before it takes a write held by this
+    ///
+    /// Every replica judges a condition at apply, so none is proposed until every member reads its kind.
+    #[must_use]
+    pub fn wire(&self) -> u8 {
+        match self {
+            WriteCondition::Absent | WriteCondition::Matches(_) => CONDITIONAL_WIRE_VERSION,
+            WriteCondition::Holds(_) => HELD_WIRE_VERSION,
+        }
+    }
+
     /// Judge this condition against the row stored under its write's key
     ///
     /// This and [`WriteCondition::judge_archived`] are the only places a condition is
@@ -49,11 +69,21 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored where none was expected
             (WriteCondition::Absent, Some(_)) => Err(ConditionRefusal::RowExists),
             // a row was expected and nothing is stored
-            (WriteCondition::Matches(_), None) => Err(ConditionRefusal::RowMissing),
+            (WriteCondition::Matches(_) | WriteCondition::Holds(_), None) => {
+                Err(ConditionRefusal::RowMissing)
+            }
             // a row is stored, so it has to pass the filters the writer named
             (WriteCondition::Matches(filters), Some(row)) => {
                 // a row that passes the filters is the row the writer expected
                 if T::is_filtered(filters, row) {
+                    Ok(())
+                } else {
+                    Err(ConditionRefusal::RowMismatch)
+                }
+            }
+            // a row is stored, so it has to hold what the writer read of it
+            (WriteCondition::Holds(held), Some(row)) => {
+                if T::is_held(held, row) {
                     Ok(())
                 } else {
                     Err(ConditionRefusal::RowMismatch)
@@ -82,11 +112,21 @@ impl<T: ShoalTableSupport> WriteCondition<T> {
             // a row is stored where none was expected
             (WriteCondition::Absent, Some(_)) => Err(ConditionRefusal::RowExists),
             // a row was expected and nothing is stored
-            (WriteCondition::Matches(_), None) => Err(ConditionRefusal::RowMissing),
+            (WriteCondition::Matches(_) | WriteCondition::Holds(_), None) => {
+                Err(ConditionRefusal::RowMissing)
+            }
             // a row is stored, so it has to pass the filters the writer named
             (WriteCondition::Matches(filters), Some(row)) => {
                 // a row that passes the filters is the row the writer expected
                 if T::is_filtered_archived(filters, row) {
+                    Ok(())
+                } else {
+                    Err(ConditionRefusal::RowMismatch)
+                }
+            }
+            // a row is stored, so it has to hold what the writer read of it
+            (WriteCondition::Holds(held), Some(row)) => {
+                if T::is_held_archived(held, row) {
                     Ok(())
                 } else {
                     Err(ConditionRefusal::RowMismatch)
@@ -122,7 +162,7 @@ pub enum ConditionRefusal {
     RowExists,
     /// The write expected a row and none is stored
     RowMissing,
-    /// The write expected a row matching its filters and the stored row does not
+    /// The write expected a row matching its filters, or holding its values, and the stored row does not
     RowMismatch,
     /// A stripe commit was staged under another epoch of its placement group, which has moved
     /// since: its chunks are not where the group's state now says (M16)
@@ -194,7 +234,7 @@ impl ArchivedConditionRefusal {
 
 /// A write a caller built with a condition attached, before it is turned into a query
 ///
-/// Built by [`ConditionalWrite::if_matches`] or [`ConditionalInsert::if_absent`], and added to
+/// Built by [`ConditionalWrite::if_matches`], [`ConditionalWrite::if_holds`] or [`ConditionalInsert::if_absent`], and added to
 /// a bundle like any other query: `#[shoal::db]` converts one into its table's conditional
 /// query.
 #[derive(Debug, Clone)]
@@ -221,7 +261,7 @@ pub trait ConditionalWrite: Sized {
     /// Apply this write only if a row is stored under its key and passes these filters
     ///
     /// The filters are the table's `Filter` type, so only fields marked `#[shoal(filter)]` can
-    /// be named. An empty filter matches any row, which makes the write conditional on a row
+    /// be named, and [`ConditionalWrite::if_holds`] names any other. An empty filter matches any row, which makes the write conditional on a row
     /// existing at all.
     ///
     /// # Arguments
@@ -232,6 +272,24 @@ pub trait ConditionalWrite: Sized {
         Conditional {
             write: self,
             condition: WriteCondition::Matches(filters),
+        }
+    }
+
+    /// Apply this write only if a row is stored under its key and holds these values
+    ///
+    /// The values are the table's `Held` type, which any field of the row can be named in, so a change is held to
+    /// the value it replaces ([F190](../../../../docs/src/features/conditions-on-any-field.md)). A cluster takes one
+    /// from wire 32, where it takes [`ConditionalWrite::if_matches`] from wire 7. One that names no field matches
+    /// any row.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The values the stored row has to hold
+    fn if_holds(self, held: <Self::Table as ShoalTableSupport>::Held) -> Conditional<Self> {
+        // wrap this write with the condition it is judged by
+        Conditional {
+            write: self,
+            condition: WriteCondition::Holds(Box::new(held)),
         }
     }
 }

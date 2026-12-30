@@ -261,6 +261,69 @@ pub struct ColumnCheckDb {
     pub screenings: PersistentSortedTable<Screening, FileSystem>,
 }
 
+/// A row of the types a SHQL write has literals for that a read never names: a list, a map and a float
+/// ([F188](../../docs/src/features/shql-writes.md))
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "WriteCheckDb")]
+pub struct Film {
+    /// The id of the film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title, which can be filtered on and not updated
+    #[shoal(filter)]
+    pub title: String,
+    /// Its rating, which can be filtered on and updated
+    #[shoal(filter, update)]
+    pub rating: f64,
+    /// The genres it is in
+    #[shoal(update)]
+    pub genres: Vec<String>,
+    /// Its title in other languages
+    #[shoal(update)]
+    pub titles: std::collections::HashMap<String, String>,
+    /// Its tagline, if it has one
+    #[shoal(update)]
+    pub tagline: Option<String>,
+    /// A note nothing can name but an insert
+    pub note: Option<String>,
+}
+
+/// A row whose partition and sort keys are each of two fields, with fields an update may set
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "WriteCheckDb")]
+pub struct Seat {
+    /// The cinema the seat is in
+    #[shoal(partition)]
+    pub cinema: u64,
+    /// The screen it is in front of
+    #[shoal(partition)]
+    pub screen: u32,
+    /// The row it is in
+    #[shoal(sort)]
+    pub row: String,
+    /// Its number in that row
+    #[shoal(sort)]
+    pub number: u32,
+    /// Who has it, if anybody does, which a condition may hold it to
+    #[shoal(filter, update)]
+    pub taken_by: Option<String>,
+}
+
+/// A schema for SHQL's writes, apart from `CheckDb` so that schema's frozen ids stay
+#[shoal::db(client)]
+pub struct WriteCheckDb {
+    /// The films, by id
+    pub films: PersistentUnsortedTable<Film, FileSystem>,
+    /// The seats, by screen
+    pub seats: PersistentSortedTable<Seat, FileSystem>,
+}
+
 // no `use shoal::tables::...` and no `use shoal::storage::...`, deliberately - see the module docs.
 // `Bucket` is read for its name the same way `PersistentUnsortedTable` is
 #[shoal::db(client)]

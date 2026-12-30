@@ -137,12 +137,14 @@ fn filter_field_checks(filter_fields: &[(syn::Ident, syn::Type)], holds: &Ident)
 ///
 /// * `stream` - The stream to extend
 /// * `name` - The name of the type we are extending
+/// * `all_fields` - Every field of the row, any of which a condition may name (ident, type)
 /// * `filter_fields` - The fields used for filtering (ident, type)
 /// * `update_fields` - The fields used for updates (ident, type)
 /// * `aggregate_fields` - The fields a scan's aggregate may name (position, ident, type)
 pub(super) fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
+    all_fields: &[(syn::Ident, syn::Type)],
     filter_fields: &[(syn::Ident, syn::Type)],
     update_fields: &[(syn::Ident, syn::Type)],
     aggregate_fields: &[AggregateFieldSpec],
@@ -157,6 +159,10 @@ pub(super) fn add(
     // by `holds` and `holds_archived`
     let filter_checks = filter_field_checks(filter_fields, &format_ident!("holds"));
     let filter_archived_checks = filter_field_checks(filter_fields, &format_ident!("holds_archived"));
+    // build the checks a condition naming any field judges a row by, resident and archived (F190)
+    let held_name = format_ident!("{}Held", name);
+    let held_checks = crate::structs::held::checks(all_fields);
+    let held_archived_checks = crate::structs::held::archived_checks(all_fields);
     // hold each field of a type the derive knows by name for lookup, past its type's cut-over (O207)
     let looked_up: Vec<_> = filter_fields
         .iter()
@@ -206,6 +212,9 @@ pub(super) fn add(
 
             /// Any filters to apply when listing/crawling rows
             type Filters = #filter_name;
+
+            /// What a conditional write may expect of any field of a row (F190)
+            type Held = #held_name;
 
             /// The filter's long fields' values held for lookup (O207)
             type FilterSet = #filter_set_name;
@@ -260,6 +269,19 @@ pub(super) fn add(
             ) -> bool {
                 let _ = &set;
                 #(#filter_archived_checks)*
+                true
+            }
+
+            /// Whether a row holds every value a condition expects of it (F190)
+            fn is_held(held: &Self::Held, row: &Self) -> bool {
+                #(#held_checks)*
+                true
+            }
+
+            /// Whether an archived row holds every value a condition expects of it, each field named read out of
+            /// it and compared as a resident row's is (F190)
+            fn is_held_archived(held: &Self::Held, row: &<Self as ::shoal::rkyv::Archive>::Archived) -> bool {
+                #(#held_archived_checks)*
                 true
             }
         }

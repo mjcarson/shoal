@@ -295,10 +295,20 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::QueryBox, Home, none, Action::CursorStart),
         (Context::QueryBox, End, none, Action::CursorEnd),
         (Context::QueryBox, Enter, none, Action::RunQuery),
-        // a previewed operation's, sent or forgotten
+        // a previewed write's, sent or forgotten
         (Context::Preview, Enter, none, Action::SendPreviewed),
         (Context::Preview, Esc, none, Action::ForgetPreview),
         (Context::ClusterTab, Esc, none, Action::ForgetPreview),
+        // a cell's being edited, and the edits staged
+        (Context::CellEdit, Enter, none, Action::StageEdit),
+        (Context::CellEdit, Esc, none, Action::DropEdit),
+        (Context::CellEdit, Char('n'), control, Action::SetNull),
+        (Context::EditPreview, Enter, none, Action::SendPreviewed),
+        (Context::EditPreview, Esc, none, Action::ForgetPreview),
+        (Context::Grid, Char('i'), none, Action::EditCell),
+        (Context::Grid, Enter, none, Action::EditCell),
+        (Context::Grid, Char('u'), none, Action::UndoEdit),
+        (Context::Grid, Char('w'), none, Action::CommitEdits),
         // insert mode's
         (Context::Insert, Esc, none, Action::LeaveInsert),
         // the grid's
@@ -641,7 +651,8 @@ async fn esc_leaves_one_thing_at_a_time() {
     assert_eq!(shape(&app), Shape::Block);
     press(&mut app, KeyCode::Esc, none).await;
     assert_eq!(shape(&app), Shape::Cell);
-    // insert mode
+    // insert mode, which `i` enters where there is no cell to edit
+    app.tabs.tabs[0].grid = None;
     keys(&mut app, "i").await;
     assert_eq!(app.mode, Mode::Insert);
     press(&mut app, KeyCode::Esc, none).await;

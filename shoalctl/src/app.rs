@@ -12,6 +12,7 @@ use ratatui::backend::Backend;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
 use shoal::client::{Errors, Shoal, ShoalResponse};
+use shoal::shared::protocol::error::ErrorCode;
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,10 +21,10 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabKind,
+    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
-use crate::guard::Access;
+use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
 use crate::log::LogLines;
 use crate::settings::Settings;
@@ -62,6 +63,45 @@ pub enum Mode {
 enum PaneKind {
     /// A results/content pane tied to a specific tab
     Content(Uuid),
+}
+
+/// Say what a write that worked did
+///
+/// # Arguments
+///
+/// * `kind` - What the write was
+/// * `table` - The table it was to
+fn outcome(kind: WriteKind, table: &str) -> String {
+    match kind {
+        WriteKind::Insert => format!("inserted one row into {table}"),
+        WriteKind::Update => format!("updated one row of {table}"),
+        WriteKind::Delete => format!("deleted one row of {table}"),
+        // no other write is sent from the query box
+        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation => format!("the {} was done", kind.name()),
+    }
+}
+
+/// Say why a write did nothing, or as much as is known where it failed
+///
+/// # Arguments
+///
+/// * `kind` - What the write was
+/// * `table` - The table it was to
+/// * `error` - What came back
+pub(crate) fn write_failure(kind: WriteKind, table: &str, error: &Errors) -> String {
+    let name = kind.name();
+    match error {
+        // the row was not as its condition expected, which is an answer and not a failure (F68)
+        Errors::Refused { reason, .. } => format!("the {name} was refused, {reason:?}: {reason}"),
+        // a cluster that takes no condition yet names the wire that would let it
+        Errors::Server { code: ErrorCode::WireVersion, msg, .. } => format!("the {name} was refused: {msg}"),
+        // a write whose key no row has says so, rather than that a query did not succeed
+        Errors::QueryDidNotSucceed { .. } if matches!(kind, WriteKind::Update | WriteKind::Delete) => {
+            format!("no row of {table} has this key, so the {name} did nothing")
+        }
+        // anything else is said as a read's failure is
+        _ => format!("{error:?}"),
+    }
 }
 
 /// Background task that forwards terminal events to the central event channel
@@ -308,7 +348,18 @@ where
             // text goes to the query
             Resolved::Typed(c) => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.type_char(c);
+                    // or to the row being filled in, unless the query box has the focus
+                    if !self.query_focused
+                        && let Some(form) = &mut tab.form
+                    {
+                        form.type_char(c);
+                        return;
+                    }
+                    // or to the cell being edited, which the query box's focus closes
+                    match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
+                        Some(editor) => editor.typed_mut().type_char(c),
+                        None => tab.type_char(c),
+                    }
                 }
             }
             // the overlay is drawn while a binding waits for its next key
@@ -325,11 +376,20 @@ where
             if tab.is_some_and(|tab| tab.completion.is_open()) {
                 contexts.push(Context::Completion);
             }
-            // a previewed operation is sent or forgotten before anything else is done with its line
-            if tab.is_some_and(|tab| tab.cluster.pending.is_some()) {
+            // a previewed write or operation is sent or forgotten before anything else is done with its line
+            if tab.is_some_and(Tab::previewing) {
                 contexts.push(Context::Preview);
             }
             contexts.push(Context::QueryBox);
+        } else if tab.is_some_and(Tab::editing) {
+            // a cell being edited takes every key, as text is typed in it
+            contexts.push(Context::CellEdit);
+        } else if tab.is_some_and(|tab| tab.rows_preview.is_some()) {
+            // the rows are under the preview, so nothing is done to them
+            contexts.extend([Context::EditPreview, Context::Normal]);
+        } else if tab.is_some_and(|tab| tab.form.is_some()) {
+            // a row being filled in takes every key too
+            contexts.push(Context::Form);
         } else if self.mode == Mode::Insert {
             contexts.push(Context::Insert);
         } else {
@@ -362,7 +422,7 @@ where
             // switch between modes
             Action::EnterInsert => self.mode = Mode::Insert,
             Action::LeaveInsert => self.mode = Mode::Normal,
-            // run the query, or preview the operation, that the box holds
+            // run the query, or preview the write or the operation, that the box holds
             Action::RunQuery => self.submit(),
             // stop what the tab is running, on its node too
             Action::Cancel => {
@@ -370,9 +430,45 @@ where
                     tab.cancel();
                 }
             }
-            // an operation is only sent if one was previewed
+            // edit the cell under the cursor, if the session may write
+            Action::EditCell => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.edit_cell(&self.access);
+                }
+            }
+            // preview the staged edits
+            Action::CommitEdits => self.commit_edits(),
+            // the writes previewed over the rows are sent from there, where no query box is
+            Action::SendPreviewed if !self.query_focused => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.send_previewed(&self.shoal, &self.app_tx, &self.access);
+                }
+            }
+            // fill in a row, or a copy of one, if the session may write
+            Action::InsertRow => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.insert_row(&self.access);
+                }
+            }
+            Action::CopyRow => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.copy_row(&self.access);
+                }
+            }
+            // preview the insert of the row filled in, or the deletes of those selected
+            Action::PreviewInsert => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.submit_form(&self.shoal, &self.app_tx, &self.access);
+                }
+            }
+            Action::DeleteRows => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.delete_rows(&self.shoal, &self.app_tx, &self.access);
+                }
+            }
+            // a write or an operation is only sent if one was previewed
             Action::SendPreviewed => {
-                if self.tabs.get_active().is_some_and(|tab| tab.cluster.pending.is_some()) {
+                if self.tabs.get_active().is_some_and(Tab::previewing) {
                     self.submit();
                 }
             }
@@ -418,7 +514,11 @@ where
             Action::ShrinkPane => self.resize_focused_pane(-0.05),
             // everything else is the active tab's
             _ => {
-                self.tabs.act(action);
+                // a row being filled in takes what is done to text, unless the query box has the focus
+                let filled = !self.query_focused && self.tabs.get_active_mut().is_some_and(|tab| tab.edit_form(action));
+                if !filled {
+                    self.tabs.act(action);
+                }
             }
         }
     }
@@ -427,6 +527,13 @@ where
     fn submit(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.submit_query(&self.shoal, &self.app_tx, &self.access);
+        }
+    }
+
+    /// Preview the active tab's staged edits, or send those previewed
+    fn commit_edits(&mut self) {
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.commit_edits(&self.shoal, &self.app_tx, &self.access);
         }
     }
 
@@ -460,6 +567,13 @@ where
             return;
         }
         self.query_focused = true;
+        // a cell half typed is closed, and a preview over the rows put away, since neither has the keys any more
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.rows_preview = None;
+            if let Some(grid) = &mut tab.grid {
+                grid.editor = None;
+            }
+        }
         // show what could be typed at the cursor without waiting for a keystroke
         self.tabs.refresh_completions();
     }
@@ -492,7 +606,14 @@ where
     ) {
         // Find the tab with matching tab_id, unless it has since run another query
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id && t.runs(alive)) {
+            let writing = tab.writing();
             match result {
+                // a write that worked has no rows, so it is said in words
+                QueryResult::Response(_) if let Some(kind) = writing => tab.show_text(outcome(kind, table)),
+                // and one that did not is told by what stopped it
+                QueryResult::Error(error) if let Some(kind) = writing => {
+                    tab.show_failure(&write_failure(kind, table, &error));
+                }
                 QueryResult::Response(response) => {
                     // rows go in a grid, and anything else is shown as it reads
                     match response.format_response() {
@@ -709,10 +830,16 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
+        // a cell being edited and a row being filled in are typed in as insert mode is
+        let typing = |tab: &Tab<S>| tab.editing() || (tab.form.is_some() && tab.rows_preview.is_none());
+        let mode = match self.tabs.get_active().is_some_and(typing) {
+            true => Mode::Insert,
+            false => self.mode,
+        };
         self.status_bar.render(
             frame,
             chunks[4],
-            self.mode,
+            mode,
             self.tabs.get_active().and_then(|tab| tab.latency),
         );
         // hang on to the query box's area so clicks on it can be spotted
@@ -826,6 +953,22 @@ where
                 rows,
                 done,
             } => self.handle_scan_page(tab_id, &alive, rows, done),
+            AppEvent::EditOutcome { tab_id, round, row, outcome } => {
+                // a tab closed since has nobody to tell
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_edit(round, row, &outcome);
+                }
+            }
+            AppEvent::InsertOutcome { tab_id, sent, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_insert(sent, outcome);
+                }
+            }
+            AppEvent::DeleteOutcome { tab_id, round, row, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_delete(round, row, &outcome);
+                }
+            }
             AppEvent::AdminOutcome {
                 tab_id,
                 outcome,
@@ -854,5 +997,46 @@ where
             // with the UI gone there is nothing to draw
             let _ = app_tx.send(AppEvent::Tick).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shoal::shared::queries::ConditionRefusal;
+    use shoal::shared::responses::ResponseActionNames;
+
+    use super::*;
+
+    /// A write that did nothing is told by why, a refusal by its kind and a wire not activated by its version
+    #[test]
+    fn a_failed_write_says_why() {
+        // each kind a condition is refused by, whichever write it was on
+        for (kind, reason, says) in [
+            (WriteKind::Insert, ConditionRefusal::RowExists, "the insert was refused, RowExists: a row exists"),
+            (WriteKind::Update, ConditionRefusal::RowMissing, "the update was refused, RowMissing: no row exists"),
+            (WriteKind::Delete, ConditionRefusal::RowMismatch, "the delete was refused, RowMismatch: the row does not"),
+        ] {
+            let refused = Errors::Refused { id: Uuid::nil(), index: 0, reason, end: true };
+            let said = write_failure(kind, "Movie", &refused);
+            assert!(said.starts_with(says), "{said}");
+        }
+        // a cluster too old for a condition is told by the wire it needs
+        let wire = Errors::Server {
+            query_id: None,
+            index: None,
+            code: ErrorCode::WireVersion,
+            msg: "a conditional write needs wire version 7 activated".to_owned(),
+        };
+        let said = write_failure(WriteKind::Insert, "Movie", &wire);
+        assert_eq!(said, "the insert was refused: a conditional write needs wire version 7 activated");
+        // and a key no row has is said as before
+        let nothing = Errors::QueryDidNotSucceed {
+            id: Uuid::nil(),
+            index: 0,
+            kind: ResponseActionNames::Update,
+            end: true,
+        };
+        let said = write_failure(WriteKind::Update, "Movie", &nothing);
+        assert_eq!(said, "no row of Movie has this key, so the update did nothing");
     }
 }

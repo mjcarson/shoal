@@ -27825,6 +27825,69 @@ async fn conditional_write_refused_below_wire_7() -> Result<(), FixtureError> {
     Ok(())
 }
 
+/// A write held to any field of its row is refused until the cluster activates wire version 32, and one held by its
+/// table's filter is not (F190)
+///
+/// Every member here speaks 28, and the cluster runs at 7: what is refused is told by the version activated, before
+/// anything is proposed. Once 32 is activated the same write lands, a stale one is refused by the row, and every copy
+/// holds the same ([F190](../../docs/src/features/conditions-on-any-field.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn held_write_refused_below_wire_32() -> Result<(), FixtureError> {
+    use cluster::schema::{NoteFilter, NoteHeld};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::{CONDITIONAL_WIRE_VERSION, HELD_WIRE_VERSION};
+    use shoal::shared::queries::{ConditionRefusal, ConditionalWrite};
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    // the version a filter's condition needs, and no later one
+    let activated = cluster
+        .node_mut(0)
+        .command(&format!("ACTIVATE {CONDITIONAL_WIRE_VERSION}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in 0..3 {
+        wait_activated(&mut cluster, node, CONDITIONAL_WIRE_VERSION, Duration::from_secs(30))?;
+    }
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addrs: Vec<String> = (0..3)
+        .map(|node| cluster.node(node).endpoints.client.to_string())
+        .collect();
+    let key = 34_500u64;
+    write_note(&addrs[0], key, "v1").await.map_err(ok)?;
+    // a note replaced only if it holds a value, by each kind of condition
+    let note = |text: &str| Note { key, text: text.to_owned() };
+    let held = |from: &str, to: &str| note(to).if_holds(NoteHeld { text: Some(from.to_owned()), ..NoteHeld::default() });
+    // refused by name through every node, naming the version it needs
+    for addr in &addrs {
+        let client = pinned(addr).await.map_err(ok)?;
+        let refused = client.send_one(held("v1", "lost")).await;
+        assert_eq!(failure_code(&refused), Some(ErrorCode::WireVersion), "{refused:?}");
+        let Err(shoal::client::Errors::Server { msg, .. }) = &refused else {
+            unreachable!("the code was read from a server failure");
+        };
+        assert!(msg.contains(&format!("needs wire version {HELD_WIRE_VERSION} activated")), "{msg}");
+    }
+    assert_eq!(read_note(&addrs[0], key).await.map_err(ok)?, Some("v1".to_owned()));
+    // while the filter's lands at the version it always did
+    let client = pinned(&addrs[0]).await.map_err(ok)?;
+    let filtered = note("v2").if_matches(NoteFilter { text: Some(vec!["v1".to_owned()]) });
+    assert_eq!(conditional_outcome(&client, filtered).await.map_err(ok)?, None);
+    // past the version it lands through one node, and is refused by the row through another
+    activate_newest(&mut cluster)?;
+    assert_eq!(conditional_outcome(&client, held("v2", "v3")).await.map_err(ok)?, None);
+    let other = pinned(&addrs[1]).await.map_err(ok)?;
+    let stale = conditional_outcome(&other, held("v2", "stale")).await.map_err(ok)?;
+    assert_eq!(stale, Some(ConditionRefusal::RowMismatch));
+    // and every copy judged them alike
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for addr in &addrs {
+        wait_note(addr, key, Some("v3"), Duration::from_secs(10)).await?;
+    }
+    Ok(())
+}
+
 /// An answer longer than a client's frame is streamed to it by whichever node it asked, its own
 /// rows and the ones it forwarded for alike ([F73](../../docs/src/features/bodies-across-frames.md))
 ///

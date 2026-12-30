@@ -277,7 +277,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// or an aggregate needs, since each one's default is Bulk
 /// ([Resolved #537](../../../docs/src/appendix/resolved/standard-scans-granted.md)). No frame moved: what moved is a
 /// committed grant's names again, so no grant commits `standard` until [`STANDARD_GRANT_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 31;
+///
+/// Went to 32 when a write's condition came to name any field of its row
+/// ([F190](../../../docs/src/features/conditions-on-any-field.md)). No frame moved, and a write held by its table's
+/// filter keeps its bytes: no node of a cluster proposes the new kind of condition until [`HELD_WIRE_VERSION`] is
+/// activated, since a build before it cannot read one.
+pub const PROTOCOL_VERSION: u8 = 32;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -432,6 +437,11 @@ pub const LEVELS_WIRE_VERSION: u8 = 30;
 /// principal holding `critical` is admitted at Standard before it too. A standalone node grants `standard` from its
 /// file at its start.
 pub const STANDARD_GRANT_WIRE_VERSION: u8 = 31;
+/// The wire version a cluster takes a write held to any field of its row at: below it such a write is refused by name
+/// before it is proposed, since every replica judges a condition at apply and a build before it reads no such
+/// condition ([F190](../../../docs/src/features/conditions-on-any-field.md)). A write held by its table's filter
+/// alone needs [`CONDITIONAL_WIRE_VERSION`]. A standalone node takes either from its start.
+pub const HELD_WIRE_VERSION: u8 = 32;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

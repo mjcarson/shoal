@@ -246,6 +246,9 @@
   - [F179. The object store's executors by level](features/latency-levels-in-the-object-store.md)
   - [F180. The bench's levels and a node's figures by level](features/bench-latency-levels.md)
   - [F181. A Critical read's completion on the latency ring](features/latency-levels-latency-ring.md)
+  - [F188. SHQL's INSERT, UPDATE and DELETE](features/shql-writes.md)
+  - [F189. Conditional writes in SHQL](features/shql-conditions.md)
+  - [F190. A condition on any field of a row](features/conditions-on-any-field.md)
 
 # Direction
 

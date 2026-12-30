@@ -25,7 +25,7 @@ use nucleo_matcher::{Config, Matcher};
 use serde_json::Value;
 
 #[cfg(feature = "shql-complete")]
-use super::{FieldRole, TypeValidator};
+use super::{ColumnInfo, ColumnRole, FieldRole, TypeValidator};
 #[cfg(feature = "shql-complete")]
 use crate::shared::traits::QuerySupport;
 
@@ -35,7 +35,8 @@ mod tests;
 /// The kind of thing the grammar expects at the cursor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expecting {
-    /// The `SELECT` keyword that starts every query, or the `AT` that names its latency level first
+    /// The keyword that starts a statement: `SELECT`, or a write's `INSERT`, `UPDATE` or `DELETE`, or the `AT` that names
+    /// its latency level first
     Select,
     /// The latency level an `AT` names: `CRITICAL`, `STANDARD` or `BULK` (F173)
     Level,
@@ -83,8 +84,90 @@ pub enum Expecting {
     Continuation,
     /// Nothing but the end of the query
     End,
+    /// A part of an `INSERT`, `UPDATE` or `DELETE` that no read has
+    Write(ExpectingWrite),
     /// Nothing at all, either because the query is already complete or because it is malformed
     Nothing,
+}
+
+/// The kind of thing a write's grammar expects at the cursor
+/// ([F188](../../../../../docs/src/features/shql-writes.md))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectingWrite {
+    /// The `INTO` of an `INSERT`
+    Into,
+    /// The `(` that opens an `INSERT`'s fields
+    OpenFields,
+    /// The name of a field an `INSERT` gives a value
+    InsertField,
+    /// Another of an `INSERT`'s fields, or the `)` that closes them
+    InsertFieldEnd,
+    /// The `VALUES` of an `INSERT`
+    Values,
+    /// The `(` that opens an `INSERT`'s values
+    OpenValues,
+    /// Another of an `INSERT`'s values, or the `)` that closes them
+    InsertValueEnd {
+        /// Whether every field named has its value
+        filled: bool,
+    },
+    /// The end of an `INSERT`, or the `IF` before its `NOT EXISTS`
+    /// ([F189](../../../../../docs/src/features/shql-conditions.md))
+    InsertEnd,
+    /// The `NOT` of an `IF NOT EXISTS`
+    Not,
+    /// The `EXISTS` of an `IF NOT EXISTS`
+    Exists,
+    /// The `SET` of an `UPDATE`
+    Set,
+    /// The name of a field an `UPDATE` sets
+    SetField,
+    /// Another field to set, or the `WHERE` that names the row
+    SetEnd,
+    /// The name of a field of the row's key
+    KeyField,
+    /// Another field of the row's key, the `IF` that holds the row to more, or the end of the statement
+    KeyEnd,
+    /// The name of a filter field an `IF` holds the row to
+    ConditionField,
+    /// Another field to hold the row to, or the end of the statement
+    ConditionEnd,
+    /// The `=` between a field and its value
+    Equals {
+        /// The field whose value comes next
+        field: String,
+    },
+    /// A literal value, which may be a list or a map
+    Value {
+        /// The field this value is being written for
+        field: String,
+    },
+}
+
+/// The statement a cursor is in, by its first keyword
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Statement {
+    /// A read
+    Select,
+    /// An `INSERT`
+    Insert,
+    /// An `UPDATE`
+    Update,
+    /// A `DELETE`
+    Delete,
+}
+
+/// The clause of a write the tokens have got to, which says what follows a value in it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteClause {
+    /// The values of an `INSERT`
+    Values,
+    /// The `SET` of an `UPDATE`
+    Set,
+    /// The `WHERE` of an `UPDATE` or a `DELETE`
+    Key,
+    /// The `IF` of an `UPDATE` or a `DELETE`
+    Condition,
 }
 
 /// Where the cursor sits in a partially typed query
@@ -92,8 +175,10 @@ pub enum Expecting {
 pub struct CompletionContext {
     /// What the grammar expects at the cursor
     pub expecting: Expecting,
-    /// The table named after `FROM`, if one has been typed yet
+    /// The table named after `FROM`, or by a write, if one has been typed yet
     pub table: Option<String>,
+    /// The fields the clause of a write has named before the cursor, in order; empty in a read
+    pub named: Vec<String>,
     /// The byte offset the word under the cursor starts at
     pub word_start: usize,
     /// The byte offset the word under the cursor ends at, which is always the cursor
@@ -125,6 +210,10 @@ enum Token {
     CloseParen,
     /// A `,` separating the values of an `IN` list
     Comma,
+    /// The `[` or `{` opening a list or a map
+    OpenNested,
+    /// The `]` or `}` closing one
+    CloseNested,
     /// A `;` terminator
     Semicolon,
     /// A quoted string literal
@@ -209,6 +298,9 @@ fn tokenize(head: &str) -> Vec<Token> {
             // the parens wrapping the values of an IN list
             '(' => tokens.push(Token::OpenParen),
             ')' => tokens.push(Token::CloseParen),
+            // the brackets of a list and the braces of a map, which a write's values may be
+            '[' | '{' => tokens.push(Token::OpenNested),
+            ']' | '}' => tokens.push(Token::CloseNested),
             // the separator between the values of an IN list
             ',' => tokens.push(Token::Comma),
             // the optional query terminator
@@ -254,6 +346,203 @@ fn tokenize(head: &str) -> Vec<Token> {
     tokens
 }
 
+/// How far the tokens of a write have got
+#[derive(Debug)]
+struct WriteWalk {
+    /// The statement the tokens are of
+    statement: Statement,
+    /// The clause they have got to, which a value's end depends on
+    clause: WriteClause,
+    /// How many of an `INSERT`'s fields have been given a value
+    filled: usize,
+    /// How many lists and maps of a value are still open
+    nested: usize,
+}
+
+impl Default for WriteWalk {
+    /// Start before any token, in what is a read until a keyword says otherwise
+    fn default() -> Self {
+        WriteWalk {
+            statement: Statement::Select,
+            clause: WriteClause::Key,
+            filled: 0,
+            nested: 0,
+        }
+    }
+}
+
+impl WriteWalk {
+    /// Step past a token of a write, or answer `None` for one of a read
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - What the grammar expected before this token
+    /// * `token` - The token
+    /// * `context` - The context being built, whose table and named fields this keeps
+    fn step(&mut self, current: &Expecting, token: &Token, context: &mut CompletionContext) -> Option<Expecting> {
+        // the first keyword says whether this is a write at all, and which
+        if *current == Expecting::Select {
+            let Token::Ident(word) = token else {
+                return None;
+            };
+            let (statement, next) = if is_keyword(word, "INSERT") {
+                (Statement::Insert, Expecting::Write(ExpectingWrite::Into))
+            } else if is_keyword(word, "UPDATE") {
+                (Statement::Update, Expecting::Table)
+            } else if is_keyword(word, "DELETE") {
+                (Statement::Delete, Expecting::From)
+            } else {
+                return None;
+            };
+            self.statement = statement;
+            return Some(next);
+        }
+        // the table a write names, and what its statement has next
+        let next = match (self.statement, current, token) {
+            (Statement::Select, _, _) => return None,
+            (Statement::Delete, Expecting::From, Token::Ident(word)) if is_keyword(word, "FROM") => Expecting::Table,
+            (statement, Expecting::Table, Token::Ident(name)) => {
+                context.table = Some(name.clone());
+                match statement {
+                    Statement::Insert => Expecting::Write(ExpectingWrite::OpenFields),
+                    Statement::Update => Expecting::Write(ExpectingWrite::Set),
+                    Statement::Select | Statement::Delete => Expecting::Where,
+                }
+            }
+            (_, Expecting::Where, Token::Ident(word)) if is_keyword(word, "WHERE") => {
+                self.start(WriteClause::Key, context)
+            }
+            (_, Expecting::Write(expecting), token) => self.step_write(expecting, token, context),
+            // anything else means this write is malformed
+            _ => Expecting::Nothing,
+        };
+        Some(next)
+    }
+
+    /// Step past a token where the grammar expected a part only a write has
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - What the grammar expected before this token
+    /// * `token` - The token
+    /// * `context` - The context being built, whose named fields this keeps
+    fn step_write(&mut self, current: &ExpectingWrite, token: &Token, context: &mut CompletionContext) -> Expecting {
+        use ExpectingWrite as Write;
+        let next = match (current, token) {
+            // the keywords and parens around an insert's fields and its values
+            (Write::Into, Token::Ident(word)) if is_keyword(word, "INTO") => return Expecting::Table,
+            (Write::OpenFields, Token::OpenParen) => Write::InsertField,
+            (Write::InsertField, Token::Ident(field)) => {
+                context.named.push(field.clone());
+                Write::InsertFieldEnd
+            }
+            (Write::InsertFieldEnd, Token::Comma) => Write::InsertField,
+            (Write::InsertFieldEnd, Token::CloseParen) => Write::Values,
+            (Write::Values, Token::Ident(word)) if is_keyword(word, "VALUES") => Write::OpenValues,
+            (Write::OpenValues, Token::OpenParen) => {
+                self.clause = WriteClause::Values;
+                return self.next_insert_value(context);
+            }
+            (Write::InsertValueEnd { filled: false }, Token::Comma) => return self.next_insert_value(context),
+            // the one condition an insert takes, after which nothing is left
+            (Write::InsertValueEnd { filled: true }, Token::CloseParen) => Write::InsertEnd,
+            (Write::InsertEnd, Token::Ident(word)) if is_keyword(word, "IF") => Write::Not,
+            (Write::Not, Token::Ident(word)) if is_keyword(word, "NOT") => Write::Exists,
+            // an update's fields, up to the WHERE that names its row
+            (Write::Set, Token::Ident(word)) if is_keyword(word, "SET") => {
+                return self.start(WriteClause::Set, context);
+            }
+            (Write::SetEnd, Token::Comma) => Write::SetField,
+            (Write::SetEnd, Token::Ident(word)) if is_keyword(word, "WHERE") => {
+                return self.start(WriteClause::Key, context);
+            }
+            // the fields of the key, joined by AND alone, up to an IF
+            (Write::KeyEnd, Token::Ident(word)) if is_keyword(word, "AND") => Write::KeyField,
+            (Write::KeyEnd, Token::Ident(word)) if is_keyword(word, "IF") => {
+                return self.start(WriteClause::Condition, context);
+            }
+            // the fields of the condition, joined the same way
+            (Write::ConditionEnd, Token::Ident(word)) if is_keyword(word, "AND") => Write::ConditionField,
+            // a field, its equals sign and its value
+            (Write::SetField | Write::KeyField | Write::ConditionField, Token::Ident(field)) => {
+                context.named.push(field.clone());
+                Write::Equals { field: field.clone() }
+            }
+            (Write::Equals { field }, Token::Equals) => Write::Value { field: field.clone() },
+            (Write::Value { field }, token) => return self.step_value(field, token, context),
+            // anything else means this write is malformed or finished
+            _ => return Expecting::Nothing,
+        };
+        Expecting::Write(next)
+    }
+
+    /// Step past a token of a value, which ends once every list and map in it is closed
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field the value is for
+    /// * `token` - The token
+    /// * `context` - The context being built
+    fn step_value(&mut self, field: &str, token: &Token, context: &CompletionContext) -> Expecting {
+        // keep count of the lists and maps this value is inside
+        match token {
+            Token::OpenNested => self.nested += 1,
+            Token::CloseNested if self.nested > 0 => self.nested -= 1,
+            // a literal on its own is a whole value
+            Token::String | Token::Number => (),
+            Token::Ident(word) if ["true", "false", "null"].iter().any(|literal| is_keyword(word, literal)) => (),
+            // anything may be between the brackets of a value, and nothing else is one
+            _ if self.nested > 0 => (),
+            _ => return Expecting::Nothing,
+        }
+        // a value still open goes on
+        if self.nested > 0 {
+            return Expecting::Write(ExpectingWrite::Value { field: field.to_owned() });
+        }
+        // and what follows a whole one is its clause's to say
+        Expecting::Write(match self.clause {
+            WriteClause::Values => {
+                self.filled += 1;
+                ExpectingWrite::InsertValueEnd {
+                    filled: self.filled >= context.named.len(),
+                }
+            }
+            WriteClause::Set => ExpectingWrite::SetEnd,
+            WriteClause::Key => ExpectingWrite::KeyEnd,
+            WriteClause::Condition => ExpectingWrite::ConditionEnd,
+        })
+    }
+
+    /// Start a clause that names fields of its own
+    ///
+    /// # Arguments
+    ///
+    /// * `clause` - The clause to start
+    /// * `context` - The context being built, whose named fields are forgotten
+    fn start(&mut self, clause: WriteClause, context: &mut CompletionContext) -> Expecting {
+        self.clause = clause;
+        context.named.clear();
+        Expecting::Write(match clause {
+            // an insert's values name no field, and are never started here
+            WriteClause::Key | WriteClause::Values => ExpectingWrite::KeyField,
+            WriteClause::Set => ExpectingWrite::SetField,
+            WriteClause::Condition => ExpectingWrite::ConditionField,
+        })
+    }
+
+    /// Expect the value of the next field an `INSERT` named
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The context being built, which holds those fields
+    fn next_insert_value(&self, context: &CompletionContext) -> Expecting {
+        match context.named.get(self.filled) {
+            Some(field) => Expecting::Write(ExpectingWrite::Value { field: field.clone() }),
+            None => Expecting::Nothing,
+        }
+    }
+}
+
 /// Work out where the cursor sits in a partially typed query
 ///
 /// # Arguments
@@ -282,6 +571,7 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
     let mut context = CompletionContext {
         expecting: Expecting::Nothing,
         table: None,
+        named: Vec::new(),
         word_start: start,
         word_end: cursor,
         word: query[start..cursor].to_string(),
@@ -293,9 +583,19 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
     }
     // walk the tokens before this word to find out what the grammar expects here
     let mut expecting = Expecting::Select;
+    let mut writing = WriteWalk::default();
     for token in tokenize(&query[..start]) {
         // take what we expected before this token so we can match on it by value
         let current = std::mem::replace(&mut expecting, Expecting::Nothing);
+        // a write has a walk of its own past its first keyword
+        if let Some(next) = writing.step(&current, &token, &mut context) {
+            expecting = next;
+            // a malformed or finished write is as final as a malformed read
+            if expecting == Expecting::Nothing {
+                break;
+            }
+            continue;
+        }
         expecting = match (current, &token) {
             // the SELECT that starts every query
             (Expecting::Select, Token::Ident(word)) if is_keyword(word, "SELECT") => {
@@ -389,7 +689,8 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             break;
         }
     }
-    context.expecting = expecting;
+    // inside a list or a map anything could be typed, so there is nothing to offer
+    context.expecting = if writing.nested > 0 { Expecting::Nothing } else { expecting };
     context
 }
 
@@ -443,9 +744,9 @@ impl Suggestion {
     /// Most suggestions are followed by another token, so they get a trailing space. The ones
     /// that either open a literal or end the query do not.
     pub fn insert_text(&self) -> String {
-        // an opening quote or paren and a terminator are never followed by anything we would
-        // add a space for
-        if self.text == "'" || self.text == ";" || self.text == "(" {
+        // an opening quote, paren, bracket or brace and a terminator are never followed by anything
+        // we would add a space for
+        if ["'", ";", "(", "[", "{"].contains(&self.text.as_str()) {
             self.text.clone()
         } else {
             format!("{} ", self.text)
@@ -608,6 +909,120 @@ fn field_detail(role: FieldRole, type_name: Option<String>) -> String {
     }
 }
 
+/// Build the annotation shown next to a column a write names
+///
+/// # Arguments
+///
+/// * `column` - The column
+#[cfg(feature = "shql-complete")]
+fn column_detail(column: &ColumnInfo) -> String {
+    // every role it was declared with, then its type
+    let mut words: Vec<String> = column.roles.iter().map(ToString::to_string).collect();
+    words.push(if column.optional {
+        format!("Option<{}>", column.type_name)
+    } else {
+        column.type_name.clone()
+    });
+    words.join(" ")
+}
+
+/// Build every candidate that could follow the cursor in a part only a write has
+///
+/// # Arguments
+///
+/// * `expecting` - What the write's grammar expects
+/// * `context` - Where the cursor sits in the statement
+#[cfg(feature = "shql-complete")]
+fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &CompletionContext) -> Vec<Suggestion> {
+    // the columns this clause has not named yet that pass a test, as suggestions
+    let columns = context.table.as_ref().and_then(|table| S::table_columns(table)).unwrap_or_default();
+    let left = |wanted: &dyn Fn(&ColumnInfo) -> bool| -> Vec<Suggestion> {
+        columns
+            .iter()
+            .filter(|column| wanted(column) && !context.named.iter().any(|named| named == column.name))
+            .map(|column| Suggestion::new(column.name, SuggestionKind::Field, column_detail(column)))
+            .collect()
+    };
+    // a keyword a whole statement may go on with. an open menu takes enter, so it is offered only once it has been
+    // started: offered after a space, it would stand between a finished statement and the enter that runs it
+    let optional = |keyword: &str| match context.word.is_empty() {
+        true => Vec::new(),
+        false => vec![keyword_suggestion(keyword, &context.word)],
+    };
+    // the columns an update may set, those that find a row, and those a condition may hold it to
+    let settable = |column: &ColumnInfo| column.has_role(ColumnRole::Update);
+    let keyed = |column: &ColumnInfo| column.has_role(ColumnRole::Partition) || column.has_role(ColumnRole::Sort);
+    let filtered = super::write::may_condition;
+    match expecting {
+        // the keywords and punctuation that hold a write together
+        ExpectingWrite::Into => vec![keyword_suggestion("INTO", &context.word)],
+        ExpectingWrite::Values => vec![keyword_suggestion("VALUES", &context.word)],
+        ExpectingWrite::Set => vec![keyword_suggestion("SET", &context.word)],
+        ExpectingWrite::OpenFields => vec![Suggestion::new("(", SuggestionKind::Keyword, "start of the fields")],
+        ExpectingWrite::OpenValues => vec![Suggestion::new("(", SuggestionKind::Keyword, "start of the values")],
+        ExpectingWrite::Equals { .. } => vec![Suggestion::new("=", SuggestionKind::Keyword, "equals")],
+        // a row has to be given every field that is not optional, so those come first
+        ExpectingWrite::InsertField => {
+            let mut fields = left(&|column| !column.optional);
+            fields.extend(left(&|column| column.optional));
+            fields
+        }
+        // the fields can end only once none that has to be given is left
+        ExpectingWrite::InsertFieldEnd => {
+            let mut next = Vec::new();
+            if !left(&|_| true).is_empty() {
+                next.push(Suggestion::new(",", SuggestionKind::Keyword, "another field"));
+            }
+            if left(&|column| !column.optional).is_empty() {
+                next.push(Suggestion::new(")", SuggestionKind::Keyword, "end of the fields"));
+            }
+            next
+        }
+        ExpectingWrite::InsertValueEnd { filled: false } => {
+            vec![Suggestion::new(",", SuggestionKind::Keyword, "another value")]
+        }
+        ExpectingWrite::InsertValueEnd { filled: true } => {
+            vec![Suggestion::new(")", SuggestionKind::Keyword, "end of the values")]
+        }
+        // only what the binder would take
+        ExpectingWrite::SetField => left(&settable),
+        ExpectingWrite::SetEnd => {
+            let mut next = vec![keyword_suggestion("WHERE", &context.word)];
+            if !left(&settable).is_empty() {
+                next.push(Suggestion::new(",", SuggestionKind::Keyword, "another field"));
+            }
+            next
+        }
+        ExpectingWrite::KeyField => left(&keyed),
+        // a whole key may end the statement, or go on to an IF where the table has a field for one
+        ExpectingWrite::KeyEnd if left(&keyed).is_empty() => {
+            if columns.iter().any(filtered) { optional("IF") } else { Vec::new() }
+        }
+        ExpectingWrite::KeyEnd => vec![keyword_suggestion("AND", &context.word)],
+        // only what a condition may name, and another only while one is left
+        ExpectingWrite::ConditionField => left(&filtered),
+        ExpectingWrite::ConditionEnd if left(&filtered).is_empty() => Vec::new(),
+        ExpectingWrite::ConditionEnd => optional("AND"),
+        // an insert's one condition, a word at a time
+        ExpectingWrite::InsertEnd => optional("IF"),
+        ExpectingWrite::Not => vec![keyword_suggestion("NOT", &context.word)],
+        ExpectingWrite::Exists => vec![keyword_suggestion("EXISTS", &context.word)],
+        // the literals this field will accept, with the opening of a list or a map where it is one
+        ExpectingWrite::Value { field } => {
+            let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {
+                return Vec::new();
+            };
+            let mut values = value_suggestions(validator);
+            for (opening, empty) in [("[", Value::Array(Vec::new())), ("{", Value::Object(serde_json::Map::new()))] {
+                if let Ok(name) = validator(&empty) {
+                    values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
+                }
+            }
+            values
+        }
+    }
+}
+
 /// Build every candidate that could follow the cursor, before any filtering
 ///
 /// # Arguments
@@ -616,9 +1031,11 @@ fn field_detail(role: FieldRole, type_name: Option<String>) -> String {
 #[cfg(feature = "shql-complete")]
 fn candidates<S: QuerySupport>(context: &CompletionContext) -> Vec<Suggestion> {
     match &context.expecting {
-        // the keywords and punctuation that hold a query together, and the AT that may name its level first, unless
-        // one has (Resolved #533)
-        Expecting::Select => std::iter::once(keyword_suggestion("SELECT", &context.word))
+        // the keywords and punctuation that hold a query together, a write's first words, and the AT that may name its
+        // level first, unless one has (Resolved #533)
+        Expecting::Select => ["SELECT", "INSERT", "UPDATE", "DELETE"]
+            .iter()
+            .map(|keyword| keyword_suggestion(keyword, &context.word))
             .chain(context.level.is_none().then(|| keyword_suggestion("AT", &context.word)))
             .collect(),
         // the latency levels an AT may name (F173)
@@ -626,6 +1043,8 @@ fn candidates<S: QuerySupport>(context: &CompletionContext) -> Vec<Suggestion> {
             .iter()
             .map(|level| keyword_suggestion(&level.name().to_ascii_uppercase(), &context.word))
             .collect(),
+        // the parts only a write has
+        Expecting::Write(expecting) => write_candidates::<S>(expecting, context),
         // a query asks for whole rows with a star, or for a subset of them by naming one of
         // this databases projections. the table is not known yet at this point in the query,
         // so every projection is offered and binding is what rejects one of another table

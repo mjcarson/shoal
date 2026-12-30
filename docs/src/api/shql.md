@@ -1,6 +1,7 @@
 # SHQL
 
-SHQL — Shoal Query Language — is a small SQL-like parser for read queries, built with
+SHQL — Shoal Query Language — is a small SQL-like parser for ~~read queries~~ reads and, since
+[F188](../features/shql-writes.md), [writes of one row](#writes), built with
 [winnow] in `shoal-core/src/shared/queries/parser.rs`. It exists mainly to give
 [shoalctl](../operations/shoalctl.md) a way to accept typed queries from a human.
 
@@ -11,6 +12,9 @@ For the user-facing version of this page — what to type into the query bar and
 mean — see [shoalctl](../operations/shoalctl.md#writing-queries).
 
 ## Grammar
+
+A `SELECT`'s. The writes' is [below](#writes), and `SCAN` and `LIST` are under
+[What it does not support](#what-it-does-not-support).
 
 ```
 query      := ws "SELECT" ws1 projection ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
@@ -191,6 +195,40 @@ with `latency_prefix` and sends the rest through `client.at(level)`. A level is 
 `AT CRITICAL` needs the `critical` privilege on what the statement names, and `AT STANDARD` on a whole scan, an aggregate
 or a `LIST` needs `standard` or `critical` there, since each one's default is Bulk
 ([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
+## Writes
+
+Since [F188](../features/shql-writes.md) a row is inserted, updated or deleted by a statement. Here a `Movie` has an
+`id`, a `title`, a list of `genres` and an optional `overview` it may be updated in:
+
+```sql
+INSERT INTO Movie (id, title, genres) VALUES (550, 'Fight Club', ['Drama', 'Thriller'])
+UPDATE Movie SET overview = 'It''s about soap' WHERE id = 550
+DELETE FROM MovieByKeyword WHERE keyword = 'alien' AND order = 'a'
+INSERT INTO Movie (id, title, genres) VALUES (551, 'Alien', []) IF NOT EXISTS
+DELETE FROM Movie WHERE id = 551 IF title = 'Alien'
+```
+
+```
+insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")" [absent]
+update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key [held]
+delete  := "DELETE" "FROM" table "WHERE" key [held]
+key     := field "=" literal {"AND" field "=" literal}
+absent  := "IF" "NOT" "EXISTS"
+held    := "IF" field "=" literal {"AND" field "=" literal}
+literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
+```
+
+- **An `INSERT` names every field that is not optional**, and replaces a row with the same key unless it ends with
+  `IF NOT EXISTS`.
+- **`SET` names update fields alone**, and a `WHERE` the whole key with `=`: every partition field, and a sorted
+  table's sort fields. A field of another role, and a key lacking one, are refused by name.
+- **Lists and maps are literals in a write alone**, nested 32 deep at most.
+- **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
+  statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
+- ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F189](../features/shql-conditions.md). An
+  update's or a delete's names ~~filter fields alone~~ any field that is not of the key, each with `=`, and a row that is
+  missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
+  names any other field from wire 32 ([F190](../features/conditions-on-any-field.md)).
 
 ## What it does not support
 
@@ -214,12 +252,14 @@ or a `LIST` needs `standard` or `critical` there, since each one's default is Bu
   fields has a tuple `PartitionKey`, and no SHQL literal can produce one. Such a table compiles
   and every typed query reaches it
   ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)); a SHQL query against it
-  is refused at the parse ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
+  is refused at the parse, though a [write](#writes) names every key field and reaches one ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
 - **No `ORDER BY`, `GROUP BY` or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
   `LIMIT`. There is still no grouping, no `COUNT(field)` and no `DISTINCT`.
-- **No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.
+- ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
+  [F188](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
+  condition ([F189](../features/shql-conditions.md)).
 - ~~**No escape syntax in string literals.** A value containing a single quote cannot be
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
   `it's` ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). There is still no backslash

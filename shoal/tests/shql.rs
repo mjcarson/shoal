@@ -710,8 +710,8 @@ fn fuzzy_matches_table_names() {
 #[test]
 /// Keywords are suggested in the case the user is typing them in
 fn suggests_keywords_in_the_typed_case() {
-    // an empty word gets the canonical upper case keywords, and since F173 the AT that names a level is one
-    assert_eq!(suggest_text(""), vec!["SELECT", "AT"]);
+    // an empty word gets the canonical upper case keywords, a write's too, and since F173 the AT that names a level
+    assert_eq!(suggest_text(""), vec!["SELECT", "INSERT", "UPDATE", "DELETE", "AT"]);
     // a lower case word keeps the query lower case
     assert_eq!(suggest_text("sel"), vec!["select"]);
     // an upper case word stays upper case

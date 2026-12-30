@@ -2239,14 +2239,21 @@ Worth knowing before designing it: [FoundationDB](../direction/prior-art.md#foun
 solve this, it sidesteps it — it retries the *transaction*, so the request-level question never
 arises. Shoal has no transaction to retry, so it has to answer the question directly.
 
-### Conditional writes in SHQL
+### ~~Conditional writes in SHQL~~
+
+**Built** as [F189](../features/shql-conditions.md) (2026-12-22): `IF NOT EXISTS` and `IF <filter field> = <value>`, a clause
+of their own rather than the `WHERE` sketched here. What was filed:
 
 [F68](../features/conditional-writes.md) built conditional writes as typed queries only, because
-SHQL is SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
+SHQL ~~is~~ was SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
 version = ..` builds the table's filter through `shql_build_filters` unchanged, and `IF NOT
-EXISTS` is `Absent`. What is missing is the write grammar itself, `INSERT`, `UPDATE` and
-`DELETE`, and a second parsed form beside `ParsedSelect`. It was not built because no caller
-wanted to write through SHQL, and conditional writes alone are not a reason to start.
+EXISTS` is `Absent`. ~~What is missing is the write grammar itself, `INSERT`, `UPDATE` and
+`DELETE`, and a second parsed form beside `ParsedSelect`.~~ [F188](../features/shql-writes.md) built both
+(`ParsedWrite`), so what is missing is the `IF` clause and its binding. ~~It was not built because no caller
+wanted to write through SHQL, and conditional writes alone are not a reason to start.~~ shoalctl
+does now: its plan, kept in reef, decided on 2026-12-22 (Q64) that its edits are SHQL statements
+bound by generated code. `shql-writes` there built the grammar, and `shql-conditional` is the
+conditions after it.
 
 ### Refusals in the figures
 
@@ -2271,8 +2278,10 @@ sequence, an epoch and a generation are each compared for equality), and
 [Q25](../object-storage/contract.md#questions-to-answer) is where more would be asked for.
 [X10](../object-storage/stripe-row-costs.md) drove both generated rows' commits on equality of one
 field each, and Q25 is recorded in part without asking for more. A
-`version < n` or a condition on a field that is not a filter would need its own predicate type
-beside `Filters`, judged in the same two functions.
+`version < n` ~~or a condition on a field that is not a filter~~ would need its own predicate type
+beside `Filters`, judged in the same two functions. **A field that is not a filter is built**, as
+[F190](../features/conditions-on-any-field.md) (2026-12-23), whose `{T}Held` is such a type and holds equality alone:
+a range is still open.
 
 ### An in-process client for a colocated application
 
@@ -2309,12 +2318,13 @@ Each was weighed while [F77](../features/authorization.md) was built and left ou
 
 #### `GRANT` and `REVOKE` in SHQL
 
-SHQL is a read parser a human types into the query bar ([SHQL](../api/shql.md)), and grants are
+SHQL ~~is a read parser~~ reads and, since [F188](../features/shql-writes.md), writes rows, as a human types it into the query bar ([SHQL](../api/shql.md)), and grants are
 admin operations, versioned and audited, which the cluster tab's command line already takes as
 `grant <principal> <table|*> <privileges>`. A `GRANT read ON Movie TO reader` would be a second
 parsed form beside `ParsedSelect`, turned into the same `AdminKind::Grant` by the UI rather than
 sent as a query; it was not built because nothing but the spelling would change, and
-[conditional writes in SHQL](#conditional-writes-in-shql) is filed for the same reason.
+~~[conditional writes in SHQL](#conditional-writes-in-shql) is filed for the same reason~~ conditional writes in SHQL,
+once filed for the same reason, were built as [F189](../features/shql-conditions.md) when shoalctl's edits needed them.
 
 #### The inventory's grants on a cluster that exists
 

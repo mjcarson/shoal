@@ -11,12 +11,17 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use shoal::serde_json::Value;
 use shoal::shared::queries::ShqlList;
-use shoal::shared::queries::parser::{FieldInfo, FieldRole};
+use shoal::shared::queries::parser::{self, FieldInfo, FieldRole};
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
+use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::deletes::{DeleteState, Deletes};
+use super::edits::{CellEditor, Edit, EditState, Edits};
+use super::value::ValueEditor;
 use crate::keymap::Action;
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
@@ -26,6 +31,9 @@ pub const SCAN_VIEW_ROWS: usize = 10_000;
 
 /// The widest a column is drawn, a wider value cut with an ellipsis, as decided with the user (2026-12-22)
 pub const COLUMN_CAP: usize = 40;
+
+/// The narrowest a column is drawn while a cell of it is edited, so there is room to type in
+const EDITOR_WIDTH: usize = 16;
 
 /// What is drawn between two columns
 const DIVIDER: &str = " │ ";
@@ -129,6 +137,15 @@ pub enum Paging {
     Stopped,
 }
 
+/// Something said under a grid's rows, until the next thing is done to them
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// What is said
+    pub text: String,
+    /// Whether it says that something was refused or went wrong
+    pub problem: bool,
+}
+
 /// A place in a grid
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Spot {
@@ -170,6 +187,16 @@ pub struct Grid {
     height: usize,
     /// How many times a row has been formatted, over every frame
     pub formatted: u64,
+    /// The table the rows are of, if they are a table's
+    pub table: Option<String>,
+    /// The edits staged on the rows, drawn over them
+    pub edits: Edits,
+    /// What became of the deletes sent for the rows
+    pub deletes: Deletes,
+    /// The cell being edited, if one is
+    pub editor: Option<CellEditor>,
+    /// What is said under the rows in place of how many there are, if anything is
+    pub note: Option<Note>,
 }
 
 impl Grid {
@@ -196,7 +223,23 @@ impl Grid {
             left: 0,
             height: 0,
             formatted: 0,
+            table: None,
+            edits: Edits::default(),
+            deletes: Deletes::default(),
+            editor: None,
+            note: None,
         }
+    }
+
+    /// Name the table the rows are of, which is what an edit of one updates
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table's name
+    #[must_use]
+    pub fn named<T: Into<String>>(mut self, table: T) -> Self {
+        self.table = Some(table.into());
+        self
     }
 
     /// A grid of a table's rows, or of a projection's or an ordered scan's entries of one
@@ -326,6 +369,75 @@ impl Grid {
             .iter()
             .map(|at| Some((self.columns.get(*at)?.name.as_str(), row.get(*at)?.as_str())))
             .collect()
+    }
+
+    /// The text a row shows for a column, if the row is held and the answer has the column
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number, from one
+    /// * `name` - The column's name
+    #[must_use]
+    pub fn shown(&self, number: u64, name: &str) -> Option<&str> {
+        let at = self.columns.iter().position(|column| column.name == name)?;
+        self.row(number)?.get(at).map(String::as_str)
+    }
+
+    /// Put a row's fields as they were read again in place of those shown, whichever of them the grid has
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number, from one
+    /// * `headers` - The name of each field
+    /// * `values` - The value of each, as it arrived
+    pub fn set_row(&mut self, number: u64, headers: &[String], values: &[String]) {
+        // a row a scan's grid has let go is not shown anywhere
+        let Some(at) = number.checked_sub(self.first()).and_then(|at| usize::try_from(at).ok()) else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut(at) else { return };
+        for (column, held) in self.columns.iter_mut().zip(row) {
+            // a projection has fewer columns than its table, so each is found by its name
+            let Some(value) = headers.iter().position(|name| *name == column.name).and_then(|at| values.get(at)) else {
+                continue;
+            };
+            let (_, text, quoted) = read_value(value, column.written);
+            column.width = column.width.max(width_of(text, quoted));
+            held.clone_from(value);
+        }
+    }
+
+    /// When the updates or deletes being sent were, and what to say of them, if any are
+    #[must_use]
+    pub fn sending(&self) -> Option<(Instant, String)> {
+        self.edits.sending().or_else(|| self.deletes.sending())
+    }
+
+    /// Say something under the rows, until the next thing is done to them
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - What to say
+    /// * `problem` - Whether it says that something was refused or went wrong
+    pub fn say<T: Into<String>>(&mut self, text: T, problem: bool) {
+        self.note = Some(Note { text: text.into(), problem });
+    }
+
+    /// Stage what was typed in the cell being edited, or leave it open where it is no value its field can hold
+    pub fn stage(&mut self) {
+        let Some(editor) = self.editor.take() else { return };
+        let (_, column) = editor.cell();
+        match self.edits.stage(editor) {
+            // what is drawn is the value staged, so the column is made to fit it
+            Ok(()) => {
+                if let Some(edit) = self.edits.at(self.cursor.row, column) {
+                    let width = width_of(&value_text(edit.value()).1, false);
+                    self.columns[column].width = self.columns[column].width.max(width);
+                }
+            }
+            // why it was not staged is said under the rows as long as the cell is open
+            Err(editor) => self.editor = Some(*editor),
+        }
     }
 
     /// Which cells are selected, if the grid has any
@@ -539,6 +651,12 @@ impl Grid {
         // the row numbers' column is as wide as the last number
         let gutter = self.last().to_string().len();
         let width = inner.saturating_sub(gutter);
+        // a cell being typed in is given room for its text and the cursor after it
+        if let Some(editor) = &self.editor {
+            let needed = (width_of(editor.typed().text().0, false) + 1).clamp(EDITOR_WIDTH, COLUMN_CAP);
+            let column = &mut self.columns[editor.cell().1];
+            column.width = column.width.max(needed);
+        }
         self.fit(height, width);
         // the columns there is room for any of, the last perhaps only in part
         let mut used = 0;
@@ -557,6 +675,7 @@ impl Grid {
         let mut body = Vec::with_capacity(height);
         for number in self.top..foot {
             let Some(row) = self.row(number) else { continue };
+            let delete = self.deletes.at(number);
             let mut spans = vec![Span::styled(format!("{number:>gutter$}"), dim())];
             for (slot, at) in shown.iter().enumerate() {
                 let column = &self.columns[*at];
@@ -569,7 +688,16 @@ impl Grid {
                     .as_ref()
                     .is_some_and(|picked| picked.rows.contains(&number) && picked.columns.contains(at));
                 spans.push(Span::styled(DIVIDER, dim()));
-                spans.push(Span::styled(text, cell_style(kind, at_cursor, selected)));
+                // a cell being edited is its text and a cursor, and an edited one the value it is to hold
+                if let Some(editor) = self.editor.as_ref().filter(|editor| editor.cell() == (number, *at)) {
+                    spans.extend(draw_editor(editor.typed(), column.width));
+                } else if let Some(edit) = self.edits.at(number, *at) {
+                    let (kind, text) = value_text(edit.value());
+                    let text = pad(cut(&text, false, column.width), column.width, kind == CellKind::Number);
+                    spans.push(Span::styled(text, delete_style(edit_style(edit, at_cursor), delete)));
+                } else {
+                    spans.push(Span::styled(text, delete_style(cell_style(kind, at_cursor, selected), delete)));
+                }
             }
             body.push(Line::from(spans));
         }
@@ -585,12 +713,53 @@ impl Grid {
         // the header, the rows, and a line saying how many there are under them
         let mut lines = vec![Line::from(head)];
         lines.append(&mut body);
-        lines.push(Line::styled(self.footer(paging), dim()));
+        lines.push(self.last_line(paging));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
             .border_style(Style::default().fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    /// The line under the rows: what there is to say of an edit, or else how many rows there are
+    ///
+    /// # Arguments
+    ///
+    /// * `paging` - Whether more rows will come
+    fn last_line(&self, paging: Paging) -> Line<'static> {
+        let problem = Style::default().fg(Color::Red);
+        // a cell being edited says what its field takes, and what is wrong with what was typed
+        if let Some(editor) = &self.editor {
+            return match (editor.typed().problem(), &self.note) {
+                // what the last key was refused for goes first, until the next one
+                (_, Some(note)) if note.problem => Line::styled(note.text.clone(), problem),
+                (Some(why), _) => Line::styled(why.to_owned(), problem),
+                (None, _) => Line::styled(editor.describe(), Style::default().fg(Color::Yellow)),
+            };
+        }
+        if let Some(note) = &self.note {
+            let style = if note.problem { problem } else { Style::default().fg(Color::Green) };
+            return Line::styled(note.text.clone(), style);
+        }
+        // the cell under the cursor says why its edit did not land
+        if let Some(EditState::Refused(why)) = self.edits.at(self.cursor.row, self.cursor.column).map(Edit::state) {
+            return Line::styled(why.clone(), problem);
+        }
+        // and its row says why it was not deleted
+        if let Some(DeleteState::Refused(why)) = self.deletes.at(self.cursor.row) {
+            return Line::styled(why.clone(), problem);
+        }
+        // and with nothing to say of one cell, the edits are counted beside the rows
+        let mut line = Line::styled(self.footer(paging), dim());
+        let (edits, refused) = self.edits.count();
+        if edits > 0 {
+            let s = if edits == 1 { "" } else { "s" };
+            line.push_span(Span::styled(format!(", {edits} edit{s} staged"), Style::default().fg(Color::Yellow)));
+        }
+        if refused > 0 {
+            line.push_span(Span::styled(format!(", {refused} not applied"), problem));
+        }
+        line
     }
 
     /// The line under the rows: how many there have been, and whether more will come
@@ -619,7 +788,7 @@ impl Grid {
 }
 
 /// The style of what is drawn around the values
-fn dim() -> Style {
+pub(super) fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
@@ -646,6 +815,92 @@ fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Style {
         (true, _) => style.bg(Color::DarkGray),
         (false, _) => style,
     }
+}
+
+/// The style of a cell with an edit
+///
+/// # Arguments
+///
+/// * `edit` - The edit
+/// * `at_cursor` - Whether the cursor is on it
+fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
+    // told from a value that was read by its colour, and from one another
+    let colour = match edit.state() {
+        EditState::Staged | EditState::Sending => Color::Yellow,
+        EditState::Refused(_) => Color::Red,
+    };
+    match at_cursor {
+        true => Style::default().fg(Color::Black).bg(colour),
+        false => Style::default().fg(colour).add_modifier(Modifier::BOLD),
+    }
+}
+
+/// The style of a cell whose row a delete was sent for, over the one it would have
+///
+/// # Arguments
+///
+/// * `style` - The style it would have
+/// * `delete` - What became of its row's delete, if one was sent
+fn delete_style(style: Style, delete: Option<&DeleteState>) -> Style {
+    match delete {
+        None => style,
+        // struck through once the row is gone, and never before
+        Some(DeleteState::Deleted) => style.add_modifier(Modifier::CROSSED_OUT),
+        Some(DeleteState::Sending) => style.add_modifier(Modifier::DIM),
+        // the cursor's own colours are kept, since its line says why
+        Some(DeleteState::Refused(_)) if style.bg.is_none() => style.fg(Color::Red),
+        Some(DeleteState::Refused(_)) => style,
+    }
+}
+
+/// What a value an edit sets is, and the text it is drawn as
+///
+/// # Arguments
+///
+/// * `value` - The value
+pub(super) fn value_text(value: &Value) -> (CellKind, String) {
+    match value {
+        Value::Null => (CellKind::Null, "NULL".to_owned()),
+        Value::String(text) => (CellKind::Text, text.clone()),
+        Value::Number(_) => (CellKind::Number, parser::literal(value)),
+        other => (CellKind::Text, parser::literal(other)),
+    }
+}
+
+/// Draw a value being typed: the part of its text around the cursor, and the cursor
+///
+/// # Arguments
+///
+/// * `editor` - The value
+/// * `width` - The width it is drawn at
+pub(super) fn draw_editor(editor: &ValueEditor, width: usize) -> Vec<Span<'static>> {
+    let (text, cursor) = editor.text();
+    // the characters either side of the cursor, as they are drawn
+    let mut before: String = drawn_chars(&text[..cursor], false).collect();
+    let mut after = drawn_chars(&text[cursor..], false);
+    let under = after.next().unwrap_or(' ').to_string();
+    // what does not fit is let go from the left, so the cursor is always seen
+    while before.width() + under.width() > width && !before.is_empty() {
+        before.remove(0);
+    }
+    let mut rest = String::new();
+    let mut used = before.width() + under.width();
+    for next in after {
+        used += next.width().unwrap_or(0);
+        if used > width {
+            break;
+        }
+        rest.push(next);
+    }
+    let rest = pad(rest, width.saturating_sub(before.width() + under.width()), false);
+    // text that is no value its field can hold is seen to be none as it is typed
+    let colour = if editor.problem().is_some() { Color::Red } else { Color::Yellow };
+    let typed = Style::default().fg(colour).add_modifier(Modifier::UNDERLINED);
+    vec![
+        Span::styled(before, typed),
+        Span::styled(under, Style::default().fg(Color::Black).bg(colour)),
+        Span::styled(rest, typed),
+    ]
 }
 
 /// Read what a value is, and the part of its text to draw
@@ -746,7 +1001,7 @@ fn width_of(text: &str, quoted: bool) -> usize {
 /// * `text` - The text
 /// * `quoted` - Whether it is the inside of a quoted string
 /// * `width` - The width to cut it to
-fn cut(text: &str, quoted: bool, width: usize) -> String {
+pub(super) fn cut(text: &str, quoted: bool, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
     // how much of it fits with an ellipsis after it, in bytes
@@ -774,7 +1029,7 @@ fn cut(text: &str, quoted: bool, width: usize) -> String {
 /// * `text` - The value, no wider than the column
 /// * `width` - The column's width
 /// * `right` - Whether it is drawn against the right of its column
-fn pad(text: String, width: usize, right: bool) -> String {
+pub(super) fn pad(text: String, width: usize, right: bool) -> String {
     // measured as the terminal will draw it, so the next column starts where it should
     let spare = " ".repeat(width.saturating_sub(text.width()));
     if right { spare + &text } else { text + &spare }

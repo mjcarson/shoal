@@ -384,6 +384,63 @@ async fn a_cancelled_select_is_cancelled_on_its_node() {
     assert!(screen.contains("Alien"), "{screen}");
 }
 
+/// Cancelling a write only stops waiting for it, saying it may still be applied, and nothing else runs in its
+/// tab while it is out
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_write_may_still_be_applied() {
+    let (mut app, sent) = holding().await;
+    let write = "DELETE FROM Movie WHERE id = 1";
+    let enter = |app: &mut App<StopDbClient>| press(app, KeyCode::Enter, KeyModifiers::NONE);
+    let tab = &mut app.tabs.tabs[0];
+    tab.query = write.to_owned();
+    tab.query_cursor = write.len();
+    tab.completion.close();
+    // previewed, then sent
+    enter(&mut app);
+    enter(&mut app);
+    until("the node being sent the write", || asked(&sent).len() == 1).await;
+    assert!(drawn(&mut app).contains("deleting from Movie..."));
+    // a read entered now would lose what became of it, so it is refused and the write still waited for
+    app.tabs.tabs[0].query = SELECT.to_owned();
+    enter(&mut app);
+    let said = format!("{:?}", app.tabs.tabs[0].error);
+    assert!(said.contains("the delete before this has yet to answer"), "{said}");
+    assert!(app.tabs.tabs[0].writing().is_some() && app.tabs.tabs[0].scan.running());
+    // cancelled, it is never said to have been stopped
+    cancel(&mut app);
+    assert!(app.tabs.tabs[0].writing().is_none());
+    app.tabs.tabs[0].error = None;
+    let screen = drawn(&mut app);
+    assert!(screen.contains("the delete may still be applied"), "{screen}");
+    assert!(!screen.contains("cancelled"), "{screen}");
+    // nor is its node told to stop it
+    tokio::time::sleep(QUIET).await;
+    assert!(bodies(&sent, MessageType::Cancel).is_empty(), "a write was cancelled on its node");
+    // and the read runs now
+    enter(&mut app);
+    until("the node being sent the read", || asked(&sent).len() == 2).await;
+}
+
+/// A write entered as its tab is closed is still sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_outlives_its_tab() {
+    let (mut app, sent) = holding().await;
+    app.tabs.add_tab();
+    app.tabs.set_active(0);
+    let write = "DELETE FROM Movie WHERE id = 1";
+    let tab = &mut app.tabs.tabs[0];
+    tab.query = write.to_owned();
+    tab.query_cursor = write.len();
+    tab.completion.close();
+    // previewed, sent, and its tab closed before the task that sends it has had a turn to
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.tabs.close_active_tab();
+    until("the node being sent the write", || asked(&sent).len() == 1).await;
+    tokio::time::sleep(QUIET).await;
+    assert!(bodies(&sent, MessageType::Cancel).is_empty(), "a write was cancelled on its node");
+}
+
 /// The seconds the results' title says the tab has waited, if it says
 ///
 /// # Arguments

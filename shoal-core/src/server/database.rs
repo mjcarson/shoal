@@ -304,16 +304,17 @@ where
         form: crate::server::tables::IntentForm,
     ) -> Result<Option<(Self::TableNames, u64, Vec<u8>)>, ServerError>;
 
-    /// Whether a query is a write applied only if its condition holds
+    /// The wire version a query's condition needs, or none if it is not a conditional write
     ///
     /// A replicated conditional write is refused until the cluster has activated the wire
-    /// version whose replicas all judge one
-    /// ([F68](../../../docs/src/features/conditional-writes.md)).
+    /// version whose replicas all judge its kind
+    /// ([F68](../../../docs/src/features/conditional-writes.md),
+    /// [F190](../../../docs/src/features/conditions-on-any-field.md)).
     ///
     /// # Arguments
     ///
     /// * `query` - The query
-    fn is_conditional(query: &<Self::ClientType as QuerySupport>::QueryKinds) -> bool;
+    fn condition_wire(query: &<Self::ClientType as QuerySupport>::QueryKinds) -> Option<u8>;
 
     /// Apply a committed command to the table it names, in committed order
     ///

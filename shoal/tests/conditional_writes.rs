@@ -97,6 +97,24 @@ pub struct MemEntry {
     pub version: u64,
 }
 
+/// A profile, one to a partition, with a field of each kind a condition may name that no filter could
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "CondDb")]
+pub struct Profile {
+    /// Whose profile this is
+    #[shoal(partition)]
+    pub id: String,
+    /// What they are called, if anything
+    #[shoal(update)]
+    pub nick: Option<String>,
+    /// What they are tagged with
+    #[shoal(update)]
+    pub tags: Vec<String>,
+    /// A field with no role
+    pub score: f64,
+}
+
 /// The test database: every kind of table a conditional write can be sent to
 #[db]
 pub struct CondDb {
@@ -108,6 +126,8 @@ pub struct CondDb {
     pub mem_account: EphemeralUnsortedTable<MemAccount>,
     /// Ephemeral and sorted
     pub mem_entry: EphemeralSortedTable<MemEntry>,
+    /// Persistent and unsorted, with no filter field at all
+    pub profile: PersistentUnsortedTable<Profile, FileSystem>,
 }
 
 /// The client this database is spoken to with
@@ -728,5 +748,158 @@ async fn ephemeral_tables_judge_conditions() -> Result<(), TestError> {
         None
     );
     pool.exit()?;
+    Ok(())
+}
+
+/// Build an update of an account's owner alone, held to the owner its writer read
+///
+/// # Arguments
+///
+/// * `id` - The account's name
+/// * `from` - The owner it was read holding
+/// * `to` - The owner to give it
+fn hand_over(id: &str, from: &str, to: &str) -> shoal::shared::queries::Conditional<AccountUpdate> {
+    AccountUpdate {
+        partition_key: id.to_owned(),
+        version: None,
+        owner: Some(to.to_owned()),
+    }
+    .if_holds(AccountHeld {
+        owner: Some(from.to_owned()),
+        ..AccountHeld::default()
+    })
+}
+
+/// The sorted twin of [`hand_over`], on one entry of a bucket
+///
+/// # Arguments
+///
+/// * `name` - The entry's name, in bucket `b`
+/// * `from` - The owner it was read holding
+/// * `to` - The owner to give it
+fn hand_over_entry(name: &str, from: &str, to: &str) -> shoal::shared::queries::Conditional<EntryUpdate> {
+    EntryUpdate {
+        partition_key: "b".to_owned(),
+        sort_key: name.to_owned(),
+        version: None,
+        owner: Some(to.to_owned()),
+    }
+    .if_holds(EntryHeld {
+        owner: Some(from.to_owned()),
+        ..EntryHeld::default()
+    })
+}
+
+/// An update held to an update field's old value is applied while the row holds it and refused once another writer
+/// changed it, in an unsorted table and a sorted one ([F190](../../docs/src/features/conditions-on-any-field.md))
+#[tokio::test]
+async fn an_update_held_to_an_update_field_follows_the_row() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    let mismatch = Some(ConditionRefusal::RowMismatch);
+    client.send_one(account("a", 1, "first")).await?;
+    // two writers read the first owner: one lands, and the other is refused and changes nothing
+    assert_eq!(refusal_of(&client, hand_over("a", "first", "second")).await?, None);
+    assert_eq!(refusal_of(&client, hand_over("a", "first", "third")).await?, mismatch);
+    assert_eq!(read_account(&client, "a").await?, Some(account("a", 1, "second")));
+    // a row that is not there is told from one that moved, and from one deleted
+    let missing = Some(ConditionRefusal::RowMissing);
+    assert_eq!(refusal_of(&client, hand_over("none", "first", "x")).await?, missing);
+    // a condition on a filter field and another holds both, and a delete is held as an update is
+    let held = |version, owner: &str| AccountHeld {
+        version: Some(version),
+        owner: Some(owner.to_owned()),
+        ..AccountHeld::default()
+    };
+    let delete = || AccountDelete::new("a".to_owned());
+    assert_eq!(refusal_of(&client, delete().if_holds(held(2, "second"))).await?, mismatch);
+    assert_eq!(refusal_of(&client, delete().if_holds(held(1, "first"))).await?, mismatch);
+    assert_eq!(refusal_of(&client, delete().if_holds(held(1, "second"))).await?, None);
+    assert_eq!(refusal_of(&client, hand_over("a", "second", "x")).await?, missing);
+    // one that names no field is met by any row, and an insert replaces only what it expects
+    client.send_one(account("a", 1, "back")).await?;
+    let replace = |held| account("a", 7, "replaced").if_holds(held);
+    assert_eq!(refusal_of(&client, replace(held(1, "gone"))).await?, mismatch);
+    assert_eq!(refusal_of(&client, replace(AccountHeld::default())).await?, None);
+    assert_eq!(read_account(&client, "a").await?, Some(account("a", 7, "replaced")));
+    // a sorted row is judged by its own fields, whatever its neighbour holds
+    client.send_one(entry("b", "x", 1, "first")).await?;
+    client.send_one(entry("b", "y", 1, "other")).await?;
+    assert_eq!(refusal_of(&client, hand_over_entry("x", "other", "stolen")).await?, mismatch);
+    assert_eq!(refusal_of(&client, hand_over_entry("x", "first", "second")).await?, None);
+    assert_eq!(refusal_of(&client, hand_over_entry("x", "first", "third")).await?, mismatch);
+    assert_eq!(read_entry(&client, "b", "x").await?, Some(entry("b", "x", 1, "second")));
+    assert_eq!(read_entry(&client, "b", "y").await?, Some(entry("b", "y", 1, "other")));
+    // and the ephemeral tables judge one the same way
+    client.send_one(MemAccount { id: "m".to_owned(), version: 1 }).await?;
+    let bump = |from| {
+        MemAccountUpdate { partition_key: "m".to_owned(), version: Some(from + 1) }
+            .if_holds(MemAccountHeld { version: Some(from), ..MemAccountHeld::default() })
+    };
+    assert_eq!(refusal_of(&client, bump(1)).await?, None);
+    assert_eq!(refusal_of(&client, bump(1)).await?, mismatch);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A row on disk only is judged by its archive as a resident one is, and a refusal leaves nothing across a restart (F190)
+#[tokio::test]
+async fn a_held_condition_judges_rows_on_disk() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let rows = [account("a", 1, "first"), account("b", 1, "first")];
+    write_then_evict(&temp_dir, &rows, &[entry("b", "x", 1, "first"), entry("b", "y", 1, "first")]).await?;
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    let mismatch = Some(ConditionRefusal::RowMismatch);
+    assert_eq!(refusal_of(&client, hand_over("a", "never", "lost")).await?, mismatch);
+    assert_eq!(refusal_of(&client, hand_over("b", "first", "second")).await?, None);
+    assert_eq!(refusal_of(&client, hand_over_entry("x", "never", "lost")).await?, mismatch);
+    assert_eq!(refusal_of(&client, hand_over_entry("y", "first", "second")).await?, None);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // the replayed log holds what was applied and nothing of what was refused
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    assert_eq!(read_account(&client, "a").await?, Some(account("a", 1, "first")));
+    assert_eq!(read_account(&client, "b").await?, Some(account("b", 1, "second")));
+    assert_eq!(read_entry(&client, "b", "x").await?, Some(entry("b", "x", 1, "first")));
+    assert_eq!(read_entry(&client, "b", "y").await?, Some(entry("b", "y", 1, "second")));
+    pool.exit()?;
+    Ok(())
+}
+
+/// A field that may hold nothing is held to that apart from being left out, and a list and a field with no role are
+/// held to their whole value, in a table with no filter field, resident and on disk (F190)
+#[tokio::test]
+async fn a_condition_names_a_field_of_any_kind() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mismatch = Some(ConditionRefusal::RowMismatch);
+    let tags = |tags: &[&str]| Some(tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>());
+    // judge every kind of field without changing any, the row resident and then on disk alone
+    for resident in [true, false] {
+        let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+        if resident {
+            let profile = Profile { id: "p".to_owned(), nick: None, tags: vec!["a".to_owned(), "b".to_owned()], score: 0.1 };
+            client.send_one(profile).await?;
+        }
+        let same = |held| {
+            ProfileUpdate { partition_key: "p".to_owned(), nick: None, tags: None }.if_holds(held)
+        };
+        let none = ProfileHeld::default;
+        for (held, refused) in [
+            (none(), None),
+            (ProfileHeld { nick: Some(None), ..none() }, None),
+            (ProfileHeld { nick: Some(Some(String::new())), ..none() }, mismatch),
+            (ProfileHeld { tags: tags(&["a", "b"]), ..none() }, None),
+            (ProfileHeld { tags: tags(&["b", "a"]), ..none() }, mismatch),
+            (ProfileHeld { tags: tags(&["a"]), ..none() }, mismatch),
+            (ProfileHeld { score: Some(0.1), ..none() }, None),
+            (ProfileHeld { score: Some(0.2), nick: Some(None), ..none() }, mismatch),
+        ] {
+            assert_eq!(refusal_of(&client, same(held.clone())).await?, refused, "{held:?}, resident: {resident}");
+        }
+        pool.exit()?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // compacted into its archive before it is read from there
+        cycle_server(&temp_dir).await?;
+    }
     Ok(())
 }

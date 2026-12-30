@@ -33,8 +33,11 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ ~~`PROTOCOL_VERSION` is 25 since~~
 ~~`PROTOCOL_VERSION` is 26 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md), below~~
 ~~`PROTOCOL_VERSION` is 27 since O203, below~~ ~~`PROTOCOL_VERSION` is 28 since O214, below~~
-~~`PROTOCOL_VERSION` is 29 since F172, below~~ ~~`PROTOCOL_VERSION` is 30 since F173, below~~
-`PROTOCOL_VERSION` is 31 since [Resolved #537](../appendix/resolved/standard-scans-granted.md), whose cluster nodes commit
+~~`PROTOCOL_VERSION` is 29 since F172, below~~ ~~`PROTOCOL_VERSION` is 30 since F173, below~~ ~~`PROTOCOL_VERSION` is 31 since item 537, below~~
+`PROTOCOL_VERSION` is 32 since [F190](conditions-on-any-field.md), whose cluster nodes propose a write held to any field
+of its row only once 32 is activated (`HELD_WIRE_VERSION`): every copy judges a condition at apply, and a build before it
+cannot read one of that kind. No frame moved at 32, and a write held by its table's filter keeps its bytes, so a cluster on
+31 rolls onto it and can roll back until it activates. 31 came with [Resolved #537](../appendix/resolved/standard-scans-granted.md), whose cluster nodes commit
 a grant naming `standard` only once 31 is activated (`STANDARD_GRANT_WIRE_VERSION`), at the proposer and at every
 replica, and hold it out of a bootstrap's seeded grants, for the reason 30 gave `critical` below. No frame moved at 31
 and no file, so a cluster on 30 rolls onto it and can roll back until it activates, and after it as far as its files go.

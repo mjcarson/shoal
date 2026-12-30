@@ -8,11 +8,50 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
+use shoal::shared::queries::parser::{ParsedInsert, ParsedWrite};
 use shoal::traits::QuerySupport;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Tab;
+
+/// Fold a line to a width, after a space where there is one to fold after
+///
+/// # Arguments
+///
+/// * `line` - The line
+/// * `width` - The width, of one column at least
+fn fold(line: &str, width: usize) -> Vec<Line<'static>> {
+    let mut folded = Vec::new();
+    let mut row = String::new();
+    for next in line.chars() {
+        // a line that is full goes on after its last word, or mid-word where that word is all there is
+        if row.width() + next.width().unwrap_or(0) > width && !row.is_empty() {
+            let rest = match row.rfind(' ') {
+                Some(space) if next != ' ' => row.split_off(space + 1),
+                _ => String::new(),
+            };
+            folded.push(Line::from(std::mem::replace(&mut row, rest)));
+        }
+        row.push(next);
+    }
+    folded.push(Line::from(row));
+    folded
+}
+
+/// Say what becomes of a row an insert finds already there
+///
+/// # Arguments
+///
+/// * `insert` - The insert
+fn when_taken(insert: &ParsedInsert) -> String {
+    let table = &insert.table.name;
+    match insert.if_absent {
+        true => format!("refused if a row of {table} already has this key"),
+        false => format!("a row of {table} with the same key is replaced, unless IF NOT EXISTS ends the statement"),
+    }
+}
 
 /// The content area component
 ///
@@ -72,6 +111,21 @@ impl TabContent {
                 log.draw(frame, area, self.border, tab.scroll_x);
                 return;
             }
+            // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
+            if let Some(write) = &tab.preview {
+                self.render_preview(frame, area, write);
+                return;
+            }
+            // and so are the writes of its rows
+            if let Some(writes) = &tab.rows_preview {
+                tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll);
+                return;
+            }
+            // a row being filled in is over the rows it will take the place of
+            if let Some(form) = &tab.form {
+                form.draw(frame, area, self.border);
+                return;
+            }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
             // an answer's rows are drawn as a grid of cells
@@ -83,6 +137,113 @@ impl TabContent {
             return;
         }
         self.render_text::<S>(frame, area, None);
+    }
+
+    /// Draw a write about to be sent, as the statement it parsed to
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `write` - The write
+    fn render_preview(&self, frame: &mut Frame, area: Rect, write: &ParsedWrite) {
+        // the keys go first, so a long statement never pushes them out of the pane
+        let mut lines = vec![Line::from("--- preview: Enter submits, Esc forgets ---"), Line::default()];
+        // say what becomes of a row an insert finds already there
+        if let ParsedWrite::Insert(insert) = write {
+            let said = when_taken(insert);
+            lines.extend([Line::from(said), Line::default()]);
+        }
+        // a string in the statement may hold lines of its own
+        lines.extend(write.to_string().lines().map(|line| Line::from(line.to_owned())));
+        let content = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Preview")
+                    .border_style(Style::default().fg(self.border)),
+            )
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: false });
+        // render the content widget
+        frame.render_widget(content, area);
+    }
+
+    /// Draw the writes of a tab's rows about to be sent, returning how far down they are scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `writes` - The writes, one a row and all of one kind
+    /// * `scroll` - How far down to scroll them, held to their last line
+    fn render_writes(&self, frame: &mut Frame, area: Rect, writes: &[ParsedWrite], scroll: usize) -> usize {
+        let done = match writes.first() {
+            Some(ParsedWrite::Insert(_)) => "inserted",
+            Some(ParsedWrite::Delete(_)) => "deleted",
+            Some(ParsedWrite::Update(_)) | None => "updated",
+        };
+        // how many there are goes first, since a long list of them does not fit
+        let count = match writes.len() {
+            1 => format!("1 row is {done}"),
+            rows => format!("{rows} rows are {done}, each on its own: some may land where others are refused"),
+        };
+        // each field an update sets without being held to what it was shown holding
+        let mut unheld: Vec<&str> = Vec::new();
+        for write in writes {
+            let ParsedWrite::Update(update) = write else { continue };
+            for set in &update.set {
+                let held = update.condition.iter().any(|field| field.name == set.name);
+                if !held && !unheld.contains(&set.name.as_str()) {
+                    unheld.push(&set.name);
+                }
+            }
+        }
+        // whether each delete is held to anything, and what it is never held to
+        let held = writes.iter().all(|write| match write {
+            ParsedWrite::Insert(_) | ParsedWrite::Update(_) => true,
+            ParsedWrite::Delete(delete) => !delete.condition.is_empty(),
+        });
+        let said = match (writes.first(), held) {
+            (Some(ParsedWrite::Insert(insert)), _) => when_taken(insert),
+            (Some(ParsedWrite::Delete(_)), true) => {
+                "refused if a field its IF names has changed; a row changed in any other since it was shown is deleted".to_owned()
+            }
+            (Some(ParsedWrite::Delete(_)), false) => {
+                "no filter field is shown to hold a row to, so one changed since it was shown is deleted".to_owned()
+            }
+            _ if unheld.is_empty() => {
+                "refused if a field its IF names has changed; any other field is left as it is".to_owned()
+            }
+            _ => format!(
+                "what {} was shown holding could not be read, so a change to it since is written over; refused if a field \
+                 its IF names has changed",
+                unheld.join(" and ")
+            ),
+        };
+        let mut lines =
+            vec!["--- preview: Enter submits, Esc forgets ---".to_owned(), String::new(), count, said];
+        for write in writes {
+            lines.push(String::new());
+            // a string in a statement may hold lines of its own
+            lines.extend(write.to_string().lines().map(str::to_owned));
+        }
+        // fold each to the pane here, so how many lines that makes is known
+        let (width, height) = (area.width.saturating_sub(2).max(1), area.height.saturating_sub(2));
+        let mut lines: Vec<Line> = lines.iter().flat_map(|line| fold(line, usize::from(width))).collect();
+        // stop with the last line at the pane's foot
+        let furthest = lines.len().saturating_sub(usize::from(height));
+        let scroll = scroll.min(furthest);
+        // and lay out the lines on screen alone, however many there are
+        lines.drain(..scroll);
+        lines.truncate(usize::from(height));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Preview")
+            .border_style(Style::default().fg(self.border));
+        let content = Paragraph::new(lines).style(Style::default().fg(Color::White)).block(block);
+        frame.render_widget(content, area);
+        scroll
     }
 
     /// Draw a tab's text, or a placeholder where it has none

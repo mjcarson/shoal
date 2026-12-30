@@ -104,7 +104,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, CONDITIONAL_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -7065,14 +7065,21 @@ where
             // the cluster has activated the wire version every member that judges one speaks:
             // a replica from before it would refuse the command its peers applied, and the
             // copies would no longer agree ([F68](../../../docs/src/features/conditional-writes.md))
-            if command.is_some() && D::is_conditional(&query) {
+            // one held to any field of its row needs a later version than one held by its filter
+            // ([F190](../../../docs/src/features/conditions-on-any-field.md))
+            if let (Some(_), Some(needed)) = (&command, D::condition_wire(&query)) {
                 // read the wire version the installed map says the cluster activated
                 let activated = self.map.get().activated_wire;
-                if activated < CONDITIONAL_WIRE_VERSION {
+                if activated < needed {
                     let error = crate::shared::responses::ResponseError::new(
                         ErrorCode::WireVersion,
                         format!(
-                            "a conditional write needs wire version {CONDITIONAL_WIRE_VERSION} activated, and this cluster has activated {activated}"
+                            "{} needs wire version {needed} activated, and this cluster has activated {activated}",
+                            if needed == HELD_WIRE_VERSION {
+                                "a write held to a field that is not a filter"
+                            } else {
+                                "a conditional write"
+                            }
                         ),
                     );
                     return self

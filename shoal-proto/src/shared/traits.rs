@@ -20,7 +20,7 @@ mod sorted;
 mod unsorted;
 
 use crate::client::{Errors, QuerySuceededOpts, ShqlParseError};
-use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, TypeValidator};
+use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, ParsedWrite, TypeValidator, WriteError};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
 pub use cover::CoverValue;
@@ -291,8 +291,8 @@ pub trait QuerySupport: 'static + Sized {
 
     /// Parse a SHQL (Shoal Query Language) string into a query
     ///
-    /// SHQL supports SQL-like SELECT queries for reading data from tables.
-    /// Currently only GET queries are supported.
+    /// This takes a `SELECT` and nothing else, so text handed to it never writes. A write is
+    /// [`QuerySupport::parse_write`]'s, and a scan [`QuerySupport::parse_scan`]'s.
     ///
     /// # Syntax
     ///
@@ -304,6 +304,37 @@ pub trait QuerySupport: 'static + Sized {
     ///
     /// * `query` - The SHQL query string to parse
     fn parse(query: &str) -> Result<Self::QueryKinds, ShqlParseError>;
+
+    /// Bind a parsed SHQL write to the typed query it asks for
+    /// ([F188](../../../docs/src/features/shql-writes.md))
+    ///
+    /// The query is the one its row, `{Row}Update` or `{Row}Delete` converts into. This takes the
+    /// statement rather than its text, so one built from a file's fields is bound as a typed one is.
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The write to bind
+    ///
+    /// # Errors
+    ///
+    /// A table or a field this schema lacks, a field the clause may not name, refused by its role, a key
+    /// named in part, an insert that lacks a field, and a value its field cannot hold.
+    fn bind_write(statement: &ParsedWrite) -> Result<Self::QueryKinds, WriteError>;
+
+    /// Parse a SHQL `INSERT`, `UPDATE` or `DELETE` into the typed query it asks for
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The SHQL statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A malformed statement, and everything [`QuerySupport::bind_write`] refuses.
+    fn parse_write(statement: &str) -> Result<Self::QueryKinds, ShqlParseError> {
+        // parse the statement, then bind it, pointing any refusal back into its text
+        let parsed = ParsedWrite::new(statement)?;
+        Self::bind_write(&parsed).map_err(|error| error.into_parse_error(statement))
+    }
 
     /// Parse a SHQL `SCAN` statement into a scan of the table it names
     ///
@@ -699,6 +730,26 @@ pub trait ShoalTableSupport:
         > + std::fmt::Debug
         + Clone;
 
+    /// What a conditional write expects of any of a row's fields: `{Row}Held`, one value for each field it names
+    ///
+    /// Beside [`ShoalTableSupport::Filters`] rather than part of it, since a get's filter is on every read's wire
+    /// and names filter fields alone. It is carried, validated and decoded wherever a condition's filters are. Its
+    /// default names no field, which any row meets
+    /// ([F190](../../../docs/src/features/conditions-on-any-field.md)).
+    type Held: RkyvSupport<
+            Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            > + rkyv::Deserialize<Self::Held, Strategy<Pool, rkyv::rancor::Error>>,
+        > + std::fmt::Debug
+        + Clone
+        + Default;
+
     /// A filter's long fields' values held for lookup, built once for every row the filter is held to
     /// ([O207](../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
     ///
@@ -824,6 +875,26 @@ pub trait ShoalTableSupport:
         // a set that holds nothing searches every field in a line
         Self::is_filtered_archived_by(filter, &Self::FilterSet::default(), row)
     }
+
+    /// Whether a row holds every value a condition expects of it (F190)
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The fields the condition names, and what each has to hold
+    /// * `row` - The row to judge
+    fn is_held(held: &Self::Held, row: &Self) -> bool;
+
+    /// Whether an archived row holds every value a condition expects of it (F190)
+    ///
+    /// Each field named is read out of the archive and compared as [`ShoalTableSupport::is_held`] compares it, by its
+    /// own type's equality, so a row is judged alike whether it is resident or still in its archive. No other field
+    /// is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The fields the condition names, and what each has to hold
+    /// * `row` - The archived row to judge
+    fn is_held_archived(held: &Self::Held, row: &<Self as rkyv::Archive>::Archived) -> bool;
 }
 
 /// A subset of a tables row that a get can be answered with instead of the whole row

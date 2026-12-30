@@ -808,9 +808,12 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_plan_move_that_
 ```bash
 # conditional writes on every table kind of a standalone server (F68); the replicated half - a
 # race through three nodes, a refused retry, a compaction and restart, the wire 7 gate - is four
-# `conditional` tests in the fixture. a cluster refuses one until `activate 7`
+# `conditional` tests in the fixture. a cluster refuses one until `activate 7`. one held to any field
+# (F190, `if_holds`) needs `activate 32`: `held_write` in the fixture, and `frozen_bytes` after any
+# change to `WriteCondition`
 cargo test -p shoal --test conditional_writes
-cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional held_write
+cargo test -p shoal-core --lib frozen_bytes
 
 # a client cancelling a bundle it stops reading (F75): raw sockets and the client against a held
 # shard, and the peer cancel through two nodes. the lab's run of it is `tmdb-dataset-loader
@@ -2457,6 +2460,20 @@ cargo test -p shoaladm --lib config::
 # shoalctl's log (2026-12-22): a refused frame in the file and never on the terminal, the log tab, and the file's cap. Its
 # first row runs itself again as a child (SHOALCTL_LOG_CHILD), since a process has one subscriber
 cargo test -p shoalctl --test log
+# SHQL's writes (F188): the statement and its printing, completion, the generated binder with no engine, and each typed in
+# shoalctl's query box against a standalone node in process, which lives in tmdb-dataset since shoalctl links no engine;
+# and their conditions (F189), each refusal shown by its kind there
+cargo test -p shoal-proto --features shql-complete --lib parser
+cargo test -p shoal-client-check --test client_half
+cargo test -p tmdb-dataset --test shoalctl_writes
+# a value edited in its cell (2026-12-23): what is locked, checked, staged, previewed and sent, over a listener that answers
+# updates and gets; the same against a cluster of one (ports 24821 and 24822) and a standalone node; and an archived time
+# printed as its literal, which only compiles with `chrono`
+# a row inserted from a form and rows deleted from the grid (2026-12-23), over the same listener, `shoalctl/tests/films/mod.rs`
+cargo test -p shoalctl --test edits
+cargo test -p shoalctl --test rows
+cargo test -p tmdb-dataset --test shoalctl_edits
+cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its
