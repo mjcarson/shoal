@@ -153,7 +153,7 @@ a wiped `/opt/shoal`, with the sides' order turned by round. There were eight ro
 budget each write's log I/O waited the loop's 100 ms timer a step, and the client's window of writes waited with
 it. Nothing else is apart. A resident get's p99 at `100us` was higher than `null`'s in 13 of 16 paired rounds, by 2 µs
 to 418, its ranges within. That is no result by the rule, but it is filed as
-[O256](../optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1).
+[O259](../optimizations.md#o259-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1).
 
 ## Alternatives rejected
 
@@ -183,7 +183,7 @@ to 418, its ranges within. That is no result by the rule, but it is filed as
 ## Still open
 
 - A resident get's p99 at the default budget was higher than the timer alone's in 13 of 16 paired rounds on a Zen1,
-  its ranges within ([O256](../optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1)).
+  its ranges within ([O259](../optimizations.md#o259-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1)).
 - A Critical get beside Standard saturation still waits for O253's two waits: its frame's readiness, reaped only
   at a poll, and its woken queue's turn behind the busy queue's next poll
   ([O253](../optimizations.md#o253-a-critical-request-waits-for-the-busy-queues-poll-at-each-wake)). The budget

@@ -3452,16 +3452,6 @@ nodes:
         status: met
       - unit: { text: "shoaladm's scrub follow and pools line say a served scrub was short of a holder, and how many placement groups, and leave it served", test: "shoaladm/src/cluster/actions.rs::a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so" }
         status: met
-  - id: "i549-rest"
-    title: "Item 549's cost beside a rebuild: where the gets wait"
-    docs: ["../../../appendix/known-issues.md#549-a-failed-devices-rebuild-beside-light-gets-halves-their-rate-and-raises-their-p99-four-times"]
-    description:
-      why: "With a pool device failed, the gets beside its moves still run at 0.58 of their rate and 3.9 times their p99 at 2 in flight with the drive's gate in, past W7's budget, and where they wait is not established."
-      what: "The gets beside a failed device's moves stay within W7's budget at 2 and 16 in flight, or the cost left beside the rebuild is measured and recorded as its floor, once it is known what they wait on."
-      details: "Filed 2026-12-28 by I549's lab A/B (shoal-spike-scan/results/m40/i549-fix-drivers.md), as decided with the user for a miss: the drive's gate (Resolved #549) bought the gets nothing measurable, since titan's drive, where the failed device's copies are rewritten, carries almost none of their reads, and its gate saw only the tables' WAL, much of it the moves' own commits. The gets read from europa's and hyperion's copies, whose gates were already shut for 0.6 to 0.96 of the rebuild's source reads. Candidates for where they wait: those source reads, a link, or the failed device's own gets, answered from another copy. i549-cause found that slowing the whole rebuild buys most of it back (every gate shut for 1 s: 0.83 and 1.50 times; recovery_ceiling 16MiB: 0.80 and 1.57, the moves settled in 302 s against 91). The fallbacks named by the user on 2026-12-28: a lower solid state recovery_ceiling, and O252's learned hold, less likely to help now that the source devices' gates are known to be mostly shut. Its page is known-issues.md's item 549."
-    acceptance:
-      - performance: "The drivers' failure arm at 2 in flight says where the gets wait beside a rebuild, with the failed device's own gets counted apart and a source member's reads or link held apart, its rounds disjoint or not"
-      - performance: "The gets' p99 during a failed device's moves within W7's budget of before at 2 and at 16 in flight (failure-get-p99-ratio), or the cost left recorded as the rebuild's floor"
   - id: "I550"
     title: "Item 550: the kanal guard reads item 502's blocking std receive as a kept kanal receive"
     status: done
@@ -3473,34 +3463,6 @@ nodes:
     acceptance:
       - unit: { text: "The kanal guard passes over the workspace, and item 502's test still holds its executor until it lets it go", test: "shoal-channel/tests/no_raced_receives.rs::no_bare_kanal_receive_is_raced" }
         status: met
-  - id: "I551"
-    title: "Item 551: nothing caps the connections a principal holds, nor how fast it opens them"
-    docs: ["../../../appendix/known-issues.md#551-nothing-caps-the-connections-a-principal-holds-nor-how-fast-it-opens-them"]
-    description:
-      why: "Every connection costs its node an accept, a TLS handshake, a SCRAM exchange and two broadcasts to every shard, and nothing bounds how many a principal holds on a node or opens a second."
-      what: "A node bounds the connections a principal holds and those it opens a second, refusing past either by name, beside item 63's bound before the proof."
-      details: "Found 2026-12-29 while fixing item 538, by reading the source. Item 538's close on a revoke adds one reconnection for each Critical connection and no more, since the connection that replaces it is judged at its hello and carries no watch. Item 63 is the unauthenticated half: a peer that fails its proof is not limited either. Its page is known-issues.md's item 551."
-    acceptance:
-      - integration: "A principal past its bound on a node's connections, or on those it opens a second, is refused by name, and the node serves its other clients on"
-  - id: "I552"
-    title: "Item 552: an object device whose media the probe cannot read is served as solid state whatever its class says"
-    docs: ["../../../appendix/known-issues.md#552-an-object-device-whose-media-the-probe-cannot-read-is-served-as-solid-state-whatever-its-class-says"]
-    description:
-      why: "A device's `rotational()` is the probe's word alone, so a ZFS device of class hdd in a rotational pool, which no disk's word names, keeps none of a disk's rules, shares executors with SSD slices, takes an SSD's recovery ceiling and is gated."
-      what: "Where the probe guessed, a device's media is what the operator wrote, its pool's media or its class, or such a device is refused unless its configuration names its media."
-      details: "Found 2026-12-29 while fixing item 541, by reading the source: `DeviceState::rotational` returns `Facts::rotational`, read by `rotational_rules`, the executor split, `recovery_rate` and the object store's `Paces::of_media`. Since Resolved #541 the claim warns of it truly and a pool's readiness warns that its devices' kernels disagree; nothing else does. Its page is known-issues.md's item 552."
-    acceptance:
-      - integration: "A device of class hdd on a filesystem whose media the probe cannot read is served as a disk, or refused by name unless its configuration names its media"
-  - id: "O256"
-    title: "O256 A resident get's p99 at the loop's 100 µs poll budget, higher in 13 of 16 paired rounds on a Zen1"
-    optional: true
-    docs: ["../../../appendix/optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1"]
-    description:
-      why: "Since Resolved #547 a shard's loop polls its rings 100 µs past its last poll; on hyperion a resident get's p99 was 849 µs against 737 at null over sixteen rounds, higher in 13 pairs, its ranges within."
-      what: "A resident get's p99 at the loop's default budget is level with the timer alone's, paired by round on a Zen1, and the inserts keep their gain."
-      details: "Found 2026-12-29 by item 547's lab A/B (shoal-spike-scan/results/i547-ab/README.md): sixteen rounds of macro/get_resident on hyperion, 100 µs higher in 13 of 16 pairs by 2 to 418 µs, 250 µs in 7 of 16; no range apart, so by the rule no result. Candidates are the budget asked only while a shard's logs have I/O in flight, or a longer default (250 µs kept the inserts' gain within its ranges). Nothing is built for it."
-    acceptance:
-      - performance: "A resident get's p99 at the default budget is within its timer-alone side, paired by round over sixteen rounds on a Zen1, with inserts' rate still apart above it"
 ---
 # Found on the way, any time
 

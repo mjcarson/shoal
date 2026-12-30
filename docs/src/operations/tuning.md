@@ -64,7 +64,7 @@ the durability barrier says so, and everything else is behind that.
   its rings, 100 µs by default, so a burst never holds its logs' writes and syncs, its relays or its timers longer.
   `null` leaves the loop to its queue's preempt timer, 100 ms. On a Zen1 lab host the default ran saturated inserts
   1.50 times as fast as `null`, and every other arm within noise; a resident get's p99 was higher in 13 of 16 paired
-  rounds, its ranges within ([Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md#performance), O256).
+  rounds, its ranges within ([Resolved #547](../appendix/resolved/log-io-held-by-a-burst.md#performance), [O259](../appendix/optimizations.md#o259-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1)).
 - **`latency_sensitive.max_buffer_size`** is the ceiling that sizing stops at, 256 KiB by default,
   and it is the setting that matters if your rows are wide. Above it the writer is back to one
   record per DMA write and one DMA allocation per insert, with nothing left for the group commit to

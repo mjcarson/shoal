@@ -177,5 +177,5 @@ Each round's get p99 in µs, before / after / b250:
 
 At 100 µs the p99 was higher than before's in 13 of 16 pairs, by 2 µs to 418, and at 250 µs in 7 of 16. Neither
 side's range is apart from before's, so by the rule it is no result. It is filed as
-[O256](../../../docs/src/appendix/optimizations.md#o256-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1),
+[O259](../../../docs/src/appendix/optimizations.md#o259-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1),
 since a sign that often one way is worth pricing.

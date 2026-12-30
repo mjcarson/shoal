@@ -1024,7 +1024,7 @@ the rebuild's takes against 0.013: its drive carries almost none of the gets' re
 copies, and its Standard I/O is the tables' WAL, much of it the moves' own commits, which run in turn with each move's
 Bulk writes. **So where the gets wait beside a rebuild is not established**: the rebuild's source reads on europa and
 hyperion, whose gates were already shut for 0.6 to 0.96 of its takes; a link; or the failed device's own gets. Its node
-is `i549-rest`.
+is `i549-rest`, in the filesystem plan's *Scan fixes, after the filesystem* since 2026-12-30.
 
 A floor alone is too slow: with every gate shut the moves were unfinished at 400 s, titan's Bulk I/Os about a third of
 what the rebuild did at the defaults. What is left beside a slowed rebuild, the gets at 0.80 to 0.83 of before and

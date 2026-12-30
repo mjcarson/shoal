@@ -1195,7 +1195,7 @@ get's p99 beside Standard saturation 631 µs against a budget of 350. **M40 is d
 with the user ([the record](m40-exit.md#decided-with-the-user-2026-12-27)): row 3 recorded unmet, O253 and O254 left
 optional; F177's quarter of a link kept and X46 filed after it; O255 and item 548 after delivery; and item 549's cause
 isolated first (`i549-cause`): a rebuild's own I/O at its unpaced rate, on a volume whose gate sees too few Standard
-I/Os to shut, delivered with as filed. Since 2026-12-28 items 548 ([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed [before the merge](#before-the-merge), 549's first fix, the drive's gate, delivered and measured as buying nothing measurable ([Resolved #549](../../appendix/resolved/device-gate-by-drive.md)), its cost drawn again as `i549-rest` in "Found on the way", and
+I/Os to shut, delivered with as filed. Since 2026-12-28 items 548 ([fixed](../../appendix/resolved/empty-pool-scrub-served.md) the same day) and 549 are fixed [before the merge](#before-the-merge), 549's first fix, the drive's gate, delivered and measured as buying nothing measurable ([Resolved #549](../../appendix/resolved/device-gate-by-drive.md)), its cost drawn again as `i549-rest` ~~in "Found on the way"~~, in the filesystem plan since 2026-12-30, and
 O253, O254, O255 and X46 are carried to the filesystem plan's scan optimizations.
 
 ```reef
@@ -1234,14 +1234,19 @@ groups that wait on that plan's M32 and M39:
 
 | Group there | What it holds |
 | --- | --- |
-| *Scan fixes, after the filesystem* | By levels: items 525, 539, 542, 543 and 545. On Zen1: items 495, 498, 499 and 500. On europa: items 553 and 554, filed at M27's delivery (2026-12-30). In a cluster: items 497, 508 and 510, and a scrub follow read through the leader. Accounting: items 505 and 544. Tests: item 432's cause, items 501 and 507, and the lone-row walk's overlay |
-| *Scan optimizations, after the filesystem* (optional) | By levels: O242 to O245, O253 and O254, and the cell beside an ordered read at Bulk, filed at M27's delivery. Devices: O171, O250 to O252, O255 and X46. Walks: O235 to O237, O241 and O247 to O249. Memory: O238 to O240 and O246 |
+| *Scan fixes, after the filesystem* | By levels: items 525, 539, 542, 543 and 545, and item 549's cost beside a rebuild (`i549-rest`, since 2026-12-30). On Zen1: items 495, 498, 499 and 500. On europa: items 553 and 554, filed at M27's delivery (2026-12-30). Found at the wrap-up: items 551 and 552 (since 2026-12-30). In a cluster: items 497, 508 and 510, and a scrub follow read through the leader. Accounting: items 505 and 544. Tests: item 432's cause, items 501 and 507, and the lone-row walk's overlay |
+| *Scan optimizations, after the filesystem* (optional) | By levels: O242 to O245, O253 and O254, O259 (filed here as O256, since 2026-12-30), and the cell beside an ordered read at Bulk, filed at M27's delivery. Devices: O171, O250 to O252, O255 and X46. Walks: O235 to O237, O241 and O247 to O249. Memory: O238 to O240 and O246 |
 | *Later scan features* | X22 and M28, the ordered listing; a scan coordinated by a node; YCSB's workload E and a node's scan figures a device at a time, the old *Optional, any time* |
 
 A plan's needs stay inside it, so the arrows that crossed were dropped and each recorded in its node's details, every
 one to finished work here: what O171, O238, O240, O243, O252, O253, X46, X22, M28, item 432's cause and the scrub
 follow needed or helped, and item 549's help to O252. *After M25* holds nothing since its scan coordinated by a node
 went.
+
+**The last open nodes followed on 2026-12-30**, with the user, so the filesystem's work can start: item 549's cost
+beside a rebuild (`i549-rest`), items 551 and 552, and O256, renumbered O259 since the filesystem plan held O256
+already, the scans plan's O256 left for the user to remove. A plan note that linked `i549-rest` went to the project.
+Nothing is left open in this plan.
 
 ## The work beside the gates
 

@@ -4077,7 +4077,7 @@ correct; the A/B is the table and object arms of the store comparison's SSD leg,
 **The yield's budget was measured on the lab** with [Resolved #547](resolved/log-io-held-by-a-burst.md#performance)
 (2026-12-29): one build, `storage.loop_poll_budget` `null` (#284's yield at the timer alone) against `100us`, on
 hyperion's inserts, a mixed grid arm, resident gets and a cluster of one. Only inserts moved, 1.50 times as fast; a
-resident get's p99 was higher in 13 of 16 pairs, its ranges within (O256). #284's yield itself, against none, is still
+resident get's p99 was higher in 13 of 16 pairs, its ranges within ([O259](optimizations.md#o259-a-resident-gets-p99-at-the-loops-100-µs-poll-budget-higher-in-13-of-16-paired-rounds-on-a-zen1)). #284's yield itself, against none, is still
 unmeasured.
 
 [Resolved #249](resolved/an-executor-parked-with-work.md)'s fix in the glommio fork belongs in the

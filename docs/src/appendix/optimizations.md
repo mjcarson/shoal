@@ -3,7 +3,8 @@
 Work that would make Shoal faster, indexed the same way as [Known Issues](known-issues.md): each
 entry names what the code does, where, and why it costs. Item numbers are prefixed `O` and are
 never reused. O256 to O258 are taken since 2026-12-28 by ShoalCtlImprovements' O243 to O245, renumbered in
-reef since O243 to O245 here are other work, so the next free is O259.
+reef since O243 to O245 here are other work, ~~so the next free is O259~~ and O259 since 2026-12-30 by item 547's
+finding, filed as O256 and renumbered as it moved to the filesystem plan, so the next free is O260.
 
 ~~**None of these are measured.** They come from reading the source, and they are ordered by the
 size of the argument for them, not by observed benefit. Anything here should be confirmed against
@@ -8039,7 +8040,10 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 | **Tradeoff** | The pace is what holds a Bulk scan where a device, not a link or a shard, is what the foreground waits on: writes beside the scan, a slower device, a node whose shard runs few Standard requests. One cluster with its scan mostly on an Optane says nothing of those |
 | **Benchmark** | `m23-lab.sh` `BIGCELL_ONLY=1` as M40's exit ran it, B against a side with `device_time` loosened, the cell's read and insert p99 during over before and the whole scan's seconds beside the cell |
 
-### O256. A resident get's p99 at the loop's 100 µs poll budget, higher in 13 of 16 paired rounds on a Zen1
+### O259. A resident get's p99 at the loop's 100 µs poll budget, higher in 13 of 16 paired rounds on a Zen1
+
+*Filed as O256 on 2026-12-29, a number the filesystem plan held already for shoalctl's O243, and renumbered O259 on
+2026-12-30 as it moved to the filesystem plan's* Scan optimizations, after the filesystem.
 
 | | |
 | --- | --- |

@@ -148,6 +148,7 @@ nodes:
         status: met
   - id: "I547"
     title: "Item 547: a Critical write on a standalone node is answered after every message its loop had queued"
+    status: done
     docs: ["../../../appendix/resolved/log-io-held-by-a-burst.md"]
     description:
       why: "A write's log I/O is a task in the shard loop's own queue, which glommio runs only when the loop suspends, and the loop never suspends while a message is held, so a Critical write is answered last."
