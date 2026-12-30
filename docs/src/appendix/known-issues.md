@@ -1172,8 +1172,9 @@ a sixth, `f9d07704`.
 
 **Fix direction:** never open or expire a grace for a member already `Removing`. `SetHealth` should keep the grace it
 had, as it does on `Up`, and `accrue_graces` and `apply_grace_elapsed` should pass over a removing member. A fixture
-row: a member expired, brought up, then down past its grace again, holds one `Expiry` plan. The tmdb cluster's second
-plan is the user's to clear, with item 508's.
+row: a member expired, brought up, then down past its grace again, holds one `Expiry` plan. ~~The tmdb cluster's second
+plan is the user's to clear, with item 508's.~~ The tmdb cluster's six plans went with its rebuild on 2026-12-30 (item
+508).
 
 ### 508. A lab hold of a cluster's node past its grace removes the member for good
 
@@ -1200,6 +1201,16 @@ procedure should say which. Restoring europa's member is the user's call: `shoal
 is open, which leaves the cluster destroyed and bootstrapped again. F181's workspace run held europa's node past its
 grace again (2026-12-27), and the member, already removing, was expired a second time under a second plan
 ([item 510](#510-a-member-already-removing-is-expired-again-by-its-next-down-episode-a-second-expiry-plan-recorded)).
+
+**The tmdb cluster bootstrapped again (2026-12-30).** At the user's word it was destroyed and bootstrapped again at
+`9aa77721`, since a removing member blocks every upgrade
+([item 572](#572-shoaladm-upgrade-refuses-a-cluster-that-serves-every-copy-while-a-member-is-removing)) and no rebuild
+runs under an open plan; the whole csv was loaded again and verified, 0 missing and 0 different. Its inventory sets
+`auto_remove_after: 720h` now, decided with the user, so no lab hold of one of its hosts expires a member again: at
+three hosts an expiry can only strand one
+([item 573](#573-a-grace-past-its-end-records-an-expiry-plan-no-member-can-carry-out-and-strands-the-member)). The
+procedure and the scripts still name no grace, and a side cluster at the default is as exposed as before, so this item
+stays open. Undoing a removal is planned as the filesystem plan's `undo-removal`.
 
 ### 507. A routed client's lead-moved-back row finds no write hopped when the balancer settles every lead first, under the workspace's load
 
@@ -3985,6 +3996,68 @@ with `SHOAL_CHILD_LOG` and `SHOAL_CHILD_LOG_TESTS` naming it alone.
 **Fix direction:** if the lead moved, the row asserts more than Raft promises: heal node two's lanes before node one
 resumes, so the leader's newer log wins every vote, or wait for either outcome, the note `held` or the base with the entry
 gone. If it did not move, the lost commit is the engine's to fix.
+
+### 572. `shoaladm upgrade` refuses a cluster that serves every copy while a member is removing
+
+`shoaladm/src/deploy/upgrade.rs` (`judge_health`); the tmdb cluster on 2026-12-30
+
+**Medium, established by reading the source against the tmdb cluster's `status`.** On 2026-12-30 the tmdb cluster ran
+`69ab94c3`'s build at wire 29, its three members up and every set's three copies held, with europa `removing` since
+[item 508](#508-a-lab-hold-of-a-clusters-node-past-its-grace-removes-the-member-for-good)'s hold and six blocked
+`Expiry` plans ([item 510](#510-a-member-already-removing-is-expired-again-by-its-next-down-episode-a-second-expiry-plan-recorded)).
+To roll the build at `9aa77721` onto it, `upgrade` first judges it by `judge_health`, which refuses unless every
+recorded node is an up member in the phase `member`, no set is counted under its factor, and no plan is unfinished. All
+three failed: europa was `removing`, `status` counted 90 sets under-replicated beside *3 of 3 copies*, and six plans
+were open, none moving anything. `--force` only restarts a node already on the build, and passes the gate by no means.
+So the cluster could take no build, a fix for its own state included, and it was destroyed and bootstrapped again the
+same day.
+
+The gate's reason is that a restart on top of a down node, a short set or a moving plan can cost a quorum. None of
+those held: each set had three copies up, so a restart of one node left two, a majority, and a blocked plan moves
+nothing.
+
+**Fix direction:** judge what a restart costs rather than how the record reads. Refuse while a set would be left
+without a majority of its copies up with the node restarted, while default writes are not admitted, or while a plan
+has a move in flight; let through a removing member whose copies are up and caught up, and a plan that is blocked with
+no move in flight. Two unit rows in `upgrade.rs`: the tmdb cluster's model as it stood passes, and a set with a copy
+down or a plan with a move in flight is still refused by name. The gate is shoaladm's, so a build carrying the fix
+upgrades a cluster of any older build, which is what lets every later fix reach a cluster stuck like this one.
+
+### 573. A grace past its end records an `Expiry` plan no member can carry out, and strands the member
+
+`shoal-core/src/server/control/plane.rs` (`accrue_graces`), `shoal-core/src/server/control/types.rs`
+(`apply_grace_elapsed`)
+
+**Medium, established by the tmdb cluster's log (item 508) and by reading the source.** At a factor of three on three
+hosts, with `failure_domain: host`, no member can take a removed member's copies: every set already holds all three.
+Yet when a down member's grace ends, `accrue_graces` proposes the expiry, and `apply_grace_elapsed` records an
+`Expiry` plan and puts the member in `removing` whatever the plan can do. The plan is blocked from its first step
+(*every up member holds the set; a further member is needed*), and the member, up again minutes later, stays
+`removing`, which nothing reverses ([runbook 4](../operations/runbooks.md#4-decommission): there is no cancel). The
+expiry bought nothing, since no set could gain a copy, and cost the member for good: europa was stranded so from
+2026-12-26 to the cluster's rebuild on 2026-12-30. Ceph's down-out timer, by comparison, marks an OSD it took out back
+in when the OSD boots.
+
+**Fix direction:** before proposing an expiry, ask the placement whether any set the member holds could be given a
+copy on another member; where none could, record the grace expired with no plan, log why at WARN, and leave the member
+a member, so it comes back as one. A fixture row: three nodes at a factor of three, one held past a short grace and
+brought back, holds no plan and no set under its factor; with a fourth node the expiry is recorded as before. Undoing a
+removal already recorded is planned apart, as the filesystem plan's `undo-removal`
+([todos](todos.md), *Cancelling a `Decommission`, or undoing a removal*).
+
+### 574. An inventory cannot say a cluster never removes a down member
+
+`shoaladm/src/deploy/inventory.rs` (`Inventory::auto_remove_after`), `shoaladm/src/deploy/render.rs`
+
+**Low, established by reading the source.** `cluster.auto_remove_after` takes `null` for never
+([runbook 3](../operations/runbooks.md#3-replace-a-dead-node)), and an absent key is the engine's thirty minutes. An
+inventory's `auto_remove_after` is an `Option<String>` left out when it is none, so an explicit `null` reads as
+absent, the rendered `shoal.yml` leaves the key out, and a deployed cluster always gets a grace. The tmdb cluster,
+bootstrapped again on 2026-12-30, takes `720h` in its place, decided with the user: at three hosts an expiry can only
+strand a member (item 573).
+
+**Fix direction:** take `auto_remove_after: never` in an inventory and render `auto_remove_after: null`; a unit row in
+`render.rs` beside the `2m` one, and the wizard's field offering it.
 
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 

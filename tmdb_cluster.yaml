@@ -16,6 +16,13 @@ ports:
   control: 12002
 replication_factor: 3
 control_voters: 3
+# how long a member called down is kept before it is removed, which the bootstrap commits and no
+# later file changes. At a factor of three on three hosts a removal can never finish: no fourth
+# host takes the copies, the plan blocks, and the member comes back up removing for good (items
+# 508 and 510, which left europa so from 2026-12-26 to 2026-12-30). So the grace outlasts every
+# lab hold, and a host that is really dead is removed by hand (runbook 3). The inventory drops an
+# explicit null, so a long grace stands in for never (decided with the user on 2026-12-30)
+auto_remove_after: 720h
 resources:
   cores: 6
   memory: 8Gi

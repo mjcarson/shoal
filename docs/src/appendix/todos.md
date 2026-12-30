@@ -1299,8 +1299,14 @@ list rather than from the diff:
   factor of three, which stays blocked by name. `SetReplicationFactor` is not an operation.
 - **`SetPolicy` for the grace.** `auto_remove_after` is the bootstrap's; changing it is a
   bootstrap, and it is not per member.
-- **Cancelling a `Decommission`.** A leaving member goes back to a plain member only when its
-  plan fails; there is no operation that takes it back.
+- **Cancelling a `Decommission`, or undoing a removal.** A leaving member goes back to a plain member only
+  when its plan fails, and a removing one never; there is no operation that takes either back. Planned on 2026-12-30
+  as the filesystem plan's `undo-removal`, after the tmdb cluster was rebuilt to clear a member stranded so
+  ([item 573](known-issues.md#573-a-grace-past-its-end-records-an-expiry-plan-no-member-can-carry-out-and-strands-the-member)):
+  an admin's `Readmit { node }`, under a wire of its own, that cancels every plan naming the member and makes it a
+  member again, judged safe only while every set it is still in holds its copy caught up and no move of those plans is
+  between configurations. A tombstoned identity stays gone, and rejoins under a new one
+  ([F56](../features/cluster-rebuild.md)).
 - **Resident bytes as a weight.** A set is weighed by its archived bytes; a fresh learner's
   rows and a volatile table's weigh nothing until a compaction, and a volatile group reports
   zero.
