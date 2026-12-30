@@ -566,6 +566,9 @@ pub trait QuerySupport: 'static + Sized {
             tables,
             generated: generated.to_vec(),
             buckets: Self::bucket_names().to_vec(),
+            // no schema declares a volume set or a file tree until M30 and M36 do (F198)
+            volume_sets: Vec::new(),
+            trees: Vec::new(),
         }
     }
 

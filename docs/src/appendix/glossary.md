@@ -213,6 +213,19 @@ says `media: rotational`: its chunks are 4 MiB or more and it survives a second 
 or one bound has passed, as many as its `apply_batch` bound holds, 100 ms unless set. A read waits
 for at most one. See [F91](../features/rotational-devices.md#applies-a-batch-at-a-time).
 
+**Write policy** (pool) — A pool's `writes`: which protocol its stripes are written by, committed
+with the pool and never changed. A **committed pool**, the default and every pool before F198, takes
+every write as a stripe's conditional commit, as a bucket's objects are written; an **attached
+pool**, `writes: attached`, is written by one attached writer's lane, as a volume set's and a file
+tree's will be, and keeps copies on solid state devices. See [F198](../features/pool-write-policy.md),
+[W16](../future-work/volumes/volumes-and-rows.md#attached-pools).
+
+**Consumer kind** — What a binding makes a consumer of: a bucket (`storage.buckets`), a volume set
+(`storage.volumes`) or a file tree (`storage.trees`). It decides the write policy of the pool it
+binds - a bucket a committed pool, the other two an attached one - and is kept on the binding, a
+bucket's left unwritten. Every kind's names are one namespace and its consumer ids one space. See
+[F198](../features/pool-write-policy.md).
+
 **Pool map** — Every device a pool can place on, committed by the control group and derived on
 every node: each device's **seat**, its **eras**, and the pool's fitted weights and exceptions, at
 a generation that moves only when where a placement group belongs could change. A standalone node

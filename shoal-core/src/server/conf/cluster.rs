@@ -1188,7 +1188,7 @@ impl BootstrapPolicy {
     #[must_use]
     pub fn with_objects(mut self, objects: &PoolsConf) -> Self {
         // nothing has been minted before a bootstrap, so every binding takes a new id
-        self.objects = ObjectPolicy::bind(objects, &std::collections::BTreeMap::new()).0;
+        self.objects = ObjectPolicy::bind_first(objects);
         self
     }
 

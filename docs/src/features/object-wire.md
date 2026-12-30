@@ -166,17 +166,22 @@ before anything else reads it (`PoolSpec::check`):
 
 A binding is checked against the schema's buckets: one is named for every declared bucket, to a
 pool that is defined, and none for a bucket the schema does not declare (`PoolsConf::check`).
+Since [F198](pool-write-policy.md) a volume set and a file tree bind beside a bucket, under
+`storage.volumes` and `storage.trees`, and each binding is checked against its pool's `writes`
+first: a bucket binds only a committed pool.
 
 **On a cluster it is committed at bootstrap.** The bootstrapping node's `pools` and `buckets` ride
 its `BootstrapPolicy` into the control group. `ObjectPolicy::bind` gives each binding its consumer
 id there, minted once and never reused: sorted names from one, and later bindings past every id
-ever given. The policy reaches every shard in the `TabletMap`. A joiner's copy is read, its unknown
+ever given. Since F198 every kind's names are sorted together, so buckets alone are given the ids
+they always were, and each binding says its kind, a bucket's left unwritten. The policy reaches every shard in the `TabletMap`. A joiner's copy is read, its unknown
 keys refused, and ignored, as its replication factor is. `AdminKind::Pools` reads a node's applied
 view, which is how the fixture shows a joiner holding the bootstrapper's policy and not its own.
 
 **A standalone node reads its own.** It mints its consumer ids into its storage marker
 (`StorageMeta.consumers`, a serde default, so an older marker reads), where they survive a
-restart.
+restart. Since F198 the marker records each pool's writes and each consumer's kind beside them
+(`pool_writes`, `consumer_kinds`), and a start that changes either is refused by name.
 
 **An unbound bucket is refused by name** at a standalone node's start and at a bootstrap:
 "bucket Posters is bound to no storage pool; there is no default pool…". The same goes for a
@@ -684,7 +689,7 @@ sampled. All three members are up, at wire 7.
 | `shoal-proto` `protocol::object::tests::{operations_round_trip, answers_round_trip, attributes_round_trip_and_refuse_garbage}` | The codec |
 | `shoal-proto` `protocol::object::tests::{an_operation_that_cannot_be_right_is_malformed, a_puts_identity_is_a_v7_uuid}` | The malformed line |
 | `shoal-proto` `protocol::object::tests::a_bucket_refuses_by_name_what_it_does_not_serve` | `judge_op` |
-| `shoal-proto` `pools::tests::*` (five) | Sizes, the documented shape and unknown keys, unbound and undefined, a pool's facts, consumer ids minted once |
+| `shoal-proto` `pools::tests::*` (five; [F198](pool-write-policy.md#tests) added five more) | Sizes, the documented shape and unknown keys, unbound and undefined, a pool's facts, consumer ids minted once |
 | `shoal-proto` `objects::tests::{object_ids_follow_their_put_and_path_and_are_frozen, a_row_finds_an_entry_by_its_whole_path}` | `object_id`, and an entry found by its whole path |
 | `shoal-proto` `protocol::tests` (the type table and the caps pin) | Types 28 and 29 and the objects bit |
 | `shoal-loadgen` `objects::tests::{splitmix64_ctr_is_frozen, a_fill_seeks, descriptions_read_and_draw, mixes_read_and_spell_back}` | X13's digests, a range made alone, descriptions, mixes |

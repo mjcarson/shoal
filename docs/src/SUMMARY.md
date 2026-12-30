@@ -262,6 +262,7 @@
   - [F195. Totals of a partition, folded on its shard](features/partition-totals.md)
   - [F196. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
   - [F197. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
+  - [F198. Bindings beyond buckets, and a pool's write policy](features/pool-write-policy.md)
 
 # Direction
 

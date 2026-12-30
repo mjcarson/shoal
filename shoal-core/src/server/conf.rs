@@ -1486,6 +1486,20 @@ pub struct Storage {
     /// Policy as the pools are. Every declared bucket is bound: there is no default pool.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buckets: BTreeMap<String, BindingSpec>,
+    /// Which attached pool each volume set the schema declares stores its volumes in, by the
+    /// volume set's name
+    ///
+    /// Policy as the pools are, and one namespace with `buckets` and `trees`; no schema declares a
+    /// volume set until M30 does ([F198](../../../docs/src/features/pool-write-policy.md)).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, BindingSpec>,
+    /// Which attached pool each file tree the schema declares stores its files in, by the tree's
+    /// name
+    ///
+    /// Policy as the pools are; no schema declares a file tree until M36 does
+    /// ([F198](../../../docs/src/features/pool-write-policy.md)).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trees: BTreeMap<String, BindingSpec>,
     /// This node's devices, where a pool's stripe chunks are kept
     ///
     /// A node's own facts and never policy: the node claims each, reports what it claimed, and the
@@ -1702,6 +1716,8 @@ impl Default for Storage {
             loop_poll_budget: default_loop_poll_budget(),
             pools: BTreeMap::new(),
             buckets: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            trees: BTreeMap::new(),
             devices: Vec::new(),
             object_timings: ObjectTimings::default(),
         }
@@ -1800,6 +1816,34 @@ impl Storage {
         self
     }
 
+    /// Bind a volume set to a pool, which is to be attached
+    /// ([F198](../../../docs/src/features/pool-write-policy.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `volumes` - The volume set's name, its marker's
+    /// * `pool` - The pool's name
+    #[must_use]
+    pub fn bind_volumes(mut self, volumes: impl Into<String>, pool: impl Into<String>) -> Self {
+        self.volumes
+            .insert(volumes.into(), BindingSpec { pool: pool.into() });
+        self
+    }
+
+    /// Bind a file tree to a pool, which is to be attached
+    /// ([F198](../../../docs/src/features/pool-write-policy.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `tree` - The tree's name, its marker's
+    /// * `pool` - The pool's name
+    #[must_use]
+    pub fn bind_tree(mut self, tree: impl Into<String>, pool: impl Into<String>) -> Self {
+        self.trees
+            .insert(tree.into(), BindingSpec { pool: pool.into() });
+        self
+    }
+
     /// Add a device
     ///
     /// # Arguments
@@ -1817,6 +1861,8 @@ impl Storage {
         PoolsConf {
             pools: self.pools.clone(),
             buckets: self.buckets.clone(),
+            volumes: self.volumes.clone(),
+            trees: self.trees.clone(),
         }
     }
 

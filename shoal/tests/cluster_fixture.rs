@@ -21795,6 +21795,112 @@ async fn rolling_upgrade_from_previous_binary() -> Result<(), FixtureError> {
     Ok(())
 }
 
+/// Pools a previous build committed read back committed on this one, and their bindings as
+/// buckets', when a previous build is given (F198)
+///
+/// `SHOAL_PREVIOUS_TEST_BINARY` names a `cluster_fixture` test binary built from a commit before
+/// F198; unset, the test says so and passes. Set, three nodes start from it serving `ObjectDb`, its
+/// bucket bound to `fast` and a pool `bulk` beside it, so the previous build commits the policy in
+/// its own form. Every node is restarted on this binary in turn, and each, asked what it serves
+/// objects by from its own applied state, answers every pool committed and the binding a bucket's
+/// with the consumer id the previous build gave it, written in the bytes the previous build wrote
+/// ([F198](../../docs/src/features/pool-write-policy.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn pools_committed_by_the_previous_build_read_committed() -> Result<(), FixtureError> {
+    use shoal::server::{AdminKind, AdminRequest};
+    use shoal::shared::pools::{ConsumerKind, ObjectPolicy, PoolSpec, PoolWrites, Redundancy};
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let Ok(previous) = std::env::var("SHOAL_PREVIOUS_TEST_BINARY") else {
+        eprintln!("skipped: pools_committed_by_the_previous_build_read_committed needs SHOAL_PREVIOUS_TEST_BINARY, a cluster_fixture test binary from before F198");
+        return Ok(());
+    };
+    let previous = std::path::PathBuf::from(previous);
+    assert!(
+        previous.is_file(),
+        "SHOAL_PREVIOUS_TEST_BINARY names no file: {}",
+        previous.display()
+    );
+    // the object schema's bucket on fast, and a pool of other facts beside it
+    let mut pools = object_pools(false);
+    pools.pools.insert(
+        "bulk".to_string(),
+        PoolSpec::new("ssd", Redundancy::Replicas(2)).inline(8 << 10),
+    );
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .exe(previous)
+        .pools(pools.clone())
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    /// What a node serves objects by, read from its own applied state once it holds the policy, and
+    /// the JSON it answered
+    ///
+    /// # Arguments
+    ///
+    /// * `cluster` - The cluster
+    /// * `node` - The node to ask
+    async fn policy_of(cluster: &Cluster, node: usize) -> Result<(ObjectPolicy, serde_json::Value), FixtureError> {
+        let client = objects_client(cluster.node(node).endpoints.client.to_string()).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            // a node just restarted may refuse until it answers, which is asked again
+            let read = client
+                .admin(&AdminRequest {
+                    op: uuid::Uuid::new_v4(),
+                    expected_version: 0,
+                    kind: AdminKind::Pools,
+                })
+                .await;
+            if let Ok(answer) = read {
+                if let Ok(AdminOutcome::Read(json)) = answer.outcome {
+                    let policy: ObjectPolicy =
+                        serde_json::from_value(json.clone()).expect("a pools read decodes");
+                    if !policy.is_empty() {
+                        return Ok((policy, json));
+                    }
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(FixtureError::NotReady(format!("node {node} never answered its pools")));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // what the previous build committed, asked of a node still on it
+    let (before, _) = policy_of(&cluster, 0).await?;
+    assert_eq!(before.pools.len(), 2, "{before:?}");
+    let bucket = cluster::schema::OBJECT_BUCKET;
+    let given = before.bindings[bucket].consumer;
+    // each node restarted on this build in turn
+    for node in 0..3 {
+        cluster.restart_with_binary(node, None)?;
+        cluster.wait_joined(&[node])?;
+        cluster.wait_leader_among(node, &[0, 1, 2], Duration::from_secs(30))?;
+    }
+    // every node reads every pool committed and the binding a bucket's, with the id it was given
+    for node in 0..3 {
+        let (policy, json) = policy_of(&cluster, node).await?;
+        assert_eq!(policy.pools, pools.pools, "node {node} serves another policy");
+        assert!(
+            policy.pools.values().all(|pool| pool.writes == PoolWrites::Committed),
+            "node {node}: {policy:?}"
+        );
+        let binding = &policy.bindings[bucket];
+        assert_eq!(binding.kind, ConsumerKind::Bucket, "node {node}");
+        assert_eq!(binding.pool, "fast", "node {node}");
+        assert_eq!(binding.consumer, given, "node {node} gave the bucket another id");
+        // and it writes them as the previous build did, naming neither key F198 adds
+        let written = json.to_string();
+        assert!(!written.contains("\"writes\"") && !written.contains("\"kind\""), "node {node}: {written}");
+    }
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
 /// The record of a backup, restore or recovery operation as a node answers it
 ///
 /// # Arguments

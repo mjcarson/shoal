@@ -5,6 +5,8 @@
 //! inline objects ([S3](../../docs/src/object-storage/objects.md#acceptance-tests)), and a bucket
 //! bound to nothing refused at start ([S4](../../docs/src/object-storage/pools-and-devices.md#acceptance-tests)).
 //! The committed half of S4's policy rows, a joiner's copy ignored, is the cluster fixture's.
+//! A pool's write policy and the bindings of volume sets and file trees are F198's
+//! ([F198](../../docs/src/features/pool-write-policy.md)).
 
 // a database struct and a bucket's marker are named as types and never built
 #![allow(dead_code)]
@@ -1097,6 +1099,185 @@ fn rotational_pool_of_one_loss_is_refused() {
         "{status:?}"
     );
     pool.exit().expect("the node stops");
+}
+
+/// A volume set and a file tree bind only an attached pool, and a bucket only a committed one: a
+/// start that binds otherwise is refused, naming the consumer, its kind and the pool's writes, on a
+/// standalone node and on a node that bootstraps a cluster; a name bound under two kinds is refused
+/// too ([F198](../../docs/src/features/pool-write-policy.md))
+///
+/// W16's `a_volume_set_binds_only_an_attached_pool`. No schema declares a volume set or a tree
+/// yet, so the kind is what refuses each, before the schema is asked whether it declares one.
+#[test]
+fn a_volume_set_binds_only_an_attached_pool() {
+    // the refusal a start ends in, as text
+    let refusal = |conf| match ShoalPool::<Media>::start(conf) {
+        Ok(pool) => {
+            let _ = pool.exit();
+            panic!("a node started with a consumer bound to a pool of the other writes");
+        }
+        Err(error) => format!("{error:?}"),
+    };
+    // a pool of each policy beside Posters' committed one
+    let blocks = PoolSpec::new("ssd", Redundancy::Replicas(1)).attached();
+    for bootstrap in [false, true] {
+        // each binding, and the words its refusal names
+        let cases: [(&str, fn(shoal::server::conf::Storage) -> shoal::server::conf::Storage, &[&str]); 4] = [
+            (
+                "a volume set on a committed pool",
+                |storage| storage.bind_volumes("VmDisks", "local"),
+                &["volume set VmDisks", "storage pool local", "whose writes are committed"],
+            ),
+            (
+                "a file tree on a committed pool",
+                |storage| storage.bind_tree("Home", "local"),
+                &["file tree Home", "storage pool local", "whose writes are committed"],
+            ),
+            (
+                "a bucket on an attached pool",
+                |storage| storage.bind("Posters", "blocks"),
+                &["bucket Posters", "storage pool blocks", "whose writes are attached"],
+            ),
+            (
+                "one name under two kinds",
+                |storage| storage.bind_volumes("Posters", "blocks"),
+                &["Posters is bound both as a bucket", "as a volume set", "PostersStripeMeta"],
+            ),
+        ];
+        for (case, bind, words) in cases {
+            let temp_dir = utils::test_dir();
+            let mut conf = utils::bind_buckets(utils::build_config(&temp_dir), &["Posters"]);
+            if bootstrap {
+                conf.cluster = Some(Cluster::default().bootstrap(true));
+            }
+            conf.storage = bind(conf.storage.clone().pool("blocks", blocks.clone()));
+            let said = refusal(conf);
+            for word in words {
+                assert!(said.contains(word), "{case}, bootstrap {bootstrap}: {said}");
+            }
+        }
+    }
+    // and an attached pool bound by nothing starts beside a bucket's committed one
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::bind_buckets(utils::build_config(&temp_dir), &["Posters"]);
+    conf.storage = conf.storage.clone().pool("blocks", blocks);
+    let mut pool = ShoalPool::<Media>::start(conf).expect("an unbound attached pool starts");
+    pool.ready(utils::READY_TIMEOUT).expect("the node answers");
+    pool.exit().expect("the node stops");
+}
+
+/// The writes a standalone node recorded for a pool in its marker, if any
+///
+/// # Arguments
+///
+/// * `root` - The node's storage directory
+/// * `pool` - The pool
+fn recorded_writes(root: &std::path::Path, pool: &str) -> Option<String> {
+    // the marker as JSON, and the pool's entry in its record of writes
+    let raw = std::fs::read(root.join("shoal-meta.json")).expect("a marker");
+    let marker: serde_json::Value = serde_json::from_slice(&raw).expect("a marker is JSON");
+    marker["pool_writes"][pool].as_str().map(ToString::to_string)
+}
+
+/// A pool's writes never change: a standalone node started with `fast` committed refuses a start
+/// whose file makes it attached, naming it, keeps its marker's record, and starts again on the file
+/// it had ([F198](../../docs/src/features/pool-write-policy.md))
+///
+/// W16's `a_pools_write_policy_never_changes`. Posters moves to another pool in the changed file,
+/// so a bucket bound to an attached pool is not what refuses it; the cluster's half is
+/// `control::types`'s `an_extension_never_changes_a_pools_writes`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pools_write_policy_never_changes() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // fast committed, Posters on it
+    let mut conf = utils::build_config(&temp_dir);
+    conf.storage = conf
+        .storage
+        .clone()
+        .pool("fast", PoolSpec::new("ssd", Redundancy::Replicas(1)))
+        .bind("Posters", "fast");
+    let mut pool = ShoalPool::<Media>::start(conf.clone())?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<MediaClient>::new(&addr).await?;
+    client.bucket::<Posters>().put("kept.png", &bytes(1_000, 7)).await?;
+    drop(client);
+    pool.exit()?;
+    assert_eq!(recorded_writes(temp_dir.path(), "fast").as_deref(), Some("committed"));
+    // fast made attached, and Posters moved to a committed pool beside it
+    let mut flipped = conf.clone();
+    flipped.storage = flipped
+        .storage
+        .clone()
+        .pool("fast", PoolSpec::new("ssd", Redundancy::Replicas(1)).attached())
+        .pool("other", PoolSpec::new("ssd", Redundancy::Replicas(1)))
+        .bind("Posters", "other");
+    match ShoalPool::<Media>::start(flipped) {
+        Ok(pool) => {
+            let _ = pool.exit();
+            panic!("a standalone node started with a pool's writes changed");
+        }
+        Err(error) => {
+            let said = format!("{error:?}");
+            assert!(
+                said.contains("storage pool fast's writes are committed and never change"),
+                "{said}"
+            );
+        }
+    }
+    // the marker still says committed, and nothing of the refused file was recorded
+    assert_eq!(recorded_writes(temp_dir.path(), "fast").as_deref(), Some("committed"));
+    assert_eq!(recorded_writes(temp_dir.path(), "other"), None);
+    // and the file it had starts again, its object where it was
+    let mut pool = ShoalPool::<Media>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Shoal::<MediaClient>::new(&addr).await?;
+    let (_, read) = client.bucket::<Posters>().get("kept.png").await?;
+    assert!(read == bytes(1_000, 7), "the object changed across the refused start");
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// An attached pool keeps whole copies on solid state devices: one named with erasure coding, or
+/// with rotational media, refuses the start by name, on a standalone node and on a bootstrapper
+/// (W17, W19, [F198](../../docs/src/features/pool-write-policy.md))
+///
+/// W16's `an_attached_pool_refuses_erasure_coding_by_name`. The pool is bound by nothing, so its
+/// own facts are what refuse it.
+#[test]
+fn an_attached_pool_refuses_erasure_coding_by_name() {
+    use shoal::shared::pools::Media as PoolMedia;
+    // the refusal a start ends in, as text
+    let refusal = |conf| match ShoalPool::<Media>::start(conf) {
+        Ok(pool) => {
+            let _ = pool.exit();
+            panic!("a node started with an attached pool it cannot write");
+        }
+        Err(error) => format!("{error:?}"),
+    };
+    for bootstrap in [false, true] {
+        for (pool, words) in [
+            (
+                PoolSpec::new("ssd", Redundancy::Erasure { data: 4, parity: 2 }).attached(),
+                ["storage pool blocks", "attached and erasure coded as 4+2"],
+            ),
+            (
+                PoolSpec::new("hdd", Redundancy::Replicas(3)).media(PoolMedia::Rotational).attached(),
+                ["storage pool blocks", "attached and rotational"],
+            ),
+        ] {
+            let temp_dir = utils::test_dir();
+            let mut conf = utils::bind_buckets(utils::build_config(&temp_dir), &["Posters"]);
+            if bootstrap {
+                conf.cluster = Some(Cluster::default().bootstrap(true));
+            }
+            conf.storage = conf.storage.clone().pool("blocks", pool);
+            let said = refusal(conf);
+            for word in words {
+                assert!(said.contains(word), "bootstrap {bootstrap}: {said}");
+            }
+        }
+    }
 }
 
 /// An object survives its node's restart: its row is replayed from the intent log and read back

@@ -57,7 +57,7 @@ use super::repair::{
 use super::runtime::GlommioRuntime;
 use crate::server::conf::cluster::{BootstrapPolicy, Consistency};
 use crate::shared::poolmap::PoolMap;
-use crate::shared::pools::{ObjectPolicy, PoolsConf};
+use crate::shared::pools::{ConsumerKind, ObjectPolicy, PoolSpec, PoolsConf};
 use crate::shared::domains::{domain_at, HOST, LEVELS};
 use crate::shared::grants::{check_grant, GrantError, GrantOn, Privileges, Served};
 use crate::shared::identity::{BucketId, ClusterId, GroupId, NodeId, ShardAddr, TableId};
@@ -1658,6 +1658,9 @@ pub fn served_of<'a>(tables: &'a [(String, TableId)], buckets: &'a [BucketRecord
         tables,
         generated,
         buckets: buckets.iter().map(|bucket| bucket.name.as_str()).collect(),
+        // no schema declares a volume set or a file tree until M30 and M36 do (F198)
+        volume_sets: Vec::new(),
+        trees: Vec::new(),
     }
 }
 
@@ -5231,7 +5234,7 @@ impl ControlState {
                 "a move or a repair is open; a schema is extended once it is done".to_string(),
             );
         }
-        // the pools: every committed pool and binding unchanged, and every bucket bound
+        // the pools: every committed pool and binding unchanged, and every consumer bound
         let Some(policy) = self.policy.as_ref() else {
             return ControlResponse::refused(
                 RefusalKind::NotInitialized,
@@ -5240,24 +5243,48 @@ impl ControlState {
         };
         let objects = &policy.objects;
         for (name, pool) in &objects.pools {
-            if pools.pools.get(name) != Some(pool) {
-                return ControlResponse::refused(
-                    RefusalKind::Invalid,
-                    format!(
-                        "pool {name} differs from the committed one: a schema extension adds \
-                         pools and changes none"
-                    ),
-                );
+            match pools.pools.get(name) {
+                Some(asked) if asked == pool => (),
+                // a pool's writes are committed with it and never change, which is named apart
+                // from every other change (F198)
+                Some(asked)
+                    if asked.writes != pool.writes
+                        && PoolSpec {
+                            writes: pool.writes,
+                            ..asked.clone()
+                        } == *pool =>
+                {
+                    return ControlResponse::refused(
+                        RefusalKind::Invalid,
+                        format!(
+                            "pool {name}'s writes are {} and never change: the extension asks for \
+                             {}; define a new pool with writes: {} instead",
+                            pool.writes, asked.writes, asked.writes
+                        ),
+                    );
+                }
+                _ => {
+                    return ControlResponse::refused(
+                        RefusalKind::Invalid,
+                        format!(
+                            "pool {name} differs from the committed one: a schema extension adds \
+                             pools and changes none"
+                        ),
+                    );
+                }
             }
         }
-        for (bucket, binding) in &objects.bindings {
-            if pools.buckets.get(bucket).map(|spec| &spec.pool) != Some(&binding.pool) {
+        // every committed binding stays where it is, under its own kind (F198)
+        for (consumer, binding) in &objects.bindings {
+            if pools.bound(binding.kind).get(consumer).map(|spec| &spec.pool) != Some(&binding.pool) {
                 return ControlResponse::refused(
                     RefusalKind::Invalid,
                     format!(
-                        "bucket {bucket} is bound to pool {} and stays bound there: a schema \
-                         extension binds new buckets alone",
-                        binding.pool
+                        "{} {consumer} is bound to pool {} and stays bound there: a schema \
+                         extension binds new {} alone",
+                        binding.kind,
+                        binding.pool,
+                        binding.kind.nouns()
                     ),
                 );
             }
@@ -5265,14 +5292,23 @@ impl ControlState {
         if let Err(error) = pools.check(&served_of(tables, buckets)) {
             return ControlResponse::refused(RefusalKind::Invalid, error.to_string());
         }
-        // every consumer id given so far stays given, and a new binding places where its pool
-        // belongs now
+        // every consumer id given so far stays given under the kind it was given as, and a new
+        // binding places where its pool belongs now
         let minted: BTreeMap<String, u64> = objects
             .bindings
             .iter()
-            .map(|(bucket, binding)| (bucket.clone(), binding.consumer))
+            .map(|(consumer, binding)| (consumer.clone(), binding.consumer))
             .collect();
-        let (mut bound, _) = ObjectPolicy::bind(pools, &minted);
+        let kinds: BTreeMap<String, ConsumerKind> = objects
+            .bindings
+            .iter()
+            .filter(|(_, binding)| !binding.kind.is_bucket())
+            .map(|(consumer, binding)| (consumer.clone(), binding.kind))
+            .collect();
+        let mut bound = match ObjectPolicy::bind(pools, &minted, &kinds) {
+            Ok((bound, _)) => bound,
+            Err(error) => return ControlResponse::refused(RefusalKind::Invalid, error.to_string()),
+        };
         for (bucket, binding) in &mut bound.bindings {
             match objects.bindings.get(bucket) {
                 Some(committed) => binding.since = committed.since,
@@ -9498,5 +9534,122 @@ mod tests {
         let map = crate::server::map::TabletMap::from_state(&state, Some(node), &[]);
         assert_eq!(map.tables, tables);
         assert_eq!(map.schema, Some(2));
+    }
+
+    /// An extension that changes a committed pool's writes is refused by its own name, and the
+    /// committed policy is kept as it was; any other change to a pool keeps the refusal it had (F198)
+    ///
+    /// Beside `a_pools_write_policy_never_changes`, the standalone node's: a cluster extended once
+    /// with `fast` committed and Posters bound to it, then asked to extend again with `fast`
+    /// attached and nothing else changed.
+    #[test]
+    fn an_extension_never_changes_a_pools_writes() {
+        use crate::server::control::schema::SchemaRecord;
+        use crate::shared::pools::{PoolWrites, PoolsConf};
+        use crate::shared::protocol::PROTOCOL_VERSION;
+        let (mut state, _, node) = bootstrapped();
+        // the one member at the newest wire, building every schema the test extends to
+        let record = MemberRecord {
+            wire_min: crate::shared::protocol::MIN_PEER_VERSION,
+            wire_max: PROTOCOL_VERSION,
+            schema_id: 3,
+            schema_lineage: vec![1, 2, 3],
+            incarnation: 2,
+            ..member(node, "a")
+        };
+        assert!(matches!(
+            state.apply(&ControlCommand::ObserveMember(record)),
+            ControlResponse::Applied { .. }
+        ));
+        // a schema of these tables along this lineage
+        let table = |name: &str| (name.to_string(), TableId::of(name));
+        let schema = |lineage: &[u64], tables: &[&str]| SchemaRecord {
+            id: *lineage.last().unwrap(),
+            lineage: lineage.to_vec(),
+            fingerprints: tables
+                .iter()
+                .enumerate()
+                .map(|(at, name)| (TableId::of(name), at as u64 + 100))
+                .collect(),
+        };
+        // initialized with Movie alone, and the newest wire activated
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&ControlCommand::Initialize {
+                op: Uuid::new_v4(),
+                principal: "admin".to_string(),
+                expected_version: version,
+                nodes: vec![node],
+                tables: vec![table("Movie")],
+                buckets: Vec::new(),
+                schema: schema(&[1], &["Movie"]),
+            }),
+            ControlResponse::Applied { .. }
+        ));
+        let version = state.topology_version;
+        assert!(matches!(
+            state.apply(&ControlCommand::Activate {
+                op: Uuid::new_v4(),
+                principal: "admin".to_string(),
+                expected_version: version,
+                wire: PROTOCOL_VERSION,
+                members: [(node, PROTOCOL_VERSION)].into_iter().collect(),
+            }),
+            ControlResponse::Applied { .. }
+        ));
+        // extended with Posters, bound to fast, committed
+        let names = ["Movie", "PostersObjectMeta", "PostersStripeMeta"];
+        let buckets = vec![BucketRecord {
+            name: "Posters".to_string(),
+            id: BucketId::of("Posters"),
+            tables: vec![
+                "PostersObjectMeta".to_string(),
+                "PostersStripeMeta".to_string(),
+            ],
+        }];
+        let extend = |lineage: &[u64], names: &[&str], pools: &str, version: u64| {
+            ControlCommand::ExtendSchema {
+                op: Uuid::new_v4(),
+                principal: "admin".to_string(),
+                expected_version: version,
+                schema: schema(lineage, names),
+                tables: names.iter().map(|name| table(name)).collect(),
+                buckets: buckets.clone(),
+                pools: serde_yaml::from_str::<PoolsConf>(pools).expect("pools parse"),
+            }
+        };
+        let committed = "pools:\n  fast: {class: ssd, redundancy: {replicas: 3}}\nbuckets:\n  Posters: {pool: fast}\n";
+        let version = state.topology_version;
+        let applied = state.apply(&extend(&[1, 2], &names, committed, version));
+        assert!(matches!(applied, ControlResponse::Applied { .. }), "{applied:?}");
+        let kept = state.policy.as_ref().expect("a policy").objects.clone();
+        assert_eq!(kept.pools["fast"].writes, PoolWrites::Committed);
+        // a later extension that makes fast attached is refused by its own name
+        let appended = ["Movie", "PostersObjectMeta", "PostersStripeMeta", "Review"];
+        let attached = "pools:\n  fast: {class: ssd, writes: attached, redundancy: {replicas: 3}}\nbuckets:\n  Posters: {pool: fast}\n";
+        let version = state.topology_version;
+        match state.apply(&extend(&[1, 2, 3], &appended, attached, version)) {
+            ControlResponse::Refused { reason, .. } => assert!(
+                reason.contains("pool fast's writes are committed and never change"),
+                "{reason}"
+            ),
+            other => panic!("an extension changed a pool's writes: {other:?}"),
+        }
+        // the committed policy is as it was, and nothing moved
+        assert_eq!(state.policy.as_ref().expect("a policy").objects, kept);
+        assert_eq!(state.topology_version, version);
+        assert_eq!(state.schema.as_ref().map(|schema| schema.id), Some(2));
+        // any other change to fast keeps the refusal it had
+        let other = "pools:\n  fast: {class: ssd, writes: attached, redundancy: {replicas: 2}}\nbuckets:\n  Posters: {pool: fast}\n";
+        match state.apply(&extend(&[1, 2, 3], &appended, other, version)) {
+            ControlResponse::Refused { reason, .. } => {
+                assert!(reason.contains("pool fast differs from the committed one"), "{reason}");
+            }
+            other => panic!("an extension changed a pool: {other:?}"),
+        }
+        // and the same pools again extend it
+        let applied = state.apply(&extend(&[1, 2, 3], &appended, committed, version));
+        assert!(matches!(applied, ControlResponse::Applied { .. }), "{applied:?}");
+        assert_eq!(state.policy.as_ref().expect("a policy").objects, kept);
     }
 }

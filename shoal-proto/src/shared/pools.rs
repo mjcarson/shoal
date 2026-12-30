@@ -1,4 +1,5 @@
-//! Storage pools and the bindings that make a bucket one of a pool's consumers
+//! Storage pools, the policy their writes follow, and the bindings that make a bucket, a volume
+//! set or a file tree one of a pool's consumers
 //!
 //! A pool and its redundancy are bound in the deployment, not in the schema
 //! ([S4](../../../docs/src/object-storage/pools-and-devices.md#pools-and-bindings-are-policy)):
@@ -15,9 +16,22 @@
 //!       redundancy: {replicas: 3}
 //!       failure_domain: host
 //!       inline: 16KiB
+//!     blocks:
+//!       class: ssd
+//!       writes: attached
+//!       redundancy: {replicas: 3}
 //!   buckets:
 //!     Posters: {pool: fast}
+//!   volumes:
+//!     VmDisks: {pool: blocks}
 //! ```
+//!
+//! A pool's `writes` says which protocol its stripes are written by: `committed`, every write a
+//! stripe's conditional commit as a bucket's object is written, or `attached`, one attached writer's
+//! lane, as a volume set's and a file tree's will be
+//! ([F198](../../../docs/src/features/pool-write-policy.md)). A bucket binds only a committed pool,
+//! and a volume set or a file tree only an attached one, so every driver below a binding can read
+//! the rules a stripe follows off its pool and never ask its consumer what it is.
 //!
 //! The types here are what a node's configuration, the control group's state, a shard's map and
 //! `shoaladm`'s inventory all hold, so none of them can read a pool another way.
@@ -33,6 +47,15 @@
 //! **Unknown keys are refused**, so a key from a build that knows more is never read as a pool
 //! without it. A key a later build adds is optional and left out when unset
 //! (`placement_groups`, F85), so every pool an older build wrote still reads.
+//!
+//! **A pool's writes are committed with it and never change** (F198): every pool written before
+//! the key existed reads as committed, and a committed pool writes exactly the bytes it wrote
+//! before, since `committed` is left unwritten. A binding's kind is left unwritten for a bucket
+//! alike.
+//!
+//! **A bucket, a volume set and a file tree share one namespace**: each generates
+//! `{Marker}StripeMeta`, so one name bound under two kinds is refused, and its consumer id is
+//! minted from one id space whatever its kind.
 
 use std::collections::BTreeMap;
 
@@ -364,6 +387,53 @@ impl Media {
     }
 }
 
+/// Which protocol a pool's stripes are written by, committed with the pool and never changed
+///
+/// The decision of 2026-10-26 puts a stripe's write protocol in its pool, so recovery, moves and
+/// scrub read the rules a stripe follows off its pool and never ask its consumer what it is
+/// ([F198](../../../docs/src/features/pool-write-policy.md)). Left unwritten when committed, so every
+/// pool written before it reads as committed and a committed pool's bytes are what they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolWrites {
+    /// Every write is a stripe's conditional commit through its tablet group, as a bucket's object
+    /// is written: every pool before F198
+    #[default]
+    Committed,
+    /// One attached writer writes a stripe's positions over its lane, as a volume set's and a file
+    /// tree's will be
+    Attached,
+}
+
+impl PoolWrites {
+    /// Whether this is the default, so a configuration need not say so
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_committed(&self) -> bool {
+        *self == PoolWrites::Committed
+    }
+
+    /// The word a configuration writes it as
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PoolWrites::Committed => "committed",
+            PoolWrites::Attached => "attached",
+        }
+    }
+}
+
+impl std::fmt::Display for PoolWrites {
+    /// Write the policy as a configuration spells it
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A storage pool: a class of devices, a redundancy and the rules every stripe in it keeps
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,6 +498,14 @@ pub struct PoolSpec {
     /// while a disk rebuilds named in a warning
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_rebuild_exposure: bool,
+    /// Which protocol its stripes are written by: `committed` unless set, or `attached` for a
+    /// volume set's or a file tree's pool
+    ///
+    /// Committed with the pool and never changed: a cluster refuses an extension that changes it,
+    /// and a standalone node a start ([F198](../../../docs/src/features/pool-write-policy.md)).
+    /// Left unwritten when committed, so a committed pool writes the bytes it wrote before.
+    #[serde(default, skip_serializing_if = "PoolWrites::is_committed")]
+    pub writes: PoolWrites,
 }
 
 impl PoolSpec {
@@ -453,7 +531,21 @@ impl PoolSpec {
             scrub: None,
             media: Media::SolidState,
             accept_rebuild_exposure: false,
+            writes: PoolWrites::Committed,
         }
+    }
+
+    /// Make its stripes written by one attached writer, as a volume set's or a file tree's are
+    #[must_use]
+    pub fn attached(mut self) -> Self {
+        self.writes = PoolWrites::Attached;
+        self
+    }
+
+    /// Whether its stripes are written by one attached writer
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.writes == PoolWrites::Attached
     }
 
     /// Say what its devices are
@@ -695,6 +787,26 @@ impl PoolSpec {
             }
             _ => (),
         }
+        // an attached pool keeps whole copies on solid state devices (F198): an attached writer's
+        // positions are merged by their blocks' labels, which parity cannot be (W17), and a disk's
+        // chunk of 4 MiB or more is too many blocks for one lane chunk header to label (W19)
+        if self.is_attached() {
+            if let Redundancy::Erasure { .. } = self.redundancy {
+                return refuse(format!(
+                    "it is attached and erasure coded as {}; an attached writer's positions are \
+                     merged by their blocks' labels, which parity cannot be, so an attached pool \
+                     keeps {{replicas: N}}",
+                    self.redundancy
+                ));
+            }
+            if self.is_rotational() {
+                return refuse(
+                    "it is attached and rotational; a disk's chunk of 4 MiB or more holds more \
+                     blocks than a lane chunk's header labels, so an attached pool is solid state"
+                        .to_string(),
+                );
+            }
+        }
         // every position of a stripe is a bit of what a commit changed (F90)
         if self.redundancy.width() > MAX_STRIPE_WIDTH {
             return refuse(format!(
@@ -829,7 +941,7 @@ impl PoolSpec {
     }
 }
 
-/// A binding as an operator writes it: the pool a bucket stores its objects in
+/// A binding as an operator writes it: the pool a bucket, a volume set or a file tree stores in
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingSpec {
@@ -837,7 +949,92 @@ pub struct BindingSpec {
     pub pool: String,
 }
 
-/// A binding once it is policy: its pool and the consumer id it was given
+/// What a binding makes a consumer of: a bucket, a volume set or a file tree
+///
+/// Each kind binds one write policy, so the pool a consumer is bound to says which protocol its
+/// stripes are written by ([F198](../../../docs/src/features/pool-write-policy.md)).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsumerKind {
+    /// A bucket's objects, bound under `storage.buckets` to a committed pool: every binding
+    /// before F198
+    #[default]
+    Bucket,
+    /// A volume set's volumes, bound under `storage.volumes` to an attached pool
+    VolumeSet,
+    /// A file tree's files, bound under `storage.trees` to an attached pool
+    FileTree,
+}
+
+impl ConsumerKind {
+    /// Every kind, in the order a refusal names them
+    pub const ALL: [ConsumerKind; 3] = [
+        ConsumerKind::Bucket,
+        ConsumerKind::VolumeSet,
+        ConsumerKind::FileTree,
+    ];
+
+    /// Whether this is the default, so a binding need not say so
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_bucket(&self) -> bool {
+        *self == ConsumerKind::Bucket
+    }
+
+    /// The noun a refusal names one consumer of this kind by
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            ConsumerKind::Bucket => "bucket",
+            ConsumerKind::VolumeSet => "volume set",
+            ConsumerKind::FileTree => "file tree",
+        }
+    }
+
+    /// The noun a refusal names many consumers of this kind by
+    #[must_use]
+    pub const fn nouns(self) -> &'static str {
+        match self {
+            ConsumerKind::Bucket => "buckets",
+            ConsumerKind::VolumeSet => "volume sets",
+            ConsumerKind::FileTree => "file trees",
+        }
+    }
+
+    /// The key of a node's `storage` section its bindings are written under
+    #[must_use]
+    pub const fn section(self) -> &'static str {
+        match self {
+            ConsumerKind::Bucket => "storage.buckets",
+            ConsumerKind::VolumeSet => "storage.volumes",
+            ConsumerKind::FileTree => "storage.trees",
+        }
+    }
+
+    /// The write policy a pool this kind binds has
+    #[must_use]
+    pub const fn writes(self) -> PoolWrites {
+        match self {
+            ConsumerKind::Bucket => PoolWrites::Committed,
+            ConsumerKind::VolumeSet | ConsumerKind::FileTree => PoolWrites::Attached,
+        }
+    }
+}
+
+impl std::fmt::Display for ConsumerKind {
+    /// Write the kind as a refusal names it
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.noun())
+    }
+}
+
+/// A binding once it is policy: its pool, the consumer id it was given and what it binds
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     /// The pool, by its name
@@ -853,6 +1050,12 @@ pub struct Binding {
     /// may be retired ([F93](../../../docs/src/features/operations-and-the-real-cluster.md)).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub since: u64,
+    /// What it binds: a bucket unless set, as every binding committed before F198 is
+    ///
+    /// Left unwritten for a bucket, so a bucket's binding writes the bytes it wrote before
+    /// ([F198](../../../docs/src/features/pool-write-policy.md)).
+    #[serde(default, skip_serializing_if = "ConsumerKind::is_bucket")]
+    pub kind: ConsumerKind,
 }
 
 /// Whether a generation is zero, which a binding committed at bootstrap leaves unwritten
@@ -865,7 +1068,7 @@ fn is_zero(generation: &u64) -> bool {
     *generation == 0
 }
 
-/// What a deployment writes about pools: the pools and each bucket's binding
+/// What a deployment writes about pools: the pools and each consumer's binding, by its kind
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolsConf {
@@ -875,21 +1078,70 @@ pub struct PoolsConf {
     /// Every bucket's binding, by the bucket's marker's name
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buckets: BTreeMap<String, BindingSpec>,
+    /// Every volume set's binding, by the volume set's marker's name, each to an attached pool
+    ///
+    /// Left out when empty, so a file binding none writes what it wrote before F198, and no schema
+    /// declares a volume set until M30 does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, BindingSpec>,
+    /// Every file tree's binding, by the tree's marker's name, each to an attached pool
+    ///
+    /// Left out when empty, as `volumes` is; no schema declares a file tree until M36 does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trees: BTreeMap<String, BindingSpec>,
 }
 
 impl PoolsConf {
     /// Whether nothing is written
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pools.is_empty() && self.buckets.is_empty()
+        self.pools.is_empty()
+            && self.buckets.is_empty()
+            && self.volumes.is_empty()
+            && self.trees.is_empty()
+    }
+
+    /// The bindings of one kind, by the consumer's name
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub fn bound(&self, kind: ConsumerKind) -> &BTreeMap<String, BindingSpec> {
+        match kind {
+            ConsumerKind::Bucket => &self.buckets,
+            ConsumerKind::VolumeSet => &self.volumes,
+            ConsumerKind::FileTree => &self.trees,
+        }
+    }
+
+    /// Every binding of every kind, as its consumer's name, its kind and what was written, in the
+    /// order of the names and then of the kinds
+    #[must_use]
+    pub fn bindings(&self) -> Vec<(&str, ConsumerKind, &BindingSpec)> {
+        // every kind's map, one after another
+        let mut all: Vec<(&str, ConsumerKind, &BindingSpec)> = ConsumerKind::ALL
+            .into_iter()
+            .flat_map(|kind| {
+                self.bound(kind)
+                    .iter()
+                    .map(move |(name, spec)| (name.as_str(), kind, spec))
+            })
+            .collect();
+        // merged into one order by name, so ids mint alike whichever map a name is in
+        all.sort_by(|left, right| left.0.cmp(right.0).then(left.1.cmp(&right.1)));
+        all
     }
 
     /// Whether these pools and bindings can serve a schema, and why not
     ///
-    /// Every pool's facts are ones a pool can have, every bucket the schema declares is bound,
-    /// every binding names a bucket it declares, and every binding a pool that is defined. A
-    /// bucket with no binding is refused by name: there is no default pool
-    /// ([S4](../../../docs/src/object-storage/pools-and-devices.md#pools-and-bindings-are-policy)).
+    /// The configuration on its own first, then against the schema: every pool's facts are ones a
+    /// pool can have, no name is bound under two kinds, every binding names a pool that is defined
+    /// and whose writes its kind binds, every binding names a consumer the schema declares as that
+    /// kind, and every consumer it declares is bound. A consumer with no binding is refused by
+    /// name: there is no default pool
+    /// ([S4](../../../docs/src/object-storage/pools-and-devices.md#pools-and-bindings-are-policy),
+    /// [F198](../../../docs/src/features/pool-write-policy.md)).
     ///
     /// # Arguments
     ///
@@ -903,48 +1155,79 @@ impl PoolsConf {
         for (name, pool) in &self.pools {
             pool.check(name)?;
         }
-        // every binding names a bucket the schema declares and a pool that is defined
-        for (bucket, binding) in &self.buckets {
-            if !served.buckets.contains(&bucket.as_str()) {
-                return Err(PolicyError::UnknownBucket {
-                    bucket: bucket.clone(),
-                    declared: served.buckets.iter().map(ToString::to_string).collect(),
-                });
-            }
-            if !self.pools.contains_key(&binding.pool) {
-                return Err(PolicyError::UndefinedPool {
-                    bucket: bucket.clone(),
-                    pool: binding.pool.clone(),
-                    defined: self.pools.keys().cloned().collect(),
+        // one name bound under two kinds, since every kind generates {Marker}StripeMeta
+        let bindings = self.bindings();
+        for pair in bindings.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(PolicyError::BoundTwice {
+                    consumer: pair[0].0.to_string(),
+                    first: pair[0].1,
+                    second: pair[1].1,
                 });
             }
         }
-        // and every bucket the schema declares is bound
-        for bucket in &served.buckets {
-            if !self.buckets.contains_key(*bucket) {
-                return Err(PolicyError::Unbound {
-                    bucket: (*bucket).to_string(),
+        // every binding names a pool that is defined, and one whose writes its kind binds
+        for (consumer, kind, spec) in &bindings {
+            let Some(pool) = self.pools.get(&spec.pool) else {
+                return Err(PolicyError::UndefinedPool {
+                    kind: *kind,
+                    consumer: (*consumer).to_string(),
+                    pool: spec.pool.clone(),
                     defined: self.pools.keys().cloned().collect(),
                 });
+            };
+            if pool.writes != kind.writes() {
+                return Err(PolicyError::WrongWrites {
+                    kind: *kind,
+                    consumer: (*consumer).to_string(),
+                    pool: spec.pool.clone(),
+                    writes: pool.writes,
+                });
+            }
+        }
+        // then against the schema: every binding names a consumer it declares as that kind
+        for (consumer, kind, _) in &bindings {
+            let declared = served.of(*kind);
+            if !declared.contains(consumer) {
+                return Err(PolicyError::Undeclared {
+                    kind: *kind,
+                    consumer: (*consumer).to_string(),
+                    declared: declared.iter().map(ToString::to_string).collect(),
+                });
+            }
+        }
+        // and every consumer it declares is bound under its kind
+        for kind in ConsumerKind::ALL {
+            for consumer in served.of(kind) {
+                if !self.bound(kind).contains_key(*consumer) {
+                    return Err(PolicyError::Unbound {
+                        kind,
+                        consumer: (*consumer).to_string(),
+                        defined: self.pools.keys().cloned().collect(),
+                    });
+                }
             }
         }
         Ok(())
     }
 }
 
-/// Pools and bindings as policy: what a node serves objects by
+/// Pools and bindings as policy: what a node serves objects, volumes and files by
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ObjectPolicy {
     /// Every pool, by name
     #[serde(default)]
     pub pools: BTreeMap<String, PoolSpec>,
-    /// Every bucket's binding, by the bucket's name
+    /// Every consumer's binding, by the consumer's name, whatever its kind
+    ///
+    /// One map, since a bucket, a volume set and a file tree share one namespace; each binding
+    /// says its kind ([F198](../../../docs/src/features/pool-write-policy.md)).
     #[serde(default)]
     pub bindings: BTreeMap<String, Binding>,
 }
 
 impl ObjectPolicy {
-    /// The bucket a consumer is bound as, and the pool it stores its objects in
+    /// The consumer a stripe is bound as, by the id in its key, and the pool it stores in
     ///
     /// # Arguments
     ///
@@ -968,37 +1251,88 @@ impl ObjectPolicy {
 
     /// Make a deployment's pools and bindings policy, minting a consumer id for each new binding
     ///
-    /// A binding to a bucket `minted` already names keeps that id; any other takes one past the
-    /// largest id `minted` holds, in the order of the buckets' names. `minted` is every id ever
-    /// given - a node's marker or the control group's state - so no id is given twice.
+    /// A binding to a consumer `minted` already names keeps that id; any other takes one past the
+    /// largest id `minted` holds, in the order of the consumers' names whatever their kinds, so a
+    /// configuration binding buckets alone is given the ids it always was. `minted` is every id
+    /// ever given - a node's marker or the control group's state - so no id is given twice, and
+    /// `kinds` the kind each of them was given under, a name it leaves out a bucket's.
     ///
     /// # Arguments
     ///
     /// * `conf` - What the deployment wrote
-    /// * `minted` - Every consumer id given so far, by bucket
+    /// * `minted` - Every consumer id given so far, by consumer
+    /// * `kinds` - The kind each consumer in `minted` was given its id under, buckets left out
+    ///
+    /// # Errors
+    ///
+    /// A name `minted` gave an id under one kind bound now as another
+    /// ([F198](../../../docs/src/features/pool-write-policy.md)).
+    pub fn bind(
+        conf: &PoolsConf,
+        minted: &BTreeMap<String, u64>,
+        kinds: &BTreeMap<String, ConsumerKind>,
+    ) -> Result<(Self, BTreeMap<String, u64>), PolicyError> {
+        // a name keeps the kind it was first given an id under
+        for (consumer, kind, _) in conf.bindings() {
+            if !minted.contains_key(consumer) {
+                continue;
+            }
+            let was = kinds.get(consumer).copied().unwrap_or_default();
+            if was != kind {
+                return Err(PolicyError::KindChanged {
+                    consumer: consumer.to_string(),
+                    was,
+                    now: kind,
+                });
+            }
+        }
+        Ok(Self::mint(conf, minted))
+    }
+
+    /// Make the pools and bindings a cluster is bootstrapped with policy, nothing minted before
+    ///
+    /// Every binding takes a new id, in the order of the consumers' names; with nothing minted no
+    /// name can have changed its kind, so nothing is refused.
+    ///
+    /// # Arguments
+    ///
+    /// * `conf` - What the deployment wrote
     #[must_use]
-    pub fn bind(conf: &PoolsConf, minted: &BTreeMap<String, u64>) -> (Self, BTreeMap<String, u64>) {
+    pub fn bind_first(conf: &PoolsConf) -> Self {
+        // nothing has been minted, so every binding takes a new id
+        Self::mint(conf, &BTreeMap::new()).0
+    }
+
+    /// Mint an id for every binding `minted` does not name, and make the bindings policy
+    ///
+    /// # Arguments
+    ///
+    /// * `conf` - What the deployment wrote
+    /// * `minted` - Every consumer id given so far, by consumer
+    fn mint(conf: &PoolsConf, minted: &BTreeMap<String, u64>) -> (Self, BTreeMap<String, u64>) {
         // every id given so far stays given
         let mut ids = minted.clone();
         let mut next = ids.values().copied().max().unwrap_or(0) + 1;
         let mut bindings = BTreeMap::new();
-        for (bucket, spec) in &conf.buckets {
-            // an id this bucket was given before, or the next one
-            let consumer = match ids.get(bucket) {
+        // every kind's bindings in one order by name, from one id space
+        for (consumer, kind, spec) in conf.bindings() {
+            // an id this consumer was given before, or the next one
+            let id = match ids.get(consumer) {
                 Some(id) => *id,
                 None => {
                     let id = next;
                     next += 1;
-                    ids.insert(bucket.clone(), id);
+                    ids.insert(consumer.to_string(), id);
                     id
                 }
             };
             bindings.insert(
-                bucket.clone(),
+                consumer.to_string(),
                 Binding {
                     pool: spec.pool.clone(),
-                    consumer,
+                    consumer: id,
                     since: 0,
+                    kind,
                 },
             );
         }
@@ -1011,13 +1345,18 @@ impl ObjectPolicy {
 
     /// The pool a bucket is bound to, by the bucket's name
     ///
+    /// A volume set's or a file tree's binding is never a bucket's, whatever its name.
+    ///
     /// # Arguments
     ///
     /// * `bucket` - The bucket's name
     #[must_use]
     pub fn pool_of(&self, bucket: &str) -> Option<(&Binding, &PoolSpec)> {
-        // the binding, then the pool it names
-        let binding = self.bindings.get(bucket)?;
+        // the binding, if it is a bucket's, then the pool it names
+        let binding = self
+            .bindings
+            .get(bucket)
+            .filter(|binding| binding.kind.is_bucket())?;
         let pool = self.pools.get(&binding.pool)?;
         Some((binding, pool))
     }
@@ -1033,28 +1372,63 @@ pub enum PolicyError {
         /// What about it cannot be
         why: String,
     },
-    /// A bucket the schema declares has no binding
+    /// A consumer the schema declares has no binding
     Unbound {
-        /// The bucket
-        bucket: String,
+        /// What it is
+        kind: ConsumerKind,
+        /// The consumer
+        consumer: String,
         /// The pools that are defined
         defined: Vec<String>,
     },
     /// A binding names a pool nobody defined
     UndefinedPool {
-        /// The bucket
-        bucket: String,
+        /// What it binds
+        kind: ConsumerKind,
+        /// The consumer
+        consumer: String,
         /// The pool it names
         pool: String,
         /// The pools that are defined
         defined: Vec<String>,
     },
-    /// A binding names a bucket the schema does not declare
-    UnknownBucket {
-        /// The bucket it names
-        bucket: String,
-        /// The buckets the schema declares
+    /// A binding names a consumer the schema does not declare as its kind
+    Undeclared {
+        /// What it binds
+        kind: ConsumerKind,
+        /// The consumer it names
+        consumer: String,
+        /// The consumers of that kind the schema declares
         declared: Vec<String>,
+    },
+    /// One name is bound under two kinds, which share one namespace (F198)
+    BoundTwice {
+        /// The name
+        consumer: String,
+        /// The first kind it is bound as
+        first: ConsumerKind,
+        /// The second kind it is bound as
+        second: ConsumerKind,
+    },
+    /// A binding names a pool whose writes its kind does not bind (F198)
+    WrongWrites {
+        /// What it binds
+        kind: ConsumerKind,
+        /// The consumer
+        consumer: String,
+        /// The pool it names
+        pool: String,
+        /// The pool's writes
+        writes: PoolWrites,
+    },
+    /// A name given its consumer id as one kind is bound now as another (F198)
+    KindChanged {
+        /// The name
+        consumer: String,
+        /// The kind it was given its id under
+        was: ConsumerKind,
+        /// The kind it is bound as now
+        now: ConsumerKind,
     },
 }
 
@@ -1067,24 +1441,66 @@ impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PolicyError::BadPool { pool, why } => write!(f, "storage pool {pool}: {why}"),
-            PolicyError::Unbound { bucket, defined } => write!(
+            PolicyError::Unbound {
+                kind,
+                consumer,
+                defined,
+            } => write!(
                 f,
-                "bucket {bucket} is bound to no storage pool; there is no default pool, so bind it \
-                 under storage.buckets to one of the pools defined, {defined:?}"
+                "{kind} {consumer} is bound to no storage pool; there is no default pool, so bind it \
+                 under {} to one of the pools defined, {defined:?}",
+                kind.section()
             ),
             PolicyError::UndefinedPool {
-                bucket,
+                kind,
+                consumer,
                 pool,
                 defined,
             } => write!(
                 f,
-                "bucket {bucket} is bound to storage pool {pool}, which is not defined; the pools \
+                "{kind} {consumer} is bound to storage pool {pool}, which is not defined; the pools \
                  defined are {defined:?}"
             ),
-            PolicyError::UnknownBucket { bucket, declared } => write!(
+            PolicyError::Undeclared {
+                kind,
+                consumer,
+                declared,
+            } => write!(
                 f,
-                "storage.buckets binds {bucket}, which the schema does not declare; it declares \
-                 {declared:?}"
+                "{} binds {consumer}, which the schema does not declare; it declares \
+                 {declared:?}",
+                kind.section()
+            ),
+            PolicyError::BoundTwice {
+                consumer,
+                first,
+                second,
+            } => write!(
+                f,
+                "{consumer} is bound both as a {first} under {} and as a {second} under {}; a \
+                 bucket, a volume set and a file tree share one namespace, since each generates \
+                 {consumer}StripeMeta, so bind it under one",
+                first.section(),
+                second.section()
+            ),
+            PolicyError::WrongWrites {
+                kind,
+                consumer,
+                pool,
+                writes,
+            } => write!(
+                f,
+                "{kind} {consumer} is bound to storage pool {pool}, whose writes are {writes}; a \
+                 {kind} binds only a pool whose writes are {}, so bind it to a pool with writes: {}",
+                kind.writes(),
+                kind.writes()
+            ),
+            PolicyError::KindChanged { consumer, was, now } => write!(
+                f,
+                "{consumer} was given its consumer id as a {was} and is bound now as a {now}; a \
+                 consumer keeps the kind it was first bound as, so bind it under {} or give the \
+                 {now} another name",
+                was.section()
             ),
         }
     }
@@ -1097,8 +1513,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        BindingSpec, ByteSize, FailureDomain, Media, ObjectPolicy, PolicyError, PoolSpec, PoolsConf,
-        Redundancy, MAX_INLINE_THRESHOLD, MIN_ROTATIONAL_CHUNK_BYTES,
+        BindingSpec, ByteSize, ConsumerKind, FailureDomain, Media, ObjectPolicy, PolicyError,
+        PoolSpec, PoolWrites, PoolsConf, Redundancy, MAX_INLINE_THRESHOLD,
+        MIN_ROTATIONAL_CHUNK_BYTES,
     };
     use crate::shared::grants::Served;
 
@@ -1111,6 +1528,18 @@ mod tests {
                 ("PostersStripeMeta", "Posters"),
             ],
             buckets: vec!["Posters"],
+            volume_sets: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
+    /// A schema serving the bucket Posters, the volume set VmDisks and the file tree Home, as M30's
+    /// and M36's will
+    fn served_every_kind() -> Served<'static> {
+        Served {
+            volume_sets: vec!["VmDisks"],
+            trees: vec!["Home"],
+            ..served()
         }
     }
 
@@ -1200,7 +1629,7 @@ buckets:
         conf.pools.insert("fast".to_string(), fast);
         // no binding at all
         let error = conf.check(&served()).unwrap_err();
-        assert!(matches!(&error, PolicyError::Unbound { bucket, .. } if bucket == "Posters"));
+        assert!(matches!(&error, PolicyError::Unbound { consumer, .. } if consumer == "Posters"));
         assert!(error.to_string().contains("Posters"));
         // a binding to a pool nobody defined
         conf.buckets.insert(
@@ -1221,7 +1650,7 @@ buckets:
         );
         assert!(matches!(
             conf.check(&served()).unwrap_err(),
-            PolicyError::UnknownBucket { .. }
+            PolicyError::Undeclared { .. }
         ));
     }
 
@@ -1290,7 +1719,7 @@ buckets:
             );
         }
         // the first binding mints in name order
-        let (policy, minted) = ObjectPolicy::bind(&conf, &BTreeMap::new());
+        let (policy, minted) = ObjectPolicy::bind(&conf, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(policy.bindings["Posters"].consumer, 1);
         assert_eq!(policy.bindings["Thumbnails"].consumer, 2);
         // a bucket unbound keeps its id given, and a new one never takes it
@@ -1301,7 +1730,7 @@ buckets:
                 pool: "fast".to_string(),
             },
         );
-        let (policy, minted) = ObjectPolicy::bind(&conf, &minted);
+        let (policy, minted) = ObjectPolicy::bind(&conf, &minted, &BTreeMap::new()).unwrap();
         assert_eq!(policy.bindings["Posters"].consumer, 1);
         assert_eq!(policy.bindings["Avatars"].consumer, 3);
         assert_eq!(minted["Thumbnails"], 2);
@@ -1354,5 +1783,232 @@ buckets:
         solid.check("fast").expect("a solid state pool keeps its choice");
         assert!(solid.warnings().is_empty());
         assert_eq!(solid.stripe_bytes(), super::DEFAULT_STRIPE_BYTES);
+    }
+
+    /// The shape F198 writes is read and written back: an attached pool, a volume set's and a file
+    /// tree's bindings beside a bucket's, and a committed pool and a bucket's binding that write
+    /// neither key
+    #[test]
+    fn volumes_trees_and_writes_read_and_write_back() {
+        let yaml = r"
+pools:
+  fast:
+    class: ssd
+    redundancy: {replicas: 3}
+  blocks:
+    class: ssd
+    writes: attached
+    redundancy: {replicas: 3}
+buckets:
+  Posters: {pool: fast}
+volumes:
+  VmDisks: {pool: blocks}
+trees:
+  Home: {pool: blocks}
+";
+        let conf: PoolsConf = serde_yaml::from_str(yaml).expect("the documented shape reads");
+        assert_eq!(conf.pools["fast"].writes, PoolWrites::Committed);
+        assert_eq!(conf.pools["blocks"].writes, PoolWrites::Attached);
+        assert!(conf.pools["blocks"].is_attached());
+        assert_eq!(conf.volumes["VmDisks"].pool, "blocks");
+        assert_eq!(conf.trees["Home"].pool, "blocks");
+        // a schema declaring each kind is served by it
+        conf.check(&served_every_kind()).expect("every kind bound to its writes");
+        // and it writes back as it was read, a committed pool saying nothing of its writes
+        let written = serde_yaml::to_string(&conf).unwrap();
+        let again: PoolsConf = serde_yaml::from_str(&written).unwrap();
+        assert_eq!(again, conf);
+        assert_eq!(written.matches("writes").count(), 1, "{written}");
+        // a misspelled policy is refused, not read as committed
+        assert!(serde_yaml::from_str::<PoolSpec>(
+            "{class: ssd, redundancy: {replicas: 3}, writes: attachd}"
+        )
+        .is_err());
+        // the walk over every binding is in name order, each with its kind
+        let walked: Vec<(&str, ConsumerKind)> = conf
+            .bindings()
+            .into_iter()
+            .map(|(name, kind, _)| (name, kind))
+            .collect();
+        assert_eq!(
+            walked,
+            vec![
+                ("Home", ConsumerKind::FileTree),
+                ("Posters", ConsumerKind::Bucket),
+                ("VmDisks", ConsumerKind::VolumeSet),
+            ]
+        );
+        // a bucket's binding as policy writes no kind, and a volume set's says its own
+        let (policy, _) = ObjectPolicy::bind(&conf, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let bucket = serde_json::to_string(&policy.bindings["Posters"]).unwrap();
+        assert!(!bucket.contains("kind"), "{bucket}");
+        let volumes = serde_json::to_string(&policy.bindings["VmDisks"]).unwrap();
+        assert!(volumes.contains(r#""kind":"volume_set""#), "{volumes}");
+        let tree = serde_json::to_string(&policy.bindings["Home"]).unwrap();
+        assert!(tree.contains(r#""kind":"file_tree""#), "{tree}");
+    }
+
+    /// A binding's kind decides the writes of the pool it binds, a name is bound under one kind, and
+    /// each refusal names the consumer, its kind and the pool's writes (F198)
+    #[test]
+    fn a_kind_binds_only_its_pools_writes() {
+        let mut conf = PoolsConf::default();
+        conf.pools.insert(
+            "fast".to_string(),
+            PoolSpec::new("ssd", Redundancy::Replicas(3)),
+        );
+        conf.pools.insert(
+            "blocks".to_string(),
+            PoolSpec::new("ssd", Redundancy::Replicas(3)).attached(),
+        );
+        conf.buckets.insert("Posters".to_string(), BindingSpec { pool: "fast".to_string() });
+        conf.check(&served()).expect("a bucket on a committed pool");
+        // a volume set on a committed pool, named before the schema is asked whether it declares one
+        let mut wrong = conf.clone();
+        wrong.volumes.insert("VmDisks".to_string(), BindingSpec { pool: "fast".to_string() });
+        let refusal = wrong.check(&served()).unwrap_err();
+        assert!(
+            matches!(&refusal, PolicyError::WrongWrites { kind: ConsumerKind::VolumeSet, writes: PoolWrites::Committed, .. }),
+            "{refusal:?}"
+        );
+        let said = refusal.to_string();
+        assert!(
+            said.contains("volume set VmDisks") && said.contains("fast") && said.contains("committed"),
+            "{said}"
+        );
+        // a file tree on a committed pool
+        let mut wrong = conf.clone();
+        wrong.trees.insert("Home".to_string(), BindingSpec { pool: "fast".to_string() });
+        let said = wrong.check(&served_every_kind()).unwrap_err().to_string();
+        assert!(said.contains("file tree Home") && said.contains("committed"), "{said}");
+        // a bucket on an attached pool
+        let mut wrong = conf.clone();
+        wrong.buckets.insert("Posters".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let said = wrong.check(&served()).unwrap_err().to_string();
+        assert!(
+            said.contains("bucket Posters") && said.contains("blocks") && said.contains("attached"),
+            "{said}"
+        );
+        // one name under two kinds
+        let mut twice = conf.clone();
+        twice.volumes.insert("Posters".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let refusal = twice.check(&served()).unwrap_err();
+        assert!(
+            matches!(&refusal, PolicyError::BoundTwice { consumer, first: ConsumerKind::Bucket, second: ConsumerKind::VolumeSet } if consumer == "Posters"),
+            "{refusal:?}"
+        );
+        assert!(refusal.to_string().contains("PostersStripeMeta"), "{refusal}");
+        // a volume set on an attached pool the schema does not declare is refused by its kind
+        let mut undeclared = conf.clone();
+        undeclared.volumes.insert("VmDisks".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let said = undeclared.check(&served()).unwrap_err().to_string();
+        assert!(said.starts_with("storage.volumes binds VmDisks"), "{said}");
+        // and a declared volume set left unbound is refused by its kind, a bucket's words kept
+        let said = conf.check(&served_every_kind()).unwrap_err().to_string();
+        assert!(said.starts_with("volume set VmDisks is bound to no storage pool"), "{said}");
+        assert!(said.contains("bind it under storage.volumes"), "{said}");
+    }
+
+    /// An attached pool keeps whole copies on solid state devices: erasure coding and rotational
+    /// media are each refused by name (W17, W19, F198)
+    #[test]
+    fn an_attached_pool_keeps_copies_on_solid_state() {
+        let blocks = PoolSpec::new("ssd", Redundancy::Replicas(3)).attached();
+        blocks.check("blocks").expect("three copies on solid state");
+        let erasure = PoolSpec::new("ssd", Redundancy::Erasure { data: 4, parity: 2 }).attached();
+        let said = erasure.check("blocks").unwrap_err().to_string();
+        assert!(said.contains("blocks") && said.contains("attached") && said.contains("erasure coded"), "{said}");
+        let rotational = PoolSpec::new("hdd", Redundancy::Replicas(3))
+            .media(Media::Rotational)
+            .attached();
+        let said = rotational.check("blocks").unwrap_err().to_string();
+        assert!(said.contains("attached and rotational"), "{said}");
+        // the same facts on a committed pool are what they were
+        PoolSpec::new("ssd", Redundancy::Erasure { data: 4, parity: 2 })
+            .check("bulk")
+            .expect("a committed erasure coded pool");
+    }
+
+    /// Every kind's ids come from one space in one order by name, a bucket-only configuration is
+    /// given the ids it always was, and a name keeps the kind it was first given its id under
+    #[test]
+    fn consumer_ids_share_one_space_and_a_kind_never_changes() {
+        let mut conf = PoolsConf::default();
+        conf.pools.insert(
+            "fast".to_string(),
+            PoolSpec::new("ssd", Redundancy::Replicas(3)),
+        );
+        conf.pools.insert(
+            "blocks".to_string(),
+            PoolSpec::new("ssd", Redundancy::Replicas(3)).attached(),
+        );
+        for bucket in ["Posters", "Thumbnails"] {
+            conf.buckets.insert(bucket.to_string(), BindingSpec { pool: "fast".to_string() });
+        }
+        // buckets alone mint as they did before F198
+        let (alone, _) = ObjectPolicy::bind(&conf, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(alone, ObjectPolicy::bind_first(&conf));
+        assert_eq!(alone.bindings["Posters"].consumer, 1);
+        assert_eq!(alone.bindings["Thumbnails"].consumer, 2);
+        // with a volume set and a tree beside them, one space in name order
+        conf.volumes.insert("VmDisks".to_string(), BindingSpec { pool: "blocks".to_string() });
+        conf.trees.insert("Home".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let (policy, minted) = ObjectPolicy::bind(&conf, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let ids: Vec<(&str, u64, ConsumerKind)> = policy
+            .bindings
+            .iter()
+            .map(|(name, binding)| (name.as_str(), binding.consumer, binding.kind))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("Home", 1, ConsumerKind::FileTree),
+                ("Posters", 2, ConsumerKind::Bucket),
+                ("Thumbnails", 3, ConsumerKind::Bucket),
+                ("VmDisks", 4, ConsumerKind::VolumeSet),
+            ]
+        );
+        // a bucket's pool is never a volume set's, whatever its name
+        assert!(policy.pool_of("Posters").is_some());
+        assert!(policy.pool_of("VmDisks").is_none());
+        assert_eq!(policy.pool_of_consumer(4).map(|(pool, _)| pool), Some("blocks"));
+        // a later binding keeps every id given, and a name minted as a bucket is never a volume set
+        let kinds: BTreeMap<String, ConsumerKind> = [
+            ("Home".to_string(), ConsumerKind::FileTree),
+            ("VmDisks".to_string(), ConsumerKind::VolumeSet),
+        ]
+        .into_iter()
+        .collect();
+        let (again, _) = ObjectPolicy::bind(&conf, &minted, &kinds).unwrap();
+        assert_eq!(again, policy);
+        let mut moved = conf.clone();
+        moved.buckets.remove("Thumbnails");
+        moved.volumes.insert("Thumbnails".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let refusal = ObjectPolicy::bind(&moved, &minted, &kinds).unwrap_err();
+        assert_eq!(
+            refusal,
+            PolicyError::KindChanged {
+                consumer: "Thumbnails".to_string(),
+                was: ConsumerKind::Bucket,
+                now: ConsumerKind::VolumeSet,
+            }
+        );
+        assert!(refusal.to_string().contains("storage.buckets"), "{refusal}");
+    }
+
+    /// A policy e91c3385 wrote, the commit before F198, reads with every pool committed and every
+    /// binding a bucket's, and writes back byte for byte
+    ///
+    /// Backs `pools_committed_by_the_previous_build_read_committed`, the cluster's (F198).
+    #[test]
+    fn a_policy_written_before_writes_reads_every_pool_committed() {
+        // the control state's `objects` as e91c3385 serialized it: a pool of every optional key it
+        // wrote, and a binding placed since a later generation
+        let written = r#"{"pools":{"bulk":{"class":"hdd","redundancy":{"erasure":{"data":4,"parity":2}},"failure_domain":"host","inline":"16KiB","placement_groups":4,"media":"rotational"},"fast":{"class":"ssd","redundancy":{"replicas":3},"failure_domain":"device"}},"bindings":{"Posters":{"pool":"fast","consumer":1},"Thumbnails":{"pool":"bulk","consumer":2,"since":7}}}"#;
+        let policy: ObjectPolicy = serde_json::from_str(written).expect("an old policy decodes");
+        assert!(policy.pools.values().all(|pool| pool.writes == PoolWrites::Committed));
+        assert!(policy.bindings.values().all(|binding| binding.kind == ConsumerKind::Bucket));
+        assert_eq!(policy.bindings["Thumbnails"].since, 7);
+        assert_eq!(serde_json::to_string(&policy).unwrap(), written);
     }
 }

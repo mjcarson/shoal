@@ -472,9 +472,10 @@ where
             _ => None,
         };
         // spawn our shards, telling the control plane about any that die
-        // a standalone node binds its own file's buckets, minting each binding's consumer id once
-        // into its marker; a cluster node serves the committed ones its map carries instead
-        // ([F80](../../docs/src/features/object-wire.md))
+        // a standalone node binds its own file's consumers, minting each binding's consumer id once
+        // into its marker and holding each pool to the writes it first served it with; a cluster
+        // node serves the committed ones its map carries instead
+        // ([F80](../../docs/src/features/object-wire.md), [F198](../../docs/src/features/pool-write-policy.md))
         let objects = match &control {
             Some(_) => Arc::new(crate::shared::pools::ObjectPolicy::default()),
             None => Arc::new(StorageMeta::mint_consumers(&root, &conf.storage.objects())?),

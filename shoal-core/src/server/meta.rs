@@ -78,7 +78,7 @@ use super::errors::ShoalError;
 use super::ServerError;
 use crate::shared::devices::DeviceId;
 use crate::shared::identity::{ClusterId, NodeId};
-use crate::shared::pools::{ObjectPolicy, PoolsConf};
+use crate::shared::pools::{ConsumerKind, ObjectPolicy, PoolWrites, PoolsConf};
 
 /// The version of this metadata file's own format
 ///
@@ -207,6 +207,24 @@ pub struct StorageMeta {
     /// F80, read as none minted; the format stays 3.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub consumers: BTreeMap<String, u64>,
+    /// The kind each consumer in `consumers` was given its id under, a bucket's left unwritten
+    ///
+    /// A name keeps the kind it was first bound as, so a start that binds it as another is refused
+    /// by name ([F198](../../../docs/src/features/pool-write-policy.md)). Absent from every marker
+    /// written before F198, read as every consumer a bucket, which is all a node could bind then;
+    /// the format stays 3.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub consumer_kinds: BTreeMap<String, ConsumerKind>,
+    /// The writes each storage pool this standalone node has served was first served with, by pool
+    ///
+    /// A pool's writes are committed with it and never change, so a start whose file gives a
+    /// recorded pool other writes is refused by name, as a cluster refuses an extension
+    /// ([F198](../../../docs/src/features/pool-write-policy.md)). A pool no longer in the file stays
+    /// recorded. Absent from every marker written before F198, read as none recorded, which the
+    /// next start records; the format stays 3. A cluster node records none, since its pools are
+    /// its control group's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pool_writes: BTreeMap<String, PoolWrites>,
     /// Every device this node has claimed, by the path it was claimed at
     ///
     /// Read by the next claim, so a device whose path is missing or answers nothing is reported
@@ -477,6 +495,8 @@ impl StorageMeta {
             incarnation: 1,
             roots: Vec::new(),
             consumers: BTreeMap::new(),
+            consumer_kinds: BTreeMap::new(),
+            pool_writes: BTreeMap::new(),
             devices: BTreeMap::new(),
             tables: BTreeMap::new(),
         }
@@ -1040,11 +1060,14 @@ impl StorageMeta {
         found.write(root)
     }
 
-    /// Bind a standalone node's buckets, minting a consumer id for each binding not given one
+    /// Bind a standalone node's consumers, minting a consumer id for each binding not given one
     ///
-    /// Every id this directory has given stays given, so a bucket bound again keeps its id and a
+    /// Every id this directory has given stays given, so a consumer bound again keeps its id and a
     /// new binding takes one past every id ever given here
-    /// ([`ObjectPolicy::bind`]). The marker is rewritten only when an id was minted.
+    /// ([`ObjectPolicy::bind`]). Every pool keeps the writes this directory first served it with,
+    /// and every consumer the kind it was first bound as
+    /// ([F198](../../../docs/src/features/pool-write-policy.md)). The marker is rewritten only when
+    /// an id, a kind or a pool's writes was recorded that it lacked.
     ///
     /// # Arguments
     ///
@@ -1053,7 +1076,9 @@ impl StorageMeta {
     ///
     /// # Errors
     ///
-    /// Fails if there is no marker to mint into or the file cannot be written.
+    /// Refuses a pool whose writes differ from those recorded and a consumer bound as another kind
+    /// than the one recorded, each by name; fails if there is no marker to mint into or the file
+    /// cannot be written.
     #[instrument(name = "StorageMeta::mint_consumers", skip_all, err(Debug))]
     pub fn mint_consumers(root: &Path, objects: &PoolsConf) -> Result<ObjectPolicy, ServerError> {
         // one read-modify-write of the marker, never interleaved with another
@@ -1065,11 +1090,42 @@ impl StorageMeta {
                 "no storage marker to mint consumer ids into",
             )));
         };
-        // bind against every id this directory has ever given
-        let (policy, minted) = ObjectPolicy::bind(objects, &found.consumers);
-        // write only when something new was given
-        if minted != found.consumers {
+        // every pool this directory has served keeps the writes it was first served with
+        for (name, pool) in &objects.pools {
+            if let Some(recorded) = found.pool_writes.get(name) {
+                if *recorded != pool.writes {
+                    return Err(ServerError::Shoal(ShoalError::InvalidConfig(format!(
+                        "storage pool {name}'s writes are {recorded} and never change: this node \
+                         first served it so, and its file says {}; define a new pool with \
+                         writes: {} instead",
+                        pool.writes, pool.writes
+                    ))));
+                }
+            }
+        }
+        // bind against every id this directory has ever given, each under the kind it was given as
+        let (policy, minted) =
+            ObjectPolicy::bind(objects, &found.consumers, &found.consumer_kinds).map_err(
+                |error| ServerError::Shoal(ShoalError::InvalidConfig(error.to_string())),
+            )?;
+        // the kind of every binding not a bucket's, added to every kind recorded
+        let mut kinds = found.consumer_kinds.clone();
+        for (consumer, binding) in &policy.bindings {
+            if !binding.kind.is_bucket() {
+                kinds.entry(consumer.clone()).or_insert(binding.kind);
+            }
+        }
+        // the writes of every pool not recorded before
+        let mut writes = found.pool_writes.clone();
+        for (name, pool) in &objects.pools {
+            writes.entry(name.clone()).or_insert(pool.writes);
+        }
+        // write only when something new was recorded
+        if minted != found.consumers || kinds != found.consumer_kinds || writes != found.pool_writes
+        {
             found.consumers = minted;
+            found.consumer_kinds = kinds;
+            found.pool_writes = writes;
             found.write(root)?;
         }
         Ok(policy)
@@ -2367,5 +2423,65 @@ mod tests {
         StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a reopen");
         let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
         assert_eq!(found.tables, BTreeMap::from([("Movies".to_string(), 7)]));
+    }
+
+    /// A marker written before F198 holds no pool's writes and no consumer's kind, reads as every
+    /// pool committed and every consumer a bucket, and records both at its next start; a start
+    /// that changes either is refused by name and leaves the marker as it was
+    ///
+    /// Backs `pools_committed_by_the_previous_build_read_committed` and
+    /// `a_pools_write_policy_never_changes` (F198).
+    #[test]
+    fn a_marker_written_before_writes_reads_every_pool_committed() {
+        use crate::shared::pools::{BindingSpec, PoolSpec, Redundancy};
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        StorageMeta::claim(dir.path(), 2, None, ClusterIntent::Standalone).expect("a claim");
+        // the marker as e91c3385 wrote it for a node that had bound Posters: consumers, and no key
+        // F198 adds
+        let path = StorageMeta::path(dir.path());
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("the marker")).expect("json");
+        raw["consumers"] = serde_json::json!({"Posters": 1});
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).expect("json")).expect("a write");
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert!(found.pool_writes.is_empty() && found.consumer_kinds.is_empty());
+        assert_eq!(found.consumers, BTreeMap::from([("Posters".to_string(), 1)]));
+        // its next start binds Posters as the bucket it was, and records fast as committed
+        let mut objects = PoolsConf::default();
+        objects.pools.insert("fast".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(1)));
+        objects.buckets.insert("Posters".to_string(), BindingSpec { pool: "fast".to_string() });
+        let policy = StorageMeta::mint_consumers(dir.path(), &objects).expect("an old marker refused");
+        assert_eq!(policy.bindings["Posters"].consumer, 1);
+        assert_eq!(policy.bindings["Posters"].kind, ConsumerKind::Bucket);
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(found.pool_writes, BTreeMap::from([("fast".to_string(), PoolWrites::Committed)]));
+        assert!(found.consumer_kinds.is_empty(), "a bucket's kind was written");
+        assert_eq!(found.format, META_FORMAT, "a record moved the format");
+        let recorded = std::fs::read(&path).expect("the marker");
+        // a start that gives fast other writes is refused naming it, and writes nothing
+        let mut flipped = objects.clone();
+        flipped.pools.insert("fast".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(1)).attached());
+        flipped.pools.insert("other".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(1)));
+        flipped.buckets.insert("Posters".to_string(), BindingSpec { pool: "other".to_string() });
+        let refusal = format!("{:?}", StorageMeta::mint_consumers(dir.path(), &flipped).expect_err("fast flipped"));
+        assert!(refusal.contains("storage pool fast's writes are committed and never change"), "{refusal}");
+        assert_eq!(std::fs::read(&path).expect("the marker"), recorded, "a refused start wrote");
+        // and so is one that binds Posters as a volume set
+        let mut moved = objects.clone();
+        moved.pools.insert("blocks".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(1)).attached());
+        moved.buckets.clear();
+        moved.volumes.insert("Posters".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let refusal = format!("{:?}", StorageMeta::mint_consumers(dir.path(), &moved).expect_err("Posters moved"));
+        assert!(refusal.contains("Posters was given its consumer id as a bucket"), "{refusal}");
+        assert_eq!(std::fs::read(&path).expect("the marker"), recorded, "a refused start wrote");
+        // a volume set new to it is given the next id, and its kind recorded
+        let mut added = objects.clone();
+        added.pools.insert("blocks".to_string(), PoolSpec::new("ssd", Redundancy::Replicas(1)).attached());
+        added.volumes.insert("VmDisks".to_string(), BindingSpec { pool: "blocks".to_string() });
+        let policy = StorageMeta::mint_consumers(dir.path(), &added).expect("a new volume set");
+        assert_eq!(policy.bindings["VmDisks"].consumer, 2);
+        let found = StorageMeta::read(dir.path()).expect("a marker").expect("a marker");
+        assert_eq!(found.consumer_kinds, BTreeMap::from([("VmDisks".to_string(), ConsumerKind::VolumeSet)]));
+        assert_eq!(found.pool_writes["blocks"], PoolWrites::Attached);
     }
 }

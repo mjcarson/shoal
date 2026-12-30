@@ -82,7 +82,7 @@ the volumes' waits on the filesystem's:
 flowchart TB
     classDef done fill:#2e7d32,stroke:#1b5e20,color:#ffffff
     subgraph vol["Block volumes"]
-        VBind["A W14 row: bindings and<br>a pool's write policy"]
+        VBind["✅ A W14 row: bindings and<br>a pool's write policy"]:::done
         VX24["X24 One 4 KiB write,<br>three ways"]
         V29["M29 The harness"]
         V30["M30 The lane<br>on one node"]
@@ -109,8 +109,8 @@ flowchart TB
 ```
 
 - **M36 needs one row of the volumes'**, bindings and a pool's write policy, since a tree binds an attached
-  pool ([W31](filesystem/namespace.md#the-declaration)). It lands at the volumes' M30, or at M36 should that
-  come first.
+  pool ([W31](filesystem/namespace.md#the-declaration)). ~~It lands at the volumes' M30, or at M36 should that
+  come first.~~ ✅ Built ahead of both gates by [F198](../features/pool-write-policy.md) on 2026-12-30.
 - **M38 waits on the volumes' M32**, since a file's bytes travel the lane, which M32 makes safe under moves,
   rebuilds and scrubs. The volumes' other four rows the filesystem shares, the client lane, the lane queue,
   the node ceiling and the bench's block kinds, land by their M31, so they need no arrow of their own

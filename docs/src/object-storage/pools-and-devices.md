@@ -31,6 +31,12 @@ the `pools` admin read; a standalone node's ids kept in its marker; and a bucket
 or to an undefined pool, refused by name. ~~No pool has a device: a pool's class, failure domain and
 geometry are checked and committed and nothing reads them before M14.~~
 
+**Since [F198](../features/pool-write-policy.md), on 2026-12-30, a pool has a write policy and a
+binding a kind**: `writes: committed | attached`, committed with the pool and never changed, and
+`storage.volumes` and `storage.trees` beside `storage.buckets`, each kind binding only a pool of
+its writes. Every pool committed before reads as committed. Nothing binds an attached pool until
+M30 and M36 declare a volume set and a file tree.
+
 **Since [F85](../features/devices-and-pools.md), on 2026-10-12, the device half is built** (M14):
 `storage.devices` in a node's configuration and at an inventory's three levels; a marker, an id and
 a lock for each device and each slice, claimed with the three outcomes
@@ -118,11 +124,18 @@ A **storage pool**, `ShoalStoragePool` in code, is a name and five facts:
 | Geometry and inline threshold | Stripe size, chunk unit, and the size at or under which an object stays in its row ([S3](objects.md#small-objects-stay-inline)) |
 | `small_writes` | Since [F86](../features/replicated-pools.md#configuration): the size under which a write in place rides inside its commit ([S7](write-path.md#small-writes)). 64 KiB when every device the pool places on has a volatile write cache and nothing otherwise, at most 64 KiB, for a replicated pool only, and only while the rows' own groups survive the pool's `f`; `0` for none |
 | `missed_record_stripes` | Since [F88](../features/recovery-and-moves.md#configuration): the stripes a position of a placement group may be recorded stale on, 4,096 unless set, past which the position is overflowed and a backfill walks the group's range ([S10](recovery.md#how-a-slice-learns-what-it-missed)). Policy, since every copy of a tablet group derives the record and has to bound it alike |
+| `writes` | Since [F198](../features/pool-write-policy.md): which protocol its stripes are written by, `committed` unless set, every write a stripe's conditional commit ([S7](write-path.md)), or `attached`, one attached writer's lane ([W17](../future-work/volumes/writer-lane.md)). Committed with the pool and never changed; a bucket binds only a committed pool, a volume set or a file tree only an attached one, and an attached pool is replicated and solid state |
 
 A **binding** points a consumer at one pool. A consumer is anything that stores stripes in a
-pool: today a bucket, later a file system or a block volume. **A pool serves any number of
-consumers at once, of mixed kinds**, and each is given a consumer id when its binding is
-committed, minted once and never reused. That id is in every stripe's key and every chunk's
+pool: ~~today a bucket, later a file system or a block volume~~ ✅ since
+[F198](../features/pool-write-policy.md) a bucket under `storage.buckets`, a volume set under
+`storage.volumes` or a file tree under `storage.trees`, each binding saying its kind, though no
+schema declares a volume set or a tree until M30 and M36 do. ~~**A pool serves any number of
+consumers at once, of mixed kinds**~~ **A pool serves any number of consumers at once**, of the
+kinds its `writes` binds since the decision of 2026-10-26
+([the volumes' decisions](../future-work/volumes/overview.md#decisions-taken-on-2026-10-26)), and
+each is given a consumer id when its binding is committed, minted once and never reused, from one
+id space and one namespace of names whatever its kind. That id is in every stripe's key and every chunk's
 identity ([S5](placement.md), [S6](device-store.md)), so two consumers' stripes never share a
 key, a placement group or a file, and nothing below the binding (placement, the device store,
 scrub, recovery, reclamation) asks what kind of consumer it serves. Only reclamation asks the
@@ -146,8 +159,8 @@ storage:
       redundancy: {replicas: 3}
       failure_domain: host
       inline: 16KiB
-  buckets:                      # one kind of consumer; a file system's binding would sit beside
-    Posters: {pool: bulk}
+  buckets:                      # one kind of consumer; volume sets and file trees bind beside it
+    Posters: {pool: bulk}       # under volumes: and trees:, each to a pool with writes: attached (F198)
     Thumbnails: {pool: bulk}
   devices:                      # this node's own, and the one part a node reads for itself
     - {path: /mnt/hdd0/shoal, class: hdd, journal: /mnt/nvme0/shoal-journal}
@@ -196,7 +209,9 @@ which is a migration between two pools. The page says so rather than leaving a s
 looks editable.
 
 **A bucket with no binding is refused by name** when the cluster is bootstrapped, and so is a
-binding to a pool nobody defined. There is no default pool: a bucket silently placed on
+binding to a pool nobody defined. Since [F198](../features/pool-write-policy.md) so is a binding to a
+pool of the other writes, a bucket on an attached pool or a volume set on a committed one, and one
+name bound under two kinds, each naming the consumer, its kind and the pool's writes. There is no default pool: a bucket silently placed on
 whatever devices exist is the kind of default this book has regretted before
 ([Configuration](../getting-started/configuration.md#design-notes)).
 
@@ -465,7 +480,11 @@ More configuration, and more ways to write it wrongly, which is why the unknown 
 - A slice has one owning executor; a device's number of slices does not change while it holds
   a chunk.
 - A consumer id is minted once and never reused, and nothing below a binding depends on what
-  kind of consumer it is.
+  kind of consumer it is: a driver reads the rules a stripe follows off its pool's `writes`
+  ([F198](../features/pool-write-policy.md)).
+- A pool's `writes` is committed with it and never changes, and a binding's kind decides it: a
+  bucket a committed pool, a volume set or a file tree an attached one. Every kind's names are one
+  namespace (F198).
 - Pool definitions and bindings are committed policy; a joining node's copy is ignored.
 - A pool's redundancy, failure domain and geometry never change after it holds a stripe.
 - A class is what an operator wrote. Detection warns and never overrides.
@@ -505,6 +524,11 @@ no figure for it. F82 measured it for a root: about
 | `slices_of_one_device_share_its_failure` | A device of two slices under a `replicas: 2` pool with `failure_domain: device` and two devices never holds both copies of a stripe, and a device marked down takes both slices down | M14 |
 | `rotational_pool_of_one_loss_is_refused` | A pool of `hdd` devices with a redundancy of 2+1 or two copies is refused at bootstrap unless its configuration accepts the exposure, and then starts named in a warning ([X12](recovery-scrub-rates.md#8-the-arithmetic)). ✅ Runnable since [F91](../features/rotational-devices.md), for a pool that says `media: rotational` | M19 |
 | `consumers_share_a_pool_and_nothing_else` | Two buckets bound to one pool, with an object id forced equal in both, write the same stripe index; neither reads, rebuilds or reclaims a chunk of the other | M15 |
+
+A pool's write policy and the bindings of volume sets and file trees are the filesystem plan's, not a
+gate of this one's, so their tests are on [F198's page](../features/pool-write-policy.md#tests):
+`a_volume_set_binds_only_an_attached_pool`, `a_pools_write_policy_never_changes` and
+`an_attached_pool_refuses_erasure_coding_by_name`, each in `shoal/tests/objects.rs`.
 
 ## Related
 

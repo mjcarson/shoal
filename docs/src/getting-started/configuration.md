@@ -133,6 +133,8 @@ storage:
           path: "/mnt/fast"
   pools: {}                          # storage pools, by name; see `#### pools and buckets` below
   buckets: {}                        # which pool each bucket stores its objects in
+  volumes: {}                        # which attached pool each volume set stores in (F198; none declared before M30)
+  trees: {}                          # which attached pool each file tree stores in (F198; none declared before M36)
   devices:                           # this node's pool devices (F85); see `#### devices` below
     - {path: /mnt/nvme1/shoal, class: ssd}
 cluster:                             # absent: a standalone node. see `### cluster` below
@@ -685,9 +687,25 @@ storage:
       class: hdd
       media: rotational                # default solid_state; a pool of disks (F91)
       redundancy: {replicas: 3}        # a rotational pool survives two losses unless accept_rebuild_exposure: true
+    blocks:
+      class: ssd
+      writes: attached                 # default committed; one attached writer's lane, for volume sets and file trees (F198)
+      redundancy: {replicas: 3}        # an attached pool keeps copies on solid state: no erasure, no media: rotational
   buckets:
-    Posters: {pool: fast}
+    Posters: {pool: fast}              # a bucket binds only a committed pool
+  volumes:
+    VmDisks: {pool: blocks}            # a volume set only an attached one; refused as undeclared until M30
 ```
+
+A pool's `writes` says which protocol its stripes are written by
+([F198](../features/pool-write-policy.md)): `committed`, the default, as a bucket's objects are, or
+`attached`, one attached writer's lane, as a volume set's and a file tree's will be. It is committed
+with the pool and never changes: a cluster refuses an extension that changes it, and a standalone
+node, which records each pool's writes in its storage marker, refuses a start. A bucket binds only a
+committed pool and a volume set (`volumes`) or a file tree (`trees`) only an attached one, a name
+binds under one kind alone, and an attached pool is refused erasure coding and `media: rotational`,
+each by name. No schema declares a volume set or a file tree until M30 and M36, so every `volumes`
+and `trees` binding is refused until then.
 
 `inline` decides where a pool's small objects live. At or under it an object is a row of its
 bucket's entry table: held in memory on every node that keeps a copy, and logged and archived on

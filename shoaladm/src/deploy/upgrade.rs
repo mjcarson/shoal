@@ -469,6 +469,9 @@ impl Deployment {
         let pools = shoal::shared::pools::PoolsConf {
             pools: self.inventory.pools.clone(),
             buckets: self.inventory.buckets.clone(),
+            // no inventory binds a volume set or a file tree until M30 and M36 (F198)
+            volumes: std::collections::BTreeMap::new(),
+            trees: std::collections::BTreeMap::new(),
         };
         // asked again while the control group elects, as it may once the leader's node restarts
         // (item 337); a later try reads the version again, which the election may have moved

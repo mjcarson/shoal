@@ -1396,10 +1396,16 @@ impl Draft {
             tables: Vec::new(),
             generated: Vec::new(),
             buckets: declared,
+            // no schema declares a volume set or a file tree until M30 and M36 (F198)
+            volume_sets: Vec::new(),
+            trees: Vec::new(),
         };
         let objects = PoolsConf {
             pools: inventory.pools.clone(),
             buckets: inventory.buckets.clone(),
+            // and no inventory binds one
+            volumes: std::collections::BTreeMap::new(),
+            trees: std::collections::BTreeMap::new(),
         };
         if let Err(error) = objects.check(&served) {
             // a pool's own facts are on the pools field, everything about a binding on the

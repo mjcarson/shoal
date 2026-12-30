@@ -92,6 +92,15 @@ pub struct Served<'a> {
     pub generated: Vec<(&'a str, &'a str)>,
     /// Every bucket, which a bucket grant can name
     pub buckets: Vec<&'a str>,
+    /// Every volume set, which a deployment binds to an attached pool
+    ///
+    /// Empty until a schema can declare one (M30); a binding of one is refused as undeclared until
+    /// then ([F198](../../../docs/src/features/pool-write-policy.md)).
+    pub volume_sets: Vec<&'a str>,
+    /// Every file tree, which a deployment binds to an attached pool
+    ///
+    /// Empty until a schema can declare one (M36), as `volume_sets` is.
+    pub trees: Vec<&'a str>,
 }
 
 impl<'a> Served<'a> {
@@ -106,6 +115,22 @@ impl<'a> Served<'a> {
             tables: tables.to_vec(),
             generated: Vec::new(),
             buckets: Vec::new(),
+            volume_sets: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
+    /// The consumers of one kind the schema declares
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub fn of(&self, kind: crate::shared::pools::ConsumerKind) -> &[&'a str] {
+        match kind {
+            crate::shared::pools::ConsumerKind::Bucket => &self.buckets,
+            crate::shared::pools::ConsumerKind::VolumeSet => &self.volume_sets,
+            crate::shared::pools::ConsumerKind::FileTree => &self.trees,
         }
     }
 }
@@ -1574,6 +1599,8 @@ mod tests {
                 ("PostersStripeMeta", "Posters"),
             ],
             buckets: vec!["Posters"],
+            volume_sets: Vec::new(),
+            trees: Vec::new(),
         };
         // a table, a bucket and every bucket are each what a grant may name
         let mut grants = Grants::default();

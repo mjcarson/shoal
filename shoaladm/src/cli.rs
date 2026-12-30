@@ -474,6 +474,9 @@ where
         let objects = shoal::shared::pools::PoolsConf {
             pools: deployment.inventory.pools.clone(),
             buckets: deployment.inventory.buckets.clone(),
+            // no inventory binds a volume set or a file tree until M30 and M36 (F198)
+            volumes: std::collections::BTreeMap::new(),
+            trees: std::collections::BTreeMap::new(),
         };
         objects
             .check(&<S as QuerySupport>::served())

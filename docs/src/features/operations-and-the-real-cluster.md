@@ -106,7 +106,7 @@ name unless, in order:
    declares (`PoolsConf::check`).
 
 Applied, the new tables enter the placement's table list, which is what places their groups, and
-each new bucket is bound with a consumer id minted past every committed one. A new binding records
+each new bucket is bound with a consumer id minted past every committed one (since [F198](pool-write-policy.md) each new consumer of any kind, and a pool whose `writes` alone differ is refused by a message of its own, since a pool's writes never change). A new binding records
 `since`, its pool's generation then, and a stripe of it places at `max(pin, since)`, so its groups do
 not place at a pin older than the bucket. `fit_pools` keys its fit on the committed policy as well
 as the generation, so a pool the extension adds is fitted at once. A node refuses a query of a table

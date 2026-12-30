@@ -155,7 +155,9 @@ schema change later:
 
 ~~Not designed, and not part of the object storage plan beyond what it reserves.~~ **Planned on
 2026-10-26** in Future Work as [Block volumes](../future-work/volumes/overview.md) and
-[A network filesystem](../future-work/filesystem/overview.md); nothing of either is built. A file system
+[A network filesystem](../future-work/filesystem/overview.md); ~~nothing of either is built~~ nothing of either is built but
+their shared prerequisite, a pool's write policy and bindings beyond buckets ([F198](../features/pool-write-policy.md),
+2026-12-30). A file system
 in the manner of CephFS and block volumes in the manner of RBD are expected after buckets, and
 **on the same storage pools**: one `ShoalStoragePool` is to serve a bucket, a file system and a
 block volume at once, ~~as one RADOS pool can serve RGW, CephFS and RBD~~ which a RADOS pool does not:
@@ -171,7 +173,9 @@ What the plan reserves for them, so that neither needs a second storage layer:
 
 - **A consumer, not a bucket, is what a pool serves.** A binding points a consumer at a pool
   and mints it a consumer id that is never reused
-  ([S4](../object-storage/pools-and-devices.md#pools-and-bindings-are-policy)).
+  ([S4](../object-storage/pools-and-devices.md#pools-and-bindings-are-policy)). ✅ Since
+  [F198](../features/pool-write-policy.md) a binding says its kind, a bucket, a volume set or a file
+  tree, and a pool its `writes`, which each kind's binding must match.
 - **The consumer id is in every stripe's key and every chunk's identity**, so placement
   groups, the files on a slice, scrub and recovery never meet two consumers' stripes under one
   name, and never ask what kind of consumer they serve.
@@ -199,6 +203,26 @@ each:
   ([W16](../future-work/volumes/volumes-and-rows.md#geometry)).
 - **Reclamation gains a second question**, whether a writer may have writes in flight on a stripe, which a
   volume answers from its tract bitmap ([W20](../future-work/volumes/placement-under-a-writer.md#reclamation)).
+
+#### What F198 left for later
+
+[F198](../features/pool-write-policy.md) fixed a pool's write policy and a binding's kind before the
+first attached pool exists. It left, each with its reason:
+
+- **A schema that declares a volume set or a file tree** (reef's `m30-declaration` and
+  `m36-declaration`): `Served::volume_sets` and `Served::trees` stay empty from
+  `QuerySupport::served()` and the control state's `served_of` until `Volumes<M>` and `FileTree<M>`
+  exist, so every `storage.volumes` and `storage.trees` binding is refused until then.
+- **shoaladm's inventories' `volumes` and `trees`**, filled empty in `cli.rs`, the wizard and
+  `deploy/upgrade.rs`, for the same reason.
+- **The drivers' dispatch on a pool's writes** (`m32-dispatch`): placement, scrub, reclamation,
+  moves, recovery and the groups still walk every binding of `ObjectPolicy::bindings` alike, which
+  holds while no volume set can be bound.
+- **An attached pool's default geometry** ([Q47](../future-work/volumes/contract.md#questions-to-answer),
+  after X25): an attached pool cuts by buckets' defaults until it is decided.
+- **A standalone node upgraded and its pool made attached in one restart** takes the pool as new: a
+  marker before F198 recorded no writes. Closing it would need the stripes on the node's devices read
+  at the start, and no attached pool can be bound to make it matter before M30.
 
 ### Retiring `shoal-bench`
 

@@ -766,6 +766,18 @@ go through `shoal`.**
   stripe whose holders are past its row (`Label::ahead_of`) and whose row a second `Quorum` read
   leaves unchanged is refused `Behind` by name and kept for `ResolveStripe`. **A group's checkpoint
   moves for every segment it is done with**, its table merged anything there or not (item 258). Wire 15
+- Since [F198](docs/src/features/pool-write-policy.md) **a pool has a write policy and a binding a kind**:
+  `PoolSpec::writes` (`PoolWrites`, `committed` unless set, or `attached`) and `Binding::kind` (`ConsumerKind`,
+  a bucket, a volume set or a file tree), each left unwritten at its default so every policy before reads committed
+  and every binding a bucket, byte for byte. `storage.volumes` and `storage.trees` bind beside `storage.buckets`.
+  **A pool's writes never change**: `apply_extend_schema` refuses an extension that changes them, by name, and a
+  standalone node records them in its marker (`StorageMeta::pool_writes`) and refuses a start that changes them.
+  **A binding's kind decides its pool's writes**, a bucket committed and the other two attached (`PoolsConf::check`,
+  ahead of the schema's check), and an attached pool is replicated and solid state. **Every kind's names are one
+  namespace and its consumer ids one space**, minted in name order (`ObjectPolicy::bind`), so a bucket-only
+  policy keeps the ids it always had; a minted name never changes kind (`StorageMeta::consumer_kinds`). `pool_of`
+  answers buckets alone; no driver dispatches on `writes` yet (reef's `m32-dispatch`). No wire: an attached pool
+  is refused by an older build's `deny_unknown_fields`
 - Since [F96](docs/src/features/chunk-file-classes.md) a stripe chunk's file is the **class** of
   units it holds (`class_units`: the fewest, a power of two, capped at the chunk's), and nothing is
   written ahead: a whole chunk takes a file of its class a removed chunk gave back, or makes one as
