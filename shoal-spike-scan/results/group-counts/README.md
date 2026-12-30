@@ -15,8 +15,8 @@ ScanSupport (2026-12-30).
 
 | Pair | A | B | Timing |
 | --- | --- | --- | --- |
-| F191 | `2dabdb1d` | `f0f6f190` | `what_an_aggregate_costs_beside_a_scan_of_rows` (`scan_aggregates.rs`), 200,000 sales and 100,000 readings |
-| F194 | `d416b23d` | `2a21af9d` | `what_a_count_by_group_costs` (`scan_groups.rs`), 200,000 visits and 100,000 events, the same patch on both sides (`harness.patch` beside the runs) |
+| F191 | `2dabdb1d` | `f0f6f190` | [`what_an_aggregate_costs_beside_a_scan_of_rows`](code:shoal/tests/scan_aggregates.rs::what_an_aggregate_costs_beside_a_scan_of_rows) (`scan_aggregates.rs`), 200,000 sales and 100,000 readings |
+| F194 | `d416b23d` | `2a21af9d` | [`what_a_count_by_group_costs`](code:shoal/tests/scan_groups.rs::what_a_count_by_group_costs) (`scan_groups.rs`), 200,000 visits and 100,000 events, the same patch on both sides (`harness.patch` beside the runs) |
 
 - **The rounds.** Six a side in the order A B B A A B B A A B B A, the data directory wiped before each, a round's figure the median of three runs. Each pair was then
   run again whole, B first.
