@@ -1245,7 +1245,7 @@ went.
 
 **The last open nodes followed on 2026-12-30**, with the user, so the filesystem's work can start: item 549's cost
 beside a rebuild (`i549-rest`), items 551 and 552, and O256, renumbered O259 since the filesystem plan held O256
-already, the scans plan's O256 left for the user to remove. A plan note that linked `i549-rest` went to the project.
+already, the scans plan's O256 removed by the user the same day. A plan note that linked `i549-rest` went to the project.
 Nothing is left open in this plan.
 
 ## The work beside the gates
