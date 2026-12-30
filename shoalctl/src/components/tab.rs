@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 use shoal::client::scans::{PageFacts, Scan, ScanBuilder};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
@@ -21,7 +22,8 @@ use shoal::shared::levels::LatencyLevel;
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::{ShqlShow, ShqlTotal};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, ShowBy, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -46,6 +48,7 @@ use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::notices::{Finished, Outcome};
 use crate::resume::KeptTab;
+use crate::reads::{read_show, read_total};
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
@@ -81,6 +84,7 @@ mod query_bar;
 mod round;
 mod route;
 mod running;
+mod running_view;
 mod save_prompt;
 mod saved_list;
 mod schema_hint;
@@ -129,6 +133,7 @@ pub use session_list::{SessionKeys, SessionList};
 pub use statement::{Statement, WATCH_ROWS};
 pub use watching::Watch;
 use watching::{Changes, Out};
+pub use running_view::{RunningKeys, RunningView, Target};
 pub use stats_view::StatsView;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use theme_list::{ThemeKeys, ThemeList};
@@ -171,13 +176,16 @@ pub enum TabKind {
     Log,
     /// The cluster's figures over time, as `shoaladm stats` draws them, with no query box
     Stats,
+    /// What the cluster is running, each stopped from here, with no query box
+    /// ([F192](../../../docs/src/features/running-operations.md))
+    Running,
 }
 
 impl TabKind {
     /// Whether a tab of this kind has a query box
     #[must_use]
     pub fn has_query_box(self) -> bool {
-        !matches!(self, TabKind::Log | TabKind::Stats)
+        !matches!(self, TabKind::Log | TabKind::Stats | TabKind::Running)
     }
 }
 
@@ -441,13 +449,24 @@ impl<S: QuerySupport> Pager<S> {
     /// * `rows` - The page's rows, or why the scan was refused
     /// * `done` - Whether the scan has ended
     async fn send(&mut self, rows: Result<Vec<Vec<String>>, Errors>, done: bool) -> bool {
+        self.send_said(rows, done, None).await
+    }
+
+    /// Send what [`Pager::send`] does, and what the rows do not say of themselves
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The page's rows, or why the read was refused
+    /// * `done` - Whether it has ended
+    /// * `caution` - What there is to say, if there is anything
+    async fn send_said(&mut self, rows: Result<Vec<Vec<String>>, Errors>, done: bool, caution: Option<String>) -> bool {
         let rows = rows.map_err(|error| {
             self.read.refused = Some(progress::named(&error));
             format!("{error:?}")
         });
         let (tab_id, alive, read) = (self.tab_id, self.view.alive.clone(), std::mem::take(&mut self.read));
         self.posted = Instant::now();
-        self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done }).await.is_ok()
+        self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done, caution }).await.is_ok()
     }
 
     /// Show an aggregate's total in place of the one before it, false once nobody takes it
@@ -687,7 +706,7 @@ where
 {
     let mut total = running.no_groups()?;
     // a statement with no field to group by is one row, of no group
-    let by = aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some());
+    let by = aggregate.group.as_ref().is_some_and(|ask| !ask.by.is_empty());
     let shown = |total: &Groups, most: Option<usize>| {
         let groups = by.then_some(total.len() as u64);
         (aggregate.rows_keyed(total, most, written_key), groups, total.rows())
@@ -757,6 +776,55 @@ where
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
+}
+
+/// Ask for a tab's total of the rows a `SELECT` would find, which comes whole
+/// ([F195](../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends it to the tab
+/// * `total` - The statement, as SHQL bound it
+async fn run_partition_total<S>(mut pager: Pager<S>, total: ShqlTotal<S::QueryKinds>)
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::QueryKinds: Send,
+    <S::ResponseKinds as Archive>::Archived:
+        Send + rkyv::Deserialize<S::ResponseKinds, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let session = pager.session.clone();
+    match read_total(&session, total).await {
+        Ok((row, rows)) => pager.total(vec![row], None, rows, true).await,
+        Err(error) => pager.send(Err(error), true).await,
+    };
+}
+
+/// Ask every member for a table's largest or busiest partitions, for a tab
+/// ([F193](../../../docs/src/features/hot-partitions.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends them to the tab
+/// * `show` - The statement, as SHQL bound it
+async fn run_show<S>(mut pager: Pager<S>, show: ShqlShow)
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let session = pager.session.clone();
+    // they come whole, so the one page ends it
+    match read_show(&session, &show).await {
+        Ok((rows, caution)) => pager.send_said(Ok(rows), true, caution).await,
+        Err(error) => pager.send(Err(error), true).await,
+    };
 }
 
 /// How long a listing being browsed gathers objects for between two posts of them to its tree
@@ -999,6 +1067,29 @@ fn shown_row<S: QuerySupport>(grid: &Grid, number: u64, table: &str, columns: &[
         .filter(|info| info.has_role(ColumnRole::Filter))
         .filter_map(|info| Some((info.name, grid.shown(number, info.name)?)));
     EditedRow::read(number, table, key.into_iter().map(judged), filters.map(judged))
+}
+
+/// Read the fields of a row that neither name it nor are filters out of a grid, for its delete to be held to
+///
+/// One that is not shown, or whose value cannot be read back, is left out, which the delete's preview says.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `row` - The row, as it was read
+/// * `columns` - Its table's fields
+fn other_fields<S: QuerySupport>(grid: &Grid, row: &EditedRow, columns: &[ColumnInfo]) -> Vec<WriteField> {
+    columns
+        .iter()
+        // the key and the filter fields are named already
+        .filter(|info| row.key.iter().chain(&row.condition).all(|field| field.name != info.name))
+        .filter_map(|info| {
+            let value = read_debug(grid.shown(row.number, info.name)?)?;
+            // a value its type does not take was read as something it is not
+            let holds = S::table_field_validator(&row.table, info.name).is_none_or(|judge| judge(&value).is_ok());
+            holds.then(|| WriteField::new(info.name, value))
+        })
+        .collect()
 }
 
 /// Open the cell under a grid's cursor
@@ -1266,6 +1357,8 @@ pub struct Tab<S: QuerySupport> {
     pub log: Option<LogView>,
     /// The cluster's figures, on a stats tab
     pub stats: Option<StatsView>,
+    /// What the cluster is running, on a running tab
+    pub operations: Option<RunningView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
     /// The display label for this tab
@@ -1585,6 +1678,45 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_list(&mut self, list: &shoal::shared::queries::ShqlList) {
         self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name), list.limit);
         self.scan.progress = Progress::of_every_tablet();
+    }
+
+    /// Start waiting for the total of the rows a `SELECT` would find
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The statement, as SHQL bound it
+    pub fn open_total(&mut self, total: &ShqlTotal<S::QueryKinds>) {
+        self.open(Grid::of_aggregate(&total.aggregate.headings), format!("totalling rows of {}...", total.table_name), None);
+        self.scan.totals = true;
+    }
+
+    /// Start waiting for a table's largest or busiest partitions, saying how long a count of its queries takes
+    ///
+    /// # Arguments
+    ///
+    /// * `show` - The statement, as SHQL bound it
+    pub fn open_show(&mut self, show: &ShqlShow) {
+        let waiting = match show.by {
+            ShowBy::Largest => format!("sizing the partitions of {}...", show.table_name),
+            ShowBy::Busiest { window } => format!("counting the queries of {} for {window:?}...", show.table_name),
+        };
+        self.open(Grid::of_show::<S>(show), waiting, Some(show.limit.into()));
+    }
+
+    /// Say what the rows of a read do not say of themselves, for as long as they are shown
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The read's flag, whose rows are shown unless something was being done to those before
+    /// * `caution` - What there is to say, if there is anything
+    pub(crate) fn caution(&mut self, alive: &Arc<std::sync::atomic::AtomicBool>, caution: Option<String>) {
+        if caution.is_some()
+            && self.runs(alive)
+            && let Some(grid) = &mut self.grid
+        {
+            grid.caution = caution;
+        }
     }
 
     /// Start browsing a bucket as a tree of its objects' paths
@@ -3220,8 +3352,13 @@ impl<S: QuerySupport> Tab<S> {
         }
         let rows = grid.numbers(selection.rows).filter(|number| !grid.deletes.deleted(*number));
         let deletes: Vec<_> = rows
-            .map(|number| shown_row::<S>(grid, number, table, &columns).map(|row| (row.clone(), row.delete())))
-            .collect::<Result<_, _>>()?;
+            .map(|number| {
+                let row = shown_row::<S>(grid, number, table, &columns)?;
+                // a delete takes every field with it, so it is held to each that is shown
+                let delete = row.delete(other_fields::<S>(grid, &row, &columns));
+                Ok((row, delete))
+            })
+            .collect::<Result<_, String>>()?;
         if deletes.is_empty() {
             return Err("every row selected was deleted already".to_owned());
         }
@@ -3355,6 +3492,7 @@ where
             cluster: ClusterState::default(),
             log: None,
             stats: None,
+            operations: None,
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
@@ -3888,7 +4026,7 @@ where
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
             }
             // rows and totals are read as they are looked at
-            read @ (Statement::List(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_)) => {
+            read @ (Statement::List(_) | Statement::Show(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_) | Statement::Total(_)) => {
                 let query = self.query.clone();
                 self.run_read(read, &query, session, app_tx);
                 self.begin_run(&query);
@@ -3934,6 +4072,8 @@ where
             // a SCAN is shown a page at a time
             Statement::Scan(scan) => self.open_scan(scan),
             Statement::List(list) => self.open_list(list),
+            Statement::Show(show) => self.open_show(show),
+            Statement::Total(total) => self.open_total(total),
             // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
             Statement::Ordered(ordered) => self.open_ordered(ordered),
             Statement::Get(get) => {
@@ -3974,8 +4114,10 @@ where
         let lost = self.lost_pages(view, app_tx);
         Some(match statement {
             Statement::List(list) => tasks::spawn(run_list::<S>(pager, list), lost),
+            Statement::Show(show) => tasks::spawn(run_show::<S>(pager, show), lost),
             Statement::Ordered(_) => tasks::spawn(run_ordered::<S>(pager, query.to_owned()), lost),
             Statement::Scan(scan) => tasks::spawn(run_scan::<S>(pager, scan), lost),
+            Statement::Total(total) => tasks::spawn(run_partition_total::<S>(pager, total), lost),
             // run it off the loop, which draws and takes keys meanwhile
             Statement::Get(get) => {
                 let table = S::query_table_name(&get).to_string();
@@ -4056,6 +4198,14 @@ where
             Statement::List(list) => {
                 (view.limit, view.progress) = (list.limit, Progress::of_every_tablet());
                 Some(Grid::of_listing())
+            }
+            Statement::Show(show) => {
+                view.limit = Some(show.limit.into());
+                Some(Grid::of_show::<S>(show))
+            }
+            Statement::Total(total) => {
+                view.totals = true;
+                Some(Grid::of_aggregate(&total.aggregate.headings))
             }
             Statement::Ordered(ordered) => {
                 view.limit = ordered.limit;
@@ -4727,6 +4877,7 @@ where
                         rows: Err(said),
                         read: ScanRead { refused: Some("shoalctl failed".to_owned()), ..ScanRead::default() },
                         done: true,
+                        caution: None,
                     })
                     .await;
             })
@@ -5338,6 +5489,26 @@ where
         Some(id)
     }
 
+    /// Go to the running tab, opening it if there is none, and return its id if it was opened
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Makes what it shows
+    pub fn show_running(&mut self, view: impl FnOnce() -> RunningView) -> Option<Uuid> {
+        // one is enough, since each would ask every member the same again
+        if let Some(open) = self.tabs.iter().position(|tab| tab.kind == TabKind::Running) {
+            self.active = open;
+            return None;
+        }
+        let mut tab = Tab::new("Running");
+        tab.kind = TabKind::Running;
+        tab.operations = Some(view());
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        Some(id)
+    }
+
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // the last may be closed already, while an upload cleans up before the UI exits
@@ -5454,6 +5625,10 @@ where
                 }
             }
             Action::DetailDown | Action::DetailUp => self.jump(|grid| grid.scroll_half(action == Action::DetailDown)),
+            // go to the nearest row that differs from the result compared with
+            Action::NextDifference | Action::PreviousDifference => {
+                self.jump(|grid| grid.go_to_difference(action == Action::NextDifference));
+            }
             // drop the selection, and with none to drop go back to the cells
             Action::ClearSelection => {
                 if let Some(tab) = self.get_active_mut()
@@ -5613,6 +5788,11 @@ where
         // the figures' help page scrolls, and their charts are moved over
         if let Some(stats) = &mut tab.stats {
             stats.scroll(dy);
+            return;
+        }
+        // and the cursor over what is running
+        if let Some(operations) = &mut tab.operations {
+            operations.scroll(isize::from(dy));
             return;
         }
         // a log's window moves over its lines, and right as far as the widest of those it shows

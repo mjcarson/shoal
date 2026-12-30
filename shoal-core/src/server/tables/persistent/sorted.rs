@@ -38,10 +38,11 @@ use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
     FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, StepCopy, StepSerializer, WalkBounds, WalkFolding, WalkPart,
 };
+use crate::server::tables::sizes::{self, ResidentKey, ResidentSize};
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
     adjust_memory_usage, apply_failure, corrupt_archive, eviction_totals, settle_resident_read,
-    ParkKey, PartitionLoad, PendingGets,
+    ParkKey, PartitionLoad, PendingGets, PendingTotal,
 };
 use crate::server::tables::persistent::order;
 use crate::server::tables::persistent::{
@@ -56,12 +57,12 @@ use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::KeyEncodings;
 use crate::server::shard::inbox::{LoadLevel, QueueLevel};
 use crate::shared::queries::{
-    SortSelect, SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
+    SortSelect, SortedAggregate, SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
 };
 use crate::shared::queries::{SortedUpdate, UnsortedGet};
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{
-    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, TableNameSupport,
+    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, TableNameSupport, TableRowFormat,
 };
 use crate::storage::{
     link_released, FullArchiveMap, IntentReadSupport, LoaderMsg, Loaders, LogFault,
@@ -160,7 +161,7 @@ fn query_key<T: ShoalSortedTable>(query: &SortedQuery<T>) -> u64 {
         SortedQuery::Update(update) => update.partition_key,
         SortedQuery::Conditional(conditional) => conditional.partition_key(),
         // a read names several, and proposes no intent to key
-        SortedQuery::Get(_) | SortedQuery::Exists(_) => 0,
+        SortedQuery::Get(_) | SortedQuery::Exists(_) | SortedQuery::Aggregate(_) => 0,
     }
 }
 
@@ -622,6 +623,9 @@ where
     /// same way as the parked gets, for the same reason
     /// ([Resolved #123](../../../../docs/src/appendix/resolved/parked-get-key.md)).
     pending_exists: HashMap<ParkKey, ParkedExists<R::FilterSet>>,
+    /// What each total waiting on a read has come to so far
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    pending_totals: HashMap<ParkKey, PendingTotal>,
     /// The responses for queries that have been flushed to disk
     flushed: Vec<(Uuid, Uuid, u64, Span, StageStamps, Response<R>)>,
     /// The channel to send loader jobs on
@@ -1367,6 +1371,7 @@ where
             pending: PendingResponse::<R>::with_capacity(100),
             pending_data: PendingGets::with_capacity(500),
             pending_exists: HashMap::with_capacity(500),
+            pending_totals: HashMap::new(),
             flushed: Vec::with_capacity(1000),
             loader_tx: loader_tx.clone(),
             blocked: ParkedQueries::with_capacity(1000),
@@ -2193,7 +2198,8 @@ where
         // two distributions landed rather than anything about either one
         meta.stamps.set_op(match &query {
             SortedQuery::Insert { .. } => StageOp::Insert,
-            SortedQuery::Get(_) => StageOp::Get,
+            // a total reads what a get does, and is profiled with them (F195)
+            SortedQuery::Get(_) | SortedQuery::Aggregate(_) => StageOp::Get,
             SortedQuery::Delete { .. } => StageOp::Delete,
             SortedQuery::Update(_) => StageOp::Update,
             SortedQuery::Exists(_) => StageOp::Exists,
@@ -2247,6 +2253,9 @@ where
             SortedQuery::Update(update) => open(self.update(meta, update).await),
             // check if data exists in this partition
             SortedQuery::Exists(exists) => open(self.exists(meta, &exists).await),
+            // fold this partition's rows into a total, which answers with why a read it waited on failed
+            // itself, since other partitions of it may still be being read
+            SortedQuery::Aggregate(total) => open(self.aggregate(meta, &total, failed.clone()).await),
             // write a row only if the row stored under its keys is as expected
             SortedQuery::Conditional(conditional) => {
                 open(self.conditional(meta, conditional).await)
@@ -2881,6 +2890,96 @@ where
         Some((meta.client, meta.id, meta.stamps, response))
     }
 
+    /// Fold the rows a get would answer with into a total, and answer with that alone
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// A partition that might still have rows on disk is read before it is folded, as a get's is.
+    ///
+    /// # Arguments
+    ///
+    /// * `meta` - The metadata about this query
+    /// * `total` - The get whose rows are folded, and what is asked of them
+    /// * `failed` - Why the read this query was parked on gave up, if it did
+    #[instrument(name = "PersistentTable::aggregate", skip_all)]
+    async fn aggregate<P>(
+        &mut self,
+        meta: QueryMetadata,
+        total: &SortedAggregate<R>,
+        failed: Option<ResponseError>,
+    ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+        // pick this total up where its last execution left it, or start it fresh
+        let key = ParkKey::of(&meta);
+        let parked = self.pending_totals.remove(&key);
+        // one that parked on an earlier execution is never shed, since part of it is held
+        let fresh = parked.is_none();
+        let mut pending = match parked {
+            Some(pending) => pending,
+            None => match PendingTotal::start::<R>(&total.terms) {
+                Ok(pending) => pending,
+                Err(error) => return refuse(meta, error),
+            },
+        };
+        // a partition that could not be read fails the total, once the rest of it has been read
+        if let Some(error) = failed {
+            pending.fail(error);
+        }
+        let get = &total.get;
+        // the archived forms of its keys, built the first time a partition of it is read in place
+        let mut seek = None;
+        // its filter held for lookup once for every row it reads, if it may read more than one (O207)
+        let set = filter_set_for::<R>(get.filters.as_deref(), reads_past_one(&get.partition_keys, &get.sort_select));
+        // fold each of the partitions this execution was handed
+        for partition_key in &get.partition_keys {
+            pending.arrived(*partition_key);
+            // work out whether we hold this partition and whether it might have rows on disk
+            let (resident, check_disk) = match self.partitions.get(partition_key) {
+                // a loaded partition may still have rows in an archive we have not read yet
+                Some(MaybeLoaded::Loaded { partition, .. }) => (true, partition.check_disk),
+                // an accessible partition is already the copy from disk
+                Some(MaybeLoaded::Accessible(_)) => (true, false),
+                // a partition we have never seen may still be on disk
+                None => (false, true),
+            };
+            // read this partition from disk if it might hold rows we do not have
+            if check_disk {
+                // the total of just this partition, which is what is replayed once it is read
+                let blocked = SortedQuery::Aggregate(Box::new(SortedAggregate {
+                    get: get.to_blocked(*partition_key),
+                    terms: total.terms.clone(),
+                }));
+                // it is only shed while no part of it is parked
+                let may_shed = fresh && !pending.is_waiting();
+                match self.block_on_load(*partition_key, &meta, blocked, may_shed).await {
+                    // its replay folds it
+                    Parking::Parked => {
+                        pending.wait_for(*partition_key);
+                        continue;
+                    }
+                    // nothing of this total is parked, so what it came to so far is dropped
+                    Parking::Shed => return self.shed_parked(meta),
+                    // the read could not be asked for, so this total answers with why
+                    Parking::Failed(error) => {
+                        pending.fail(error);
+                        continue;
+                    }
+                    Parking::Absent => (),
+                }
+            }
+            // a partition we have never seen and that is not on disk has no rows to fold
+            if resident {
+                if let Some(partition) = self.partitions.get(partition_key) {
+                    pending.fold(|total| partition.fold_by(get, &set, &mut seek, total));
+                }
+            }
+        }
+        // hold this total until every partition it named has been read
+        if pending.is_waiting() {
+            self.pending_totals.insert(key, pending);
+            return None;
+        }
+        pending.answer(meta)
+    }
+
     /// Delete a row from this table
     ///
     /// Deletes only succeed if the row exists. If the partition is loaded but
@@ -3482,7 +3581,7 @@ where
         }
         let (key, intent) = match (form, query) {
             // a read proposes nothing
-            (_, SortedQuery::Get(_) | SortedQuery::Exists(_)) => return Ok(None),
+            (_, SortedQuery::Get(_) | SortedQuery::Exists(_) | SortedQuery::Aggregate(_)) => return Ok(None),
             // a write names its key once every member reads a named intent (item 453)
             (IntentForm::Named(bound), query) => {
                 let named = match query {
@@ -3497,7 +3596,7 @@ where
                         conditional: conditional.clone(),
                         bound,
                     },
-                    SortedQuery::Get(_) | SortedQuery::Exists(_) => return Ok(None),
+                    SortedQuery::Get(_) | SortedQuery::Exists(_) | SortedQuery::Aggregate(_) => return Ok(None),
                 };
                 (query_key(query), SortedIntents::Named { named })
             }
@@ -5248,6 +5347,63 @@ where
         crate::server::tables::walk::TabletCounts {
             resident: self.partitions.tablet_map(tablet).map_or(0, |map| map.len()),
             archived: self.storage.archive_tablet_partitions(tablet),
+        }
+    }
+
+    /// What this table holds in memory of each partition of a tablet, and how it lies over the archives
+    /// ([F193](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// A step of the loop over one tablet's resident partitions, each sized from the count it keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn resident_sizes(&self, tablet: u16) -> HashMap<u64, ResidentSize> {
+        let held = self.partitions.tablet_map(tablet).into_iter().flatten();
+        held.map(|(id, entry)| {
+            let bytes = entry.size() as u64;
+            let size = match entry {
+                // rows written where the archives may hold more of the partition
+                MaybeLoaded::Loaded { partition, .. } if partition.check_disk => ResidentSize::Over(bytes),
+                // a whole one with nothing but tombstones left hides its archived copy
+                MaybeLoaded::Loaded { partition, .. } if !partition.has_live_row() => ResidentSize::Deleted,
+                _ => ResidentSize::Whole(bytes),
+            };
+            (*id, size)
+        })
+        .collect()
+    }
+
+    /// The key of a partition as this table's memory has it (F193)
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The partition
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row of it cannot be archived.
+    pub fn resident_key(&self, id: u64) -> Result<ResidentKey, ServerError>
+    where
+        <R as Archive>::Archived: TableRowFormat,
+    {
+        let Some(entry) = self.partitions.get(&id) else {
+            return Ok(ResidentKey::Archived);
+        };
+        match entry {
+            MaybeLoaded::Loaded { partition, .. } => match partition.live_row_values().next() {
+                Some(row) => sizes::key_of(row).map(ResidentKey::Named),
+                // nothing but deletes, over what the archives hold or in place of it
+                None if partition.check_disk => Ok(ResidentKey::Archived),
+                None => Ok(ResidentKey::Deleted),
+            },
+            // every row of a partition has its key, so the first piece's first does
+            MaybeLoaded::Accessible(read) => Ok(read
+                .pieces()
+                .iter()
+                .find_map(|piece| piece.archived().live_row_values().next())
+                .map_or(ResidentKey::Deleted, |row| ResidentKey::Named(row.values_of(&sizes::key_fields::<R>())))),
         }
     }
 

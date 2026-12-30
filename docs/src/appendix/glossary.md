@@ -712,9 +712,16 @@ the live rows its index slot keeps
 running count with no partition made for it
 ([O231](optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)).
 
-**Group** (of an aggregate) — The rows of a scan that have one value for the field its `GROUP BY` names, or none, with
+**Total** (of a partition) — What the rows a get names come to: how many, and up to sixteen sums, leasts and greatests, folded on the shards that
+hold them and answered with no row ([F195](../features/partition-totals.md)). Asked by `client.total` or SHQL's `SELECT COUNT(*) ... WHERE <key>`,
+behind wire 37.
+
+**Null test** — Whether a row has a value for an optional field, asked by a scan's `f IS NULL` or `f IS NOT NULL`, or by `is_null` and `is_not_null`
+([F196](../features/null-tests.md)). It is of any optional field, where a filter is of marked ones, and is carried after the scan's spec, behind wire 38.
+
+**Group** (of an aggregate) — The rows of a scan that have one value for each field its `GROUP BY` names, or none, with
 their count, their terms and their counted columns ([F191](../features/grouped-aggregates.md)). A page answers the groups
-it met, and the client folds those of one *key*, the value, into one. A **sketch** is the fixed 16 KiB a distinct count is
+it met, and the client folds those of one *key*, the value or run of values, into one. A **sketch** is the fixed 16 KiB a distinct count is
 estimated from, whose registers fold by their greatest.
 
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
@@ -1124,6 +1131,10 @@ scrub that finds a mismatch marks the tablet for the next start ([F165](../featu
 | Sorted | Supports ordered scans and range queries | Rows are stored ordered, but no read predicate uses the order |
 | Distributed | Multiple nodes | Multiple shards in one process on a standalone node; multiple nodes in a cluster, described by [Distributed Shoal](../distributed/overview.md), whose [vocabulary](../distributed/overview.md#vocabulary) fixes the words below for that part |
 | Slot | A shard number | The shard number a peer names in an address, claimed once into the marker's `shards` and never moved; every group identity is hashed from a node's slots, and `shoal-hosting.json` says which executor hosts each ([C1](../distributed/node-identity.md#the-address-of-a-shard), [F47](../features/local-rehome.md)) |
+| Running operation | Any query being served | What [F192](../features/running-operations.md) lists: a scan of any kind from its first page to its last, or a read split over several shards still owed a share. A query one shard serves is not one, and nor is a write |
+| Stop | A client's cancel | Ending a running operation from another client. Its own client is told `Stopped`, where a cancel is acknowledged `Cancelled` to the client that sent it |
+| Largest partition | The partition with the most rows | One of those whose copy takes the most bytes, as [F193](../features/hot-partitions.md)'s `SHOW LARGEST PARTITIONS OF` ranks them, in the archives and over them in memory |
+| Busiest partition | A hot tablet, and one hot since the node started | One of those the most queries named while `SHOW BUSIEST PARTITIONS OF` counted them. Nothing is counted before it is asked |
 | Executor | A thread | One shard thread pinned to one core, owning the `Shard-N` files; the count is `resources.cores`, and changing it is a rehome of the vanished executors' files onto the live ones before any shard starts ([C8](../distributed/rebalancing.md#slots-executors-and-the-rehome)) |
 | Activated wire | A protocol version | The wire version the control group committed as the boundary past which no member rolls back: `Activate { wire }` is refused until every member's running build reports it, and a hello or a start below it is refused ([C9](../distributed/operations.md#rolling-upgrade), [F48](../features/rolling-compatibility.md)) |
 | Node | A machine or process in a cluster | ~~Unbuilt.~~ One Shoal process with a `NodeId` and a storage directory ([C1](../distributed/node-identity.md)); since [F37](../features/node-identity-control-plane.md) every process has one, minted the first time its directory is claimed |

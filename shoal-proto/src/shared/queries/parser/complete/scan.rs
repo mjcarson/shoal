@@ -1,5 +1,7 @@
 //! Completion of a `SCAN` and a `LIST`: where the cursor is in one, and what may be typed there
 //!
+//! A `SELECT` of aggregates is walked here too, up to its table ([F195](../../../../../../docs/src/features/partition-totals.md)).
+//!
 //! This is to a scan what the write's walk is to a write. A scan's `WHERE` is a read's, so its operators, values and lists are walked by
 //! [`analyze`](super::analyze)'s own arms, and only what follows a whole condition is a scan's to say.
 
@@ -8,7 +10,9 @@ use super::{column_detail, columns_left, keyword_suggestion, Suggestion, Suggest
 use super::{is_keyword, is_literal, CompletionContext, Expecting, Token};
 use crate::shared::queries::parser::AggregateFunction;
 #[cfg(feature = "shql-complete")]
-use crate::shared::queries::parser::{ColumnInfo, ColumnRole};
+use crate::shared::groups::MAX_GROUP_FIELDS;
+#[cfg(feature = "shql-complete")]
+use crate::shared::queries::parser::{is_total, ColumnInfo, ColumnRole};
 #[cfg(feature = "shql-complete")]
 use crate::shared::traits::QuerySupport;
 
@@ -55,7 +59,7 @@ pub enum ExpectingScan {
         /// Whether it asks for aggregates rather than rows
         aggregated: bool,
     },
-    /// The name of a filter field
+    /// The name of a filter field, or of an optional one to test for a value
     FilterField,
     /// The field an `OR` joins another value of
     SameField,
@@ -64,10 +68,21 @@ pub enum ExpectingScan {
         /// Whether it asks for aggregates rather than rows
         aggregated: bool,
     },
+    /// The `NULL` or the `NOT NULL` after an `IS` ([F196](../../../../../../docs/src/features/null-tests.md))
+    Null,
+    /// The `NULL` after an `IS NOT`
+    NotNull,
+    /// What follows a null test: all that follows any condition but an `OR`, since it is its field's only one
+    NullEnd {
+        /// Whether it asks for aggregates rather than rows
+        aggregated: bool,
+    },
     /// The `BY` of a `GROUP BY`
     By,
-    /// The name of the field aggregates are grouped by
+    /// The name of a field aggregates are grouped by
     GroupField,
+    /// Another field to group by, or the end of the scan
+    GroupEnd,
     /// The name of a field a clause of an ordered scan gives a value
     OrderField {
         /// The clause
@@ -107,6 +122,11 @@ pub(super) struct ScanWalk {
     active: bool,
     /// Whether it asks for aggregates rather than rows
     aggregated: bool,
+    /// The aggregate the first word of a `SELECT` names, if a paren after it is one's
+    first: Option<AggregateFunction>,
+    /// Whether the tokens are of a `SELECT` of aggregates, which is a scan's up to its table and a read's from there
+    /// ([F195](../../../../../../docs/src/features/partition-totals.md))
+    total: bool,
 }
 
 impl ScanWalk {
@@ -134,13 +154,42 @@ impl ScanWalk {
             return Some(Expecting::Scan(next));
         }
         if !self.active {
-            return None;
+            return self.step_total(current, token);
         }
         match current {
             Expecting::Scan(expecting) => Some(self.step_scan(expecting, token, context)),
+            // a null test is a scan's alone, though it follows a field as a read's operators do
+            Expecting::Operator { .. } if matches!(token, Token::Ident(word) if is_keyword(word, "IS")) => {
+                Some(Expecting::Scan(ExpectingScan::Null))
+            }
             // a limit is the last clause either has
             Expecting::LimitCount => Some(Expecting::Nothing),
             // and a condition is a read's
+            _ => None,
+        }
+    }
+
+    /// Step past a token of a `SELECT` that only one of aggregates has, or answer `None` for any other
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - What the grammar expected before this token
+    /// * `token` - The token
+    fn step_total(&mut self, current: &Expecting, token: &Token) -> Option<Expecting> {
+        match (current, token) {
+            // a name is a projection's until a paren after it says it is an aggregate's
+            (Expecting::Star, Token::Ident(name)) => {
+                self.first = AggregateFunction::from_name(name);
+                None
+            }
+            (Expecting::From, Token::OpenParen) => {
+                let function = self.first?;
+                self.active = true;
+                self.total = true;
+                Some(Expecting::Scan(ExpectingScan::Argument { function }))
+            }
+            // it is of every row it keeps
+            (Expecting::Continuation, Token::Ident(word)) if self.total && is_keyword(word, "LIMIT") => Some(Expecting::Nothing),
             _ => None,
         }
     }
@@ -204,13 +253,27 @@ impl ScanWalk {
             (Scan::AggregateEnd, _) if is("FROM") => Scan::AggregateTable,
             (Scan::AggregateTable, Token::Ident(name)) => {
                 context.table = Some(name.clone());
+                // what follows the table is a read's
+                if self.total {
+                    self.active = false;
+                    return Expecting::Where;
+                }
                 self.aggregated = true;
                 Scan::TableEnd { aggregated: true }
             }
             // the filters of either, and what an aggregate's are grouped by
             (Scan::TableEnd { .. }, _) if is("WHERE") => Scan::FilterField,
-            (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
-            (Scan::By, _) if is("BY") => Scan::GroupField,
+            (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true } | Scan::NullEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
+            // which names fields of its own, whatever the filter named
+            (Scan::By, _) if is("BY") => {
+                context.named.clear();
+                Scan::GroupField
+            }
+            (Scan::GroupField, Token::Ident(field)) => {
+                context.named.push(field.clone());
+                Scan::GroupEnd
+            }
+            (Scan::GroupEnd, Token::Comma) => Scan::GroupField,
             (Scan::FilterField | Scan::SameField, Token::Ident(field)) => {
                 // an OR names the field before it again
                 if !context.named.contains(field) {
@@ -218,7 +281,9 @@ impl ScanWalk {
                 }
                 return Expecting::Operator { field: field.clone() };
             }
-            (Scan::FilterEnd { .. }, _) if is("AND") => Scan::FilterField,
+            (Scan::Null, _) if is("NOT") => Scan::NotNull,
+            (Scan::Null | Scan::NotNull, _) if is("NULL") => Scan::NullEnd { aggregated: self.aggregated },
+            (Scan::FilterEnd { .. } | Scan::NullEnd { .. }, _) if is("AND") => Scan::FilterField,
             (Scan::FilterEnd { .. }, _) if is("OR") => Scan::SameField,
             // the clauses of an ordered scan, each in its turn and each with fields of its own
             (Scan::TableEnd { aggregated: false }, _) if is("UNDER") => Self::start(OrderClause::Under, context),
@@ -238,6 +303,7 @@ impl ScanWalk {
             (
                 Scan::TableEnd { aggregated: false }
                 | Scan::FilterEnd { aggregated: false }
+                | Scan::NullEnd { aggregated: false }
                 | Scan::OrderEnd { .. }
                 | Scan::RowsEnd
                 | Scan::BucketEnd,
@@ -325,6 +391,23 @@ fn argument_fields<S: QuerySupport>(context: &CompletionContext, takes: impl Fn(
         .collect()
 }
 
+/// Each aggregate with the paren it opens, since it is a table's or a projection's name without it
+///
+/// # Arguments
+///
+/// * `word` - The word the user is in the middle of typing
+/// * `total` - Whether they are a `SELECT`'s, which estimates nothing
+#[cfg(feature = "shql-complete")]
+pub(super) fn functions(word: &str, total: bool) -> impl Iterator<Item = Suggestion> + '_ {
+    AggregateFunction::NAMED
+        .iter()
+        .filter(move |(_, function)| !(total && *function == AggregateFunction::ApproxCountDistinct))
+        .map(move |(name, _)| {
+            let suggestion = keyword_suggestion(&format!("{name}("), word);
+            Suggestion { detail: "aggregate".to_owned(), ..suggestion }
+        })
+}
+
 /// Build every candidate that could follow the cursor in a part only a `SCAN` or a `LIST` has
 ///
 /// # Arguments
@@ -343,19 +426,24 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
     // the fields of a clause it has yet to name
     let left = |wanted: &dyn Fn(&ColumnInfo) -> bool| columns_left(&columns, &context.named, wanted);
     let filtered = |column: &ColumnInfo| column.has_role(ColumnRole::Filter);
-    // each aggregate with the paren it opens, since it is a table's name without it
-    let functions = || {
-        Function::NAMED.iter().map(|(name, _)| {
-            let suggestion = keyword_suggestion(&format!("{name}("), &context.word);
-            Suggestion { detail: "aggregate".to_owned(), ..suggestion }
-        })
+    // a field that is no filter may still be tested for a value, if it can be without one (F196)
+    let tested = |column: &ColumnInfo| column.optional && !filtered(column);
+    let conditioned = || !left(&|column| filtered(column) || tested(column)).is_empty();
+    // and those left to group by, none once a page would have no room to name another
+    let grouping = || {
+        let of = context.table.as_deref().unwrap_or_default();
+        if context.named.len() < MAX_GROUP_FIELDS { left(&|column| is_key::<S>(of, column.name)) } else { Vec::new() }
     };
+    // a SELECT's aggregates are fewer, and its table binds them as a scan's would
+    let total = is_total(before);
+    let functions = || functions(&context.word, total);
     let table = |name: &str| Suggestion::new(name, SuggestionKind::Table, "table");
     match expecting {
         // a table is what most scans read, so those come first
         Scan::Source => S::served().tables.into_iter().map(table).chain(functions()).collect(),
         Scan::Aggregate => functions().collect(),
         Scan::OpenArgument { .. } => vec![sign("(", "start of its field")],
+        Scan::Argument { function: Function::Count } if total => vec![sign("*", "every row")],
         Scan::Argument { function: Function::Count } => {
             let mut arguments = vec![sign("*", "every row"), keyword("DISTINCT")];
             arguments.extend(argument_fields::<S>(context, |_, _| true));
@@ -372,7 +460,12 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
         // the tables the binder takes these aggregates of, or all of them where it is the aggregates that are wrong
         Scan::AggregateTable => {
             let tables = S::served().tables;
-            let fits = |name: &&str| S::parse_scan(&format!("{before}{name}")).is_ok();
+            // a SELECT's keys are not written yet, so its aggregates are asked of a scan
+            let asked = match total {
+                true => format!("SCAN{}", &before.trim_start()["SELECT".len()..]),
+                false => before.to_owned(),
+            };
+            let fits = |name: &&str| S::parse_scan(&format!("{asked}{name}")).is_ok();
             let fitting: Vec<&str> = tables.iter().copied().filter(fits).collect();
             let offered = if fitting.is_empty() { tables } else { fitting };
             offered.into_iter().map(table).collect()
@@ -388,13 +481,13 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
             clauses
         }
         // only what the binder would take, each named once
-        Scan::FilterField => left(&filtered).into_iter().map(field).collect(),
+        Scan::FilterField => left(&filtered).into_iter().chain(left(&tested)).map(field).collect(),
         Scan::SameField => {
             columns.iter().filter(|column| context.named.last().is_some_and(|named| named == column.name)).map(field).collect()
         }
         Scan::FilterEnd { aggregated } => {
             let mut next = Vec::new();
-            if !left(&filtered).is_empty() {
+            if conditioned() {
                 next.push(keyword("AND"));
             }
             next.push(keyword("OR"));
@@ -402,11 +495,21 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
             next.push(keyword(if *aggregated { "GROUP" } else { "LIMIT" }));
             next
         }
-        Scan::By => vec![keyword("BY")],
-        Scan::GroupField => {
-            let of = context.table.as_deref().unwrap_or_default();
-            columns.iter().filter(|column| is_key::<S>(of, column.name)).map(field).collect()
+        Scan::Null => vec![keyword("NULL"), keyword("NOT")],
+        Scan::NotNull => vec![keyword("NULL")],
+        Scan::NullEnd { aggregated } => {
+            let mut next = Vec::new();
+            if conditioned() {
+                next.push(keyword("AND"));
+            }
+            next.push(keyword(if *aggregated { "GROUP" } else { "LIMIT" }));
+            next
         }
+        Scan::By => vec![keyword("BY")],
+        Scan::GroupField => grouping().into_iter().map(field).collect(),
+        // nothing else follows a group, so nothing is offered once every field it can name is named
+        Scan::GroupEnd if grouping().is_empty() => Vec::new(),
+        Scan::GroupEnd => vec![sign(",", "another field")],
         Scan::OrderField { clause } => left(&|column| is_ordered_by(*clause, column)).into_iter().map(field).collect(),
         Scan::OrderEquals { .. } => vec![sign("=", "equals")],
         Scan::OrderValue { field, .. } => super::field_values::<S>(context, field),
@@ -434,7 +537,12 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
 #[cfg(feature = "shql-complete")]
 pub(super) fn may_end<S: QuerySupport>(expecting: &ExpectingScan, context: &CompletionContext) -> bool {
     match expecting {
-        ExpectingScan::TableEnd { .. } | ExpectingScan::FilterEnd { .. } | ExpectingScan::RowsEnd | ExpectingScan::BucketEnd => true,
+        ExpectingScan::TableEnd { .. }
+        | ExpectingScan::FilterEnd { .. }
+        | ExpectingScan::NullEnd { .. }
+        | ExpectingScan::GroupEnd
+        | ExpectingScan::RowsEnd
+        | ExpectingScan::BucketEnd => true,
         // a clause of an order is whole once each of its fields has a value
         ExpectingScan::OrderEnd { clause } => {
             let columns = context.table.as_ref().and_then(|table| S::table_columns(table)).unwrap_or_default();

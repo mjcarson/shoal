@@ -10,12 +10,14 @@
 [Cyan]│[DarkGray]s[] [Yellow BOLD]Sort[DarkGray] by the next column bucket[Cyan]│
 [Cyan]│[DarkGray]S[] [DarkGray]Reverse the [Yellow BOLD]sort[DarkGray] bucket[Cyan]│
 [Cyan]│[Yellow BOLD]space b[] [Yellow BOLD]S[]how [Yellow BOLD]or[] hide [Yellow BOLD]t[]he schema [DarkGray] normal[Cyan]│
+[Cyan]│[DarkGray]d[] [DarkGray]Stop the [Yellow BOLD]s[DarkGray]can [Yellow BOLD]or[DarkGray] read under [Yellow BOLD]t[DarkGray]he cursor, once previewed running[Cyan]│
 [Cyan]│[Yellow BOLD]esc[] Drop the [Yellow BOLD]s[]election, [Yellow BOLD]or[] go back [Yellow BOLD]t[]o the cells [DarkGray] grid[Cyan]│
 [Cyan]│[DarkGray][ / -[] [DarkGray]Chart a [Yellow BOLD]s[DarkGray]h[Yellow BOLD]or[DarkGray]ter [Yellow BOLD]t[DarkGray]ime stats[Cyan]│
 [Cyan]│[Yellow BOLD]f f[] [Yellow BOLD]S[]can f[Yellow BOLD]or[] [Yellow BOLD]t[]he rows with this value [DarkGray] grid[Cyan]│
 [Cyan]│[Yellow BOLD]E[] Export the row[Yellow BOLD]s[], [Yellow BOLD]or[] [Yellow BOLD]t[]he bucket's listing, to a file [DarkGray] grid[Cyan]│
 [Cyan]│[DarkGray]tab[] [DarkGray]Save to your own querie[Yellow BOLD]s[DarkGray], [Yellow BOLD]or[DarkGray] [Yellow BOLD]t[DarkGray]he project's save_query[Cyan]│
 [Cyan]│[DarkGray]E[] [DarkGray]Export the row[Yellow BOLD]s[DarkGray], [Yellow BOLD]or[DarkGray] [Yellow BOLD]t[DarkGray]he bucket's listing, to a file bucket[Cyan]│
+[Cyan]│[Yellow BOLD]space o[] Open what the cluster is running [DarkGray] normal[Cyan]│
 [Cyan]│[DarkGray]p[] [DarkGray]Freeze the figure[Yellow BOLD]s[DarkGray], [Yellow BOLD]or[DarkGray] let [Yellow BOLD]t[DarkGray]hem move stats[Cyan]│
 [Cyan]│[DarkGray]enter[] [Yellow BOLD]S[DarkGray]tart the exp[Yellow BOLD]ort[DarkGray] export[Cyan]│
 [Cyan]│[Yellow BOLD]T[] Scroll with the pane left la[Yellow BOLD]s[]t, [Yellow BOLD]or[] s[Yellow BOLD]t[]op [DarkGray] grid[Cyan]│
@@ -32,8 +34,6 @@
 [Cyan]│[Yellow BOLD]D[] Mark what differs from the pane left la[Yellow BOLD]s[]t, [Yellow BOLD]or[] s[Yellow BOLD]t[]op [DarkGray] grid[Cyan]│
 [Cyan]│[DarkGray]right[] [DarkGray]Move right in the query themes[Cyan]│
 [Cyan]│[DarkGray]end[] [DarkGray]Move to the end of the line themes[Cyan]│
-[Cyan]│[DarkGray]esc[] [DarkGray]Clo[Yellow BOLD]s[DarkGray]e the explanation, [Yellow BOLD]or[DarkGray] [Yellow BOLD]t[DarkGray]he chart on its own stats[Cyan]│
-[Cyan]│[Yellow BOLD]f n[] Read the partition'[Yellow BOLD]s[] r[Yellow BOLD]o[]ws afte[Yellow BOLD]r[] [Yellow BOLD]t[]his one [DarkGray] grid[Cyan]│
 [Cyan]│[DarkGray]lines # to # of # esc closes; a muted key does nothing from here[] [Cyan]│
 [Cyan]└─┘
 [Magenta]─ [Yellow]pagedown[DarkGray] further · [Yellow]pageup[DarkGray] back · [Yellow]esc[DarkGray] close[Magenta] ─

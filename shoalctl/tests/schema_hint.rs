@@ -128,6 +128,9 @@ fn fields(query: &str) -> Vec<String> {
             if field.condition {
                 words.push("if".to_owned());
             }
+            if field.tested {
+                words.push("is".to_owned());
+            }
             words.extend([field.column.name.to_owned(), field.column.type_name.clone()]);
             words.join(" ")
         })
@@ -205,6 +208,7 @@ fn a_select_without_its_partition_key_says_which() {
     // a key of two fields needs both, and a sort key is named whole or not at all
     assert_eq!(needs("SELECT * FROM Seat WHERE "), ["cinema", "screen"]);
     assert_eq!(needs("SELECT * FROM Seat WHERE cinema = 1"), ["screen"]);
+    assert_eq!(needs("SELECT COUNT(*) FROM Seat WHERE cinema = 1"), ["screen"]);
     assert_eq!(needs("SELECT * FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a'"), ["number"]);
     assert!(needs("SELECT * FROM Seat WHERE cinema = 1 AND screen = 2").is_empty());
 }
@@ -212,10 +216,17 @@ fn a_select_without_its_partition_key_says_which() {
 /// Each kind of statement names the fields it may name, each once, by its roles there and with its type
 #[test]
 fn each_field_is_named_once_by_role_with_its_type() {
-    let cases: [(&str, &[&str]); 7] = [
+    let cases: [(&str, &[&str]); 8] = [
         ("SELECT * FROM Film", &["partition id u64", "filter title String", "filter watched bool"]),
-        ("SCAN Film", &["filter title String", "filter watched bool"]),
-        ("SCAN SUM(score) FROM Film", &["filter title String", "filter watched bool", "aggregate score f64"]),
+        (
+            "SELECT SUM(score) FROM Film",
+            &["partition id u64", "filter title String", "filter watched bool", "aggregate score f64"],
+        ),
+        ("SCAN Film", &["filter title String", "filter watched bool", "is note String"]),
+        (
+            "SCAN SUM(score) FROM Film",
+            &["filter title String", "filter watched bool", "aggregate score f64", "is note String"],
+        ),
         ("SCAN Reading UNDER ", &["place sensor u64", "order desc day u32", "order desc minute u32"]),
         (
             "UPDATE Film SET ",
@@ -263,7 +274,9 @@ fn the_hint_agrees_with_the_binder() {
         "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
         "SCAN Film",
         "SCAN Film WHERE watched = true LIMIT 5",
+        "SCAN Film WHERE note IS NOT NULL AND watched = true",
         "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
+        "SCAN COUNT(*) FROM Film GROUP BY watched, title",
         "SCAN Reading UNDER sensor = 7",
         "SCAN Reading UNDER sensor = 7 FROM day = 2, minute = 3 TO day = 1, minute = 0 ROWS LIMIT 9",
         "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1.5)",
@@ -300,7 +313,7 @@ fn the_hint_agrees_with_the_binder() {
 #[test]
 fn what_names_no_table_has_no_hint() {
     let generated = SchemaDbClient::served().generated[0].0;
-    for query in ["", "SEL", "SELECT * FROM", "SELECT * FROM Fil", "LIST Posters", "SCAN COUNT(", "SOURCE ./a", "'", "= = ="] {
+    for query in ["", "SEL", "SELECT * FROM", "SELECT * FROM Fil", "LIST Posters", "SHOW LARGEST PARTITIONS OF Film ", "SCAN COUNT(", "SOURCE ./a", "'", "= = ="] {
         assert_eq!(schema_hint::<SchemaDbClient>(query), None, "{query}");
     }
     assert_eq!(schema_hint::<SchemaDbClient>(&format!("SELECT * FROM {generated} WHERE ")), None);

@@ -222,6 +222,14 @@ impl Screen {
         self.press(KeyCode::Enter);
     }
 
+    /// Preview the delete of the row under the cursor and send it, and hand back what is shown once it is answered
+    async fn delete(&mut self) -> String {
+        self.press(KeyCode::Char('d'));
+        assert!(self.app.tabs.tabs[0].rows_preview.is_some(), "{}", self.drawn());
+        self.press(KeyCode::Enter);
+        self.answered().await
+    }
+
     /// Preview the staged edits and send them, and hand back what is shown once each is answered
     async fn commit(&mut self) -> String {
         self.press(KeyCode::Char('w'));
@@ -384,6 +392,10 @@ fn an_edit_below_wire_28_is_refused_and_kept() {
         write(&shoal, SHOWINGS[0]).await;
         let mut screen = Screen::new(shoal.clone());
         screen.read().await;
+        // a delete is held to more than filter fields too, so it is refused by the same number and its row stays
+        let shown = screen.delete().await;
+        assert!(shown.contains("needs wire version 32 activated"), "{shown}");
+        assert!(screen.read().await.contains("Heat"));
         screen.edit_seats("39");
         let shown = screen.commit().await;
         assert!(shown.contains("needs wire version 32 activated"), "{shown}");
@@ -396,6 +408,40 @@ fn an_edit_below_wire_28_is_refused_and_kept() {
         let shown = screen.commit().await;
         assert!(shown.contains("updated 1 row"), "{shown}");
         assert_eq!(screen.app.tabs.tabs[0].grid.as_ref().expect("rows").shown(1, "seats"), Some("39"));
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}
+
+/// A row another client changed since it was shown is not deleted, though no filter field of it changed, and is once it
+/// has been read again (F190)
+#[test]
+fn a_delete_of_a_row_changed_since_is_refused() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        for showing in SHOWINGS {
+            write(&shoal, showing).await;
+        }
+        let mut screen = Screen::new(shoal.clone());
+        screen.read().await;
+        // another client sells two seats, which is an update field and no filter
+        write(&shoal, "UPDATE Showing SET seats = 38 WHERE cinema = 1 AND starts = '2026-11-05T09:30:00Z'").await;
+        let shown = screen.delete().await;
+        assert!(shown.contains("RowMismatch"), "{shown}");
+        // the row stays, as the other client left it
+        let shown = screen.read().await;
+        assert!(shown.contains("Heat") && shown.contains(" 38 "), "{shown}");
+        // and is deleted as it is shown now
+        let shown = screen.delete().await;
+        assert!(shown.contains("deleted 1 row"), "{shown}");
+        let shown = screen.read().await;
+        assert!(shown.contains("Ronin") && !shown.contains("Heat"), "{shown}");
     });
     // the client goes before its node does
     drop(runtime);

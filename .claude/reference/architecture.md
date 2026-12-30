@@ -805,6 +805,35 @@ go through `shoal`.**
   page ends only between walks, with every row it folded in its answer**, each walk sized by what its rows could add
   (`grouped_walk_bytes`) and **what its groups hold kept drawn until the answer is written** (`keep_draws`). **The
   sketch's hash and registers never change**, since a client folds every node's. Wire 33
+- Since [F192](docs/src/features/running-operations.md) `Shoal::running` lists the scans every member reads pages of and the split
+  reads still owed a share, and `Shoal::stop` ends one: `AdminKind::Running` and `Stop`, answered by the member asked, never
+  committed, and sent to a cluster only once wire 34 is activated (`RUNNING_WIRE_VERSION`), since a member built before ends the
+  connection on a kind it cannot decode. A node's scans are on its `RunningBoard` (`server/running.rs`, in `Comms`), entered and
+  left a page at a time; its split reads are asked of each shard's gathers **on a task, never on the loop**
+  (`shard/running.rs`). **A stop is answered `Stopped` (34) and never `Cancelled`**, which a client drops as its own cancel's
+  acknowledgement; **the write relay writes the answers of a bundle someone else stopped** (`CancelBoard::was_stopped`, asked only of
+  one already covered) and drops those of one its client cancelled; a write is never stopped. `viewer_of` alone says who sees
+  what. Both of the board's tables are bounded, and a scan past the bound runs unlisted, never refused. Wire 34
+- Since [F193](docs/src/features/hot-partitions.md) `Shoal::partitions` and `show_shql` name a table's largest partitions, or those its
+  queries name most: `AdminKind::Partitions`, answered by the member asked and sent to a cluster only once wire 35 is activated
+  (`PARTITIONS_WIRE_VERSION`). Every shard is asked by a `ServerMsg::Partitions` (`shard/partitions.rs`). **The largest** are a pass on a
+  task: a tablet's resident sizes from the loop, laid over its chains' bytes from the archive map (`tables/sizes.rs`), at the
+  scans' pace. **The busiest** are counted in `Shard::handle_query` alone, since a parked query runs again past it, in a sketch of
+  4,096 (`server/partitions.rs`), **and only while somebody asks**: the list of counts is empty otherwise. The winners alone have a
+  record read, for their key. `judge_table` says who may read a table whole, for a scan and this. Wire 35
+- Since [F194](docs/src/features/group-by-several-fields.md) a group is by up to six fields, answered by a cluster only once wire 36 is
+  activated (`GROUP_FIELDS_WIRE_VERSION`). **An ask of no field or one keeps version 1's bytes**, and one of several is version 2 in
+  the same 80. Its key is `GroupKey::Several`, **the last variant, so one field's answer keeps its bytes**, and a row's borrowed key
+  hashes as the kept one does. Wire 36
+- Since [F195](docs/src/features/partition-totals.md) a `SELECT` of aggregates is a get with terms: `Aggregate`, the last variant of
+  `SortedQuery` and `UnsortedQuery`, answered `ResponseAction::Total`, **both boxed so no archived enum grows**. **`fold_by` selects the rows
+  `get_by` does**, so a change to one is a change to both. A total parked on several reads keeps a failure in its `PendingTotal` until none is
+  waited for. An older node cannot decode the query and ends the connection, so it is **gated on both sides**: the client reads the
+  activated wire first (`is_served`), and the coordinating shard refuses before it forwards. Wire 37
+- Since [F196](docs/src/features/null-tests.md) a scan's `WHERE` tests any optional field for a value (`NullTests`, by position as a group's
+  fields are). They follow the page's archived `ScanSpec` in a trailer that **must stay the spec's tail and end in sixteen bytes of
+  `0xFF`**: an older build reads those as the projection's tag and refuses the page, where it would ignore anything in front. **A scan with
+  a test is not plain**, or it would be counted from row counts, and **whatever judges a row asks `HeldSpec`**, never the filter alone. Wire 38
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused
@@ -1167,7 +1196,9 @@ go through `shoal`.**
   that owes it (`client/cancel.rs`, `cancel_owed`). A pooled connection's write half is shared
   (`ConnShared`) so a cancel can reach it after the send returned it to the pool. **Every frame a
   client writes on a pooled connection goes through `ConnShared::write`**, which writes queued
-  cancels first; that ordering is what keeps a retry behind its cancel
+  cancels first; that ordering is what keeps a retry behind its cancel. **A slot is taken out of the client's map only by
+  `forget_slot`**, which lets go of the write halves it holds: the map frees what it removed late, and for a dropped client never,
+  so a bare `remove` leaves its connection open for good (Resolved #565)
 
 ### Wire Protocol
 

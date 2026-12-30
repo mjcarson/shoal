@@ -231,8 +231,11 @@ fn an_unknown_field_is_in_no_roles_colour() {
     // in every place a field is named
     for query in [
         "SCAN Film WHERE bogus = 1",
+        "SCAN Film WHERE bogus IS NULL",
         "SCAN SUM(bogus) FROM Film",
+        "SELECT SUM(bogus) FROM Film WHERE id = 1",
         "SCAN COUNT(*) FROM Film GROUP BY bogus",
+        "SCAN COUNT(*) FROM Film GROUP BY title, bogus",
         "SCAN Reading UNDER bogus = 1",
         "INSERT INTO Film (id, bogus) VALUES (1, 2)",
         "UPDATE Film SET bogus = 1 WHERE id = 1",
@@ -258,10 +261,24 @@ fn an_unknown_field_is_in_no_roles_colour() {
 #[test]
 fn every_statement_is_coloured() {
     use Role::{Filter, Keyword, PartitionKey, SortKey, Text, Value};
-    let cases: [(&str, &[(&str, Role)]); 12] = [
+    let cases: [(&str, &[(&str, Role)]); 14] = [
         ("SCAN Film WHERE watched = true", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("watched", Filter), ("true", Value)]),
         // a scan names no field by its key, so a key is a field of no role there
         ("SCAN Film WHERE id = 1", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("id", Text), ("1", Value)]),
+        // a test of a field that is no filter, whose `NULL` is a word and no value
+        (
+            "SCAN Film WHERE note IS NOT NULL AND watched = true",
+            &[
+                ("WHERE", Keyword),
+                ("note", Text),
+                ("IS", Keyword),
+                ("NOT", Keyword),
+                ("NULL", Keyword),
+                ("AND", Keyword),
+                ("watched", Filter),
+                ("true", Value),
+            ],
+        ),
         (
             "scan count(distinct title), SUM(score) from Film group by title",
             &[
@@ -294,6 +311,20 @@ fn every_statement_is_coloured() {
             ],
         ),
         ("LIST Posters LIMIT 3", &[("LIST", Keyword), ("Posters", Text), ("LIMIT", Keyword), ("3", Value)]),
+        (
+            "SHOW BUSIEST PARTITIONS OF Film OVER 10s LIMIT 3",
+            &[
+                ("SHOW", Keyword),
+                ("BUSIEST", Keyword),
+                ("PARTITIONS", Keyword),
+                ("OF", Keyword),
+                ("Film", Text),
+                ("OVER", Keyword),
+                ("10s", Value),
+                ("LIMIT", Keyword),
+                ("3", Value),
+            ],
+        ),
         (
             "INSERT INTO Film (id, title, note) VALUES (1, ['a', {'b':2}], NULL) IF NOT EXISTS",
             &[
@@ -367,6 +398,9 @@ fn a_name_spelled_as_a_keyword_is_a_name() {
     assert_eq!(of("SELECT * FROM limit WHERE id = 1", "limit"), Role::Text);
     assert_eq!(of("SCAN Reading WHERE count = 1", "count"), Role::Filter);
     assert_eq!(of("SCAN COUNT(count) FROM Reading", "count"), Role::Filter);
+    // an aggregate is told by its paren in a SELECT too, and is as a scan's is
+    assert_eq!(of("SELECT SUM(score) FROM Film WHERE id = 1", "SUM"), of("SCAN SUM(score) FROM Film", "SUM"));
+    assert_eq!(of("SELECT SUM(score) FROM Film WHERE id = 1", "score"), of("SCAN SUM(score) FROM Film", "score"));
     assert_eq!(of("SELECT * FROM Film WHERE from = 1", "from"), Role::Unknown);
     // a DISTINCT alone in a count is a field of that name
     assert_eq!(of("SCAN COUNT(distinct) FROM Film", "distinct"), Role::Unknown);
@@ -429,6 +463,7 @@ fn a_query_cut_anywhere_is_drawn_whole() {
         "INSERT INTO Film (id, title) VALUES (1, ['é', {'a':1, 'b' : 日}]) IF NOT EXISTS",
         "WATCH 5s SCAN COUNT(DISTINCT title), SUM(score) FROM Film WHERE title >= 'é' GROUP BY title",
         "EXPLAIN SELECT * FROM Film WHERE # = : ::1 é",
+        "SELECT COUNT(*), SUM(é) FROM Film WHERE id = 1",
     ] {
         for (at, _) in query.char_indices() {
             for part in [&query[..at], &query[at..]] {

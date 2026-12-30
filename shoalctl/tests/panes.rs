@@ -284,6 +284,233 @@ async fn what_differs_is_marked_in_expanded_rows() {
     assert!(marked(&ui, (across(&ui, shown[0], y, "another"), y)), "{}", ui.drawn());
 }
 
+/// The film a pane's cursor is on
+///
+/// # Arguments
+///
+/// * `ui` - The UI
+/// * `tab` - The tab's place
+fn cursor_film(ui: &Session, tab: usize) -> u64 {
+    let grid = grid(ui, tab);
+    let number = usize::try_from(grid.cursor().0).unwrap();
+    grid.rows[number - 1][0].parse::<u64>().expect("a film's id is a number") - BASE
+}
+
+/// The films of a tab, as they arrived
+///
+/// # Arguments
+///
+/// * `ui` - The UI
+/// * `tab` - The tab's place
+fn films_of(ui: &Session, tab: usize) -> Vec<u64> {
+    grid(ui, tab).rows.iter().map(|row| row[0].parse::<u64>().unwrap() - BASE).collect()
+}
+
+/// Check that both panes went to a film: on the screen where a pane has it, under its cursor, and an empty line there where not
+///
+/// # Arguments
+///
+/// * `ui` - The UI
+/// * `film` - The film
+/// * `after` - What was done before this
+fn went_to(ui: &mut Session, film: u64, after: &str) {
+    aligned(ui, after);
+    let shown = panes(ui);
+    let screen = ui.drawn();
+    let active = ui.app.tabs.active;
+    let y = shown.iter().find_map(|pane| line_of(ui, *pane, film));
+    let y = y.unwrap_or_else(|| panic!("film {film} is not on the screen after {after}:\n{screen}"));
+    for (tab, pane) in shown.iter().enumerate() {
+        match films_of(ui, tab).contains(&film) {
+            true => {
+                assert_eq!(cursor_film(ui, tab), film, "pane {tab} after {after}:\n{screen}");
+                assert_eq!(line_of(ui, *pane, film), Some(y), "pane {tab} after {after}:\n{screen}");
+            }
+            false => {
+                assert_eq!(lines(ui, *pane)[usize::from(y - pane.y - 2)], None, "pane {tab} after {after}:\n{screen}");
+                assert!(tab != active || said_in(ui, *pane).contains("only the other pane has this row"), "{after}:\n{screen}");
+            }
+        }
+    }
+}
+
+/// Two results compared, of films in the same order: the held copy has 1 and 2 before the other's first, a run of thirty it
+/// lacks and three after its last, the other has 70 and 71 alone, and the scores of 75 and 76 differ
+///
+/// It hands back the films that differ or are in one alone.
+async fn compared() -> (Session, Vec<u64>) {
+    let mut ui = over(rows((1..=88).filter(|film| ![70, 71].contains(film))), (170, 24)).await;
+    ui.app.perform(Action::SplitBeside);
+    let mut after = rows((3..=85).filter(|film| !(30..60).contains(film)));
+    let differing: Vec<usize> = [75u64, 76].iter().map(|film| after.iter().position(|row| row[0] == (BASE + film).to_string()).unwrap()).collect();
+    differing.into_iter().for_each(|at| after[at][SCORE] = "9".to_owned());
+    answer(&mut ui, after);
+    ui.app.perform(Action::CompareResults);
+    ui.drawn();
+    let stops = [1, 2].into_iter().chain(30..60).chain([70, 71, 75, 76, 86, 87, 88]).collect();
+    (ui, stops)
+}
+
+/// From any row the keys go to the nearest marked line under it or over it, in either pane, and say so where there is none
+#[tokio::test]
+async fn a_key_goes_to_the_next_difference() {
+    for sorted in [false, true] {
+        let (mut ui, mut stops) = compared().await;
+        let mut order: Vec<u64> = (1..=88).collect();
+        if sorted {
+            // the greatest id first, in both
+            (0..2).for_each(|_| ui.app.tabs.tabs[0].grid.as_mut().unwrap().sort_by(0));
+            ui.drawn();
+            // rows the copy has alone are under the one they are under there, or first
+            order = [1, 2].into_iter().chain(85..=88).chain((60..85).rev()).chain(29..60).chain((3..29).rev()).collect();
+            stops = order.iter().copied().filter(|film| stops.contains(film)).collect();
+        }
+        let place = |film: u64| order.iter().position(|it| *it == film).unwrap();
+        // from each row of the one with the keys, both ways
+        let count = films_of(&ui, 0).len();
+        for row in 0..count {
+            for (action, down) in [(Action::NextDifference, true), (Action::PreviousDifference, false)] {
+                ui.app.perform(Action::GoToStart);
+                ui.app.tabs.tabs[0].grid.as_mut().unwrap().move_cursor(i64::try_from(row).unwrap(), 0);
+                ui.drawn();
+                let from = cursor_film(&ui, 0);
+                ui.app.perform(action);
+                let next = match down {
+                    true => stops.iter().find(|stop| place(**stop) > place(from)),
+                    false => stops.iter().rev().find(|stop| place(**stop) < place(from)),
+                };
+                match next {
+                    Some(next) => went_to(&mut ui, *next, &format!("{action:?} from {from}")),
+                    // sorted, the rows end with some that are the same
+                    None => {
+                        assert!(ui.drawn().contains("nothing further"), "{}", ui.drawn());
+                        assert_eq!(cursor_film(&ui, 0), from);
+                    }
+                }
+            }
+        }
+        // and from each line only the other has, to the last and back to the first
+        ui.app.perform(Action::GoToStart);
+        ui.drawn();
+        // more than are over the first row either way
+        (0..4).for_each(|_| ui.app.perform(Action::PreviousDifference));
+        ui.drawn();
+        ui.app.perform(Action::NextDifference);
+        went_to(&mut ui, stops[1], "the second");
+        ui.app.perform(Action::PreviousDifference);
+        went_to(&mut ui, stops[0], "the first");
+        for stop in &stops[1..] {
+            ui.app.perform(Action::NextDifference);
+            went_to(&mut ui, *stop, &format!("the next, to {stop}"));
+        }
+        // past the last nothing moves, and it is said
+        ui.app.perform(Action::NextDifference);
+        assert!(ui.drawn().contains("nothing further down differs in the rows loaded"), "{}", ui.drawn());
+        let last = *stops.last().unwrap();
+        assert!(panes(&mut ui).iter().any(|pane| line_of(&ui, *pane, last).is_some()));
+        for stop in stops.iter().rev().skip(1) {
+            ui.app.perform(Action::PreviousDifference);
+            went_to(&mut ui, *stop, &format!("the one before, to {stop}"));
+        }
+        ui.app.perform(Action::PreviousDifference);
+        assert!(ui.drawn().contains("nothing further up differs in the rows loaded"), "{}", ui.drawn());
+    }
+}
+
+/// A line only the other pane has is moved on from as a line: a row down is the one under it, a row up the one over it, and a
+/// move across stays on it
+#[tokio::test]
+async fn a_move_from_an_empty_line_goes_to_the_rows_around_it() {
+    for (action, film) in [(Action::MoveDown, 60), (Action::MoveUp, 29)] {
+        let (mut ui, _) = compared().await;
+        (0..4).for_each(|_| ui.app.perform(Action::NextDifference));
+        ui.app.perform(Action::PreviousDifference);
+        // 30 is the first of the run, and the cursor began on 3
+        while cursor_film(&ui, 1) != 30 {
+            ui.app.perform(Action::PreviousDifference);
+            ui.drawn();
+        }
+        let column = grid(&ui, 1).cursor().1;
+        ui.app.perform(Action::MoveRight);
+        ui.drawn();
+        assert_eq!((cursor_film(&ui, 1), grid(&ui, 1).cursor().1), (30, column + 1), "{}", ui.drawn());
+        ui.app.perform(action);
+        ui.drawn();
+        assert_eq!(cursor_film(&ui, 0), film, "{action:?}\n{}", ui.drawn());
+    }
+}
+
+/// The cursor goes to a column that differs, and stays in its own where that does
+#[tokio::test]
+async fn a_difference_is_gone_to_in_a_column_that_differs() {
+    let mut ui = over(rows(1..=3), (170, 30)).await;
+    ui.app.perform(Action::SplitBeside);
+    let mut after = rows(1..=3);
+    (after[1][OVERVIEW], after[1][SCORE]) = ("\"another\"".to_owned(), "9".to_owned());
+    after[2][OVERVIEW] = "\"another\"".to_owned();
+    after[2][SCORE] = "9".to_owned();
+    answer(&mut ui, after);
+    ui.app.perform(Action::CompareResults);
+    // the first of those that differ
+    ui.app.perform(Action::NextDifference);
+    assert_eq!(grid(&ui, 0).cursor(), (2, OVERVIEW));
+    // from the score to the score
+    ui.app.perform(Action::MoveRight);
+    ui.app.perform(Action::NextDifference);
+    ui.drawn();
+    assert_eq!((grid(&ui, 0).cursor(), grid(&ui, 1).cursor()), ((3, SCORE), (3, SCORE)));
+}
+
+/// With nothing compared the keys say so, and in the other pane they go over the same lines
+#[tokio::test]
+async fn a_difference_needs_a_compare() {
+    let (mut ui, stops) = compared().await;
+    // the keys as they are bound, in the pane that was gone along with
+    ui.app.perform(Action::NextPane);
+    ui.press(KeyCode::Char('}'));
+    // it is beside the first row of the other, which is under the first two
+    went_to(&mut ui, stops[2], "the key in the other pane");
+    ui.press(KeyCode::Char('{'));
+    went_to(&mut ui, stops[1], "the key back in the other pane");
+    // only scrolled together, and then alone
+    for action in [Action::ScrollTogether, Action::ScrollTogether] {
+        ui.app.perform(action);
+        ui.drawn();
+        let before = grid(&ui, 1).cursor();
+        ui.app.perform(Action::NextDifference);
+        assert!(ui.drawn().contains("these rows are compared with no others; D compares them"), "{}", ui.drawn());
+        assert_eq!(grid(&ui, 1).cursor(), before);
+    }
+}
+
+/// Past the last difference of scans that go on, both are asked for a page, and a row that may be in the other is not stopped on
+#[tokio::test]
+async fn no_difference_further_down_asks_for_more_rows() {
+    let mut ui = over(rows(1..=4), (170, 30)).await;
+    ui.app.perform(Action::SplitBeside);
+    for (tab, last) in [(0, 200), (1, 150)] {
+        ui.app.tabs.tabs[tab].scan = ScanView::started();
+        ui.app.tabs.tabs[tab].show_scan_page(Ok(rows(5..=last)), false);
+    }
+    ui.app.perform(Action::CompareResults);
+    ui.drawn();
+    let wanted = |ui: &Session| [0, 1].map(|tab| ui.app.tabs.tabs[tab].scan.wanted.load(Ordering::SeqCst));
+    let before = wanted(&ui);
+    ui.app.perform(Action::NextDifference);
+    assert!(ui.drawn().contains("nothing further down differs"), "{}", ui.drawn());
+    assert_eq!(cursor_film(&ui, 0), 1);
+    let after = wanted(&ui);
+    assert!(after[0] > before[0] && after[1] > before[1], "{before:?} to {after:?}");
+    // the page that comes asks for none
+    ui.app.tabs.tabs[1].show_scan_page(Ok(rows(151..=160)), false);
+    ui.drawn();
+    assert_eq!(wanted(&ui), after);
+    // and a move up asks for none either
+    ui.app.perform(Action::PreviousDifference);
+    ui.drawn();
+    assert_eq!(wanted(&ui), after);
+}
+
 /// Panes scrolled together have the same key on each line, or a row in one alone, however they are moved over and laid out
 #[tokio::test]
 async fn panes_scrolled_together_keep_their_rows_aligned_by_key() {

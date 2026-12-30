@@ -285,7 +285,7 @@ async fn a_right_click_offers_what_fits_the_cell() {
         Action::ToggleRoute,
     ];
     let cells: [(usize, &[Action]); 5] = [
-        (ID, &[Action::GroupByColumn, Action::ReadPartition]),
+        (ID, &[Action::CountByValue, Action::GroupByColumn, Action::ReadPartition]),
         (TITLE, &[Action::FilterByValue, Action::CountByValue, Action::GroupByColumn]),
         (OVERVIEW, &[Action::EditCell, Action::GroupByColumn]),
         (TAGLINE, &[Action::EditCell, Action::GroupByColumn]),
@@ -652,7 +652,7 @@ async fn a_sorted_scan_lets_its_earliest_rows_go() {
 /// A running total by group stays sorted as each total takes the place of the last, the cursor left where it is
 #[tokio::test]
 async fn a_running_total_stays_sorted() {
-    let mut grid = Grid::of_groups(&["value".to_owned(), "COUNT(*)".to_owned()]);
+    let mut grid = Grid::of_groups(&["value".to_owned(), "COUNT(*)".to_owned()], 1);
     let groups = |of: &[(u64, u64)]| of.iter().map(|(value, count)| vec![value.to_string(), count.to_string()]).collect();
     grid.set_groups(groups(&[(7, 9), (3, 4), (5, 1)]), 3);
     grid.sort_by(0);

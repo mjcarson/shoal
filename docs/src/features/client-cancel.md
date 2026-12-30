@@ -404,6 +404,7 @@ recorded.
 
 ## Related
 
+- [F192. What a cluster is running, listed and stopped](running-operations.md), which stops another client's reads by the same board
 [TODOs](../appendix/todos.md#cancel-and-what-it-would-actually-buy), where the two depths were
 weighed; [F10](framing-and-protocol-evolution.md), which reserved the type; [F11](error-channel.md),
 the error frame it is answered with; [F41](read-consistency.md), the attempt it is bounded by;

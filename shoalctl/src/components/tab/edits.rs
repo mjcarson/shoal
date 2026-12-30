@@ -5,7 +5,8 @@
 //! [`read_debug`]. **What it cannot read is refused and never guessed at**, since a key read wrong is another row.
 //!
 //! An edit is held to the value it replaces beside its row's filter fields, so what another writer set in between is
-//! never written over unseen ([F190](../../../../docs/src/features/conditions-on-any-field.md)).
+//! never written over unseen ([F190](../../../../docs/src/features/conditions-on-any-field.md)). A delete takes the whole
+//! row out, so it is held to every field shown.
 //!
 //! An edit takes its row's key and filter fields as its cell is opened, so it does not need its row afterwards: a
 //! scan's grid may let it go.
@@ -204,7 +205,9 @@ pub struct EditedRow {
     pub table: String,
     /// Its whole key
     pub key: Vec<WriteField>,
-    /// Its filter fields as they were shown, which its write is conditional on
+    /// Its filter fields as they were shown, which an edit and a delete are both conditional on
+    ///
+    /// What else each is held to is its own: an edit the fields it sets, and a delete every other one shown.
     pub condition: Vec<WriteField>,
 }
 
@@ -235,13 +238,20 @@ impl EditedRow {
         })
     }
 
-    /// The statement that takes this row out, held to its filter fields as they were shown
+    /// The statement that takes this row out, held to its filter fields and to others of its fields as they were shown
+    ///
+    /// # Arguments
+    ///
+    /// * `others` - The fields that are neither of its key nor filters, as they were shown
     #[must_use]
-    pub fn delete(&self) -> ParsedWrite {
+    pub fn delete(&self, others: Vec<WriteField>) -> ParsedWrite {
+        // the filter fields come first, as they do in an update
+        let mut condition = self.condition.clone();
+        condition.extend(others);
         ParsedWrite::Delete(ParsedDelete {
             table: self.table.as_str().into(),
             key: self.key.clone(),
-            condition: self.condition.clone(),
+            condition,
         })
     }
 }

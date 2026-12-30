@@ -53,8 +53,10 @@ pub mod error;
 pub mod fingerprint;
 pub mod handshake;
 pub mod object;
+pub mod partitions;
 pub mod peer;
 pub mod read;
+pub mod running;
 pub mod scan;
 pub mod stats;
 pub mod stream;
@@ -287,7 +289,31 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// values ([F191](../../../docs/src/features/grouped-aggregates.md)). No peer frame moved: a client asks such a
 /// page of a node directly, and no node of a cluster answers one until [`GROUP_WIRE_VERSION`] is activated, since a
 /// build before it refuses the page by name.
-pub const PROTOCOL_VERSION: u8 = 33;
+///
+/// Went to 34 when a node came to say what it is running for its clients, and to stop one of them
+/// ([F192](../../../docs/src/features/running-operations.md)). No peer frame moved: a client asks each member
+/// itself, and asks none until [`RUNNING_WIRE_VERSION`] is activated, since a build before it ends the connection
+/// of an admin request it cannot read.
+///
+/// Went to 35 when a node came to name a table's largest partitions and those taking the most queries
+/// ([F193](../../../docs/src/features/hot-partitions.md)). No peer frame moved: a client asks each member itself,
+/// and asks none until [`PARTITIONS_WIRE_VERSION`] is activated, for the reason it waits for 34.
+///
+/// Went to 36 when a scan's aggregate came to be grouped by several fields together
+/// ([F194](../../../docs/src/features/group-by-several-fields.md)). No peer frame moved, and an ask by one field
+/// keeps its bytes: no node of a cluster answers one by several until [`GROUP_FIELDS_WIRE_VERSION`] is activated,
+/// since a build before it refuses the page by name.
+///
+/// Went to 37 when a partition's totals came to be asked of the shard that holds it
+/// ([F195](../../../docs/src/features/partition-totals.md)). The query and its answer are appended to enums a
+/// build before it cannot read, so no client sends one, and no node forwards one, until
+/// [`TOTALS_WIRE_VERSION`] is activated.
+///
+/// Went to 38 when a scan came to ask whether a field has a value
+/// ([F196](../../../docs/src/features/null-tests.md)). No peer frame moved, and a scan that asks nothing of the kind
+/// keeps its bytes: no node of a cluster answers one that does until [`NULL_TESTS_WIRE_VERSION`] is activated, since a
+/// build before it refuses the page by name.
+pub const PROTOCOL_VERSION: u8 = 38;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -452,6 +478,32 @@ pub const HELD_WIRE_VERSION: u8 = 32;
 /// scan by group is answered by some of its nodes and refused by others
 /// ([F191](../../../docs/src/features/grouped-aggregates.md)). A standalone node answers one from its start.
 pub const GROUP_WIRE_VERSION: u8 = 33;
+
+/// The wire version a client asks a cluster's members what they are running at, and to stop one of it: below it
+/// nothing is asked, since a build before it ends the connection of an admin request it cannot read
+/// ([F192](../../../docs/src/features/running-operations.md)). A standalone node answers from its start.
+pub const RUNNING_WIRE_VERSION: u8 = 34;
+
+/// The wire version a client asks a cluster's members for a table's largest and busiest partitions at: below it
+/// nothing is asked, since a build before it ends the connection of an admin request it cannot read
+/// ([F193](../../../docs/src/features/hot-partitions.md)). A standalone node answers from its start.
+pub const PARTITIONS_WIRE_VERSION: u8 = 35;
+
+/// The wire version a cluster answers an aggregate grouped by several fields at: below it such a page is refused by
+/// name, so no scan is answered by some of its nodes and refused by others
+/// ([F194](../../../docs/src/features/group-by-several-fields.md)). One by a single field needs
+/// [`GROUP_WIRE_VERSION`] alone. A standalone node answers either from its start.
+pub const GROUP_FIELDS_WIRE_VERSION: u8 = 36;
+
+/// The wire version a cluster answers a partition's totals at: below it a client sends none, and a node that is sent
+/// one anyway refuses it by name before any of it is forwarded, since a build before it ends the connection of a query
+/// it cannot read ([F195](../../../docs/src/features/partition-totals.md)). A standalone node answers from its start.
+pub const TOTALS_WIRE_VERSION: u8 = 37;
+
+/// The wire version a cluster answers a scan that asks whether a field has a value at: below it such a page is
+/// refused by name, so no scan is answered by some of its nodes and refused by others
+/// ([F196](../../../docs/src/features/null-tests.md)). A standalone node answers one from its start.
+pub const NULL_TESTS_WIRE_VERSION: u8 = 38;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

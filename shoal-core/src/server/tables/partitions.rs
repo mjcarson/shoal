@@ -22,6 +22,7 @@ use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
 use std::time::Instant;
 
+use crate::shared::aggregates::{AggregateError, Partial};
 use crate::shared::key_names::KeyEncodings;
 use crate::shared::partitions::{ArchivedSortedPartitionLayout, ArchivedUnsortedPartitionLayout};
 use crate::shared::queries::{
@@ -50,6 +51,61 @@ pub fn filter_set_for<R: ShoalTableSupport>(filters: Option<&R::Filters>, rows_p
         Some(filter) if rows_past_one => R::filter_set(filter),
         _ => R::FilterSet::default(),
     }
+}
+
+/// Why a total over a field that does not aggregate fails, which its terms are judged for before any row is read
+const NO_AGGREGATE: AggregateError = AggregateError::Mismatch("a total named a field that does not aggregate");
+
+/// Fold a resident row into a total, if the total's filter keeps it
+/// ([F195](../../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `filters` - The total's filter, if it has one
+/// * `set` - The filter held for lookup
+/// * `row` - The row
+/// * `total` - The total so far
+///
+/// # Errors
+///
+/// A sum past 128 bits, or a field no aggregate may name.
+fn fold_row<R: ShoalTableSupport>(
+    filters: Option<&R::Filters>,
+    set: &R::FilterSet,
+    row: &R,
+    total: &mut Partial,
+) -> Result<(), AggregateError> {
+    // skip a row the filter does not keep
+    if filters.is_some_and(|filter| !R::is_filtered_by(filter, set, row)) {
+        return Ok(());
+    }
+    total.add_row(|field| row.aggregate_native(field).ok_or(NO_AGGREGATE))
+}
+
+/// Fold an archived row into a total where it lies, if the total's filter keeps it
+/// ([F195](../../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `filters` - The total's filter, if it has one
+/// * `set` - The filter held for lookup
+/// * `row` - The row
+/// * `total` - The total so far
+///
+/// # Errors
+///
+/// A sum past 128 bits, or a field no aggregate may name.
+fn fold_archived<R: ShoalTableSupport>(
+    filters: Option<&R::Filters>,
+    set: &R::FilterSet,
+    row: &<R as Archive>::Archived,
+    total: &mut Partial,
+) -> Result<(), AggregateError> {
+    // skip a row the filter does not keep
+    if filters.is_some_and(|filter| !R::is_filtered_archived_by(filter, set, row)) {
+        return Ok(());
+    }
+    total.add_row(|field| R::aggregate_value(field, row).ok_or(NO_AGGREGATE))
 }
 
 /// Whether an update would grow a row past a bound: the row it leaves measures past the bound and more
@@ -1577,6 +1633,31 @@ impl<R: ShoalUnsortedTable> UnsortedPartition<R> {
         true
     }
 
+    /// Fold the row a get would answer with into a total, where it lies
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The get whose row is folded
+    /// * `set` - Its filter held for lookup, built from its own filter
+    /// * `total` - The total so far
+    ///
+    /// # Errors
+    ///
+    /// A sum past 128 bits, or a field no aggregate may name.
+    pub fn fold_by(
+        &self,
+        params: &UnsortedGet<R>,
+        set: &R::FilterSet,
+        total: &mut Partial,
+    ) -> Result<(), AggregateError> {
+        // a deleted row is folded into nothing
+        let MaybeRow::Row(row) = &self.row else {
+            return Ok(());
+        };
+        fold_row(params.filters.as_deref(), set, row, total)
+    }
+
     /// Update a row in this partition
     ///
     /// Returns true if a row was updated and false if this partition has been
@@ -1802,6 +1883,40 @@ where
                 }
                 true
             }
+        }
+    }
+
+    /// Fold the row a get would answer with into a total, whether this partition is loaded or still an archive
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// The twin of [`Self::get_by`]: another key's row of a named identity is folded into nothing (item 453).
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The get whose row is folded
+    /// * `set` - Its filter held for lookup, built from its own filter
+    /// * `total` - The total so far
+    ///
+    /// # Errors
+    ///
+    /// A sum past 128 bits, or a field no aggregate may name.
+    pub fn fold_by(
+        &self,
+        params: &UnsortedGet<R>,
+        set: &R::FilterSet,
+        total: &mut Partial,
+    ) -> Result<(), AggregateError> {
+        // another key's row of this identity is not a row this total is of
+        if !self.is_named(&params.names) {
+            return Ok(());
+        }
+        match self {
+            MaybeLoaded::Loaded { partition, .. } => partition.fold_by(params, set, total),
+            // the row is folded out of the archive, with nothing of it read into memory
+            MaybeLoaded::Accessible(read) => match &read.archived().row {
+                ArchivedMaybeRow::Row(row) => fold_archived::<R>(params.filters.as_deref(), set, row, total),
+                ArchivedMaybeRow::Tombstone => Ok(()),
+            },
         }
     }
 
@@ -2784,6 +2899,34 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         })
     }
 
+    /// Fold the rows a get would answer with into a total, where they lie
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// The twin of [`Self::get_by`], which selects its rows exactly the same three ways.
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The get whose rows are folded
+    /// * `set` - Its filter held for lookup, built from its own filter
+    /// * `total` - The total so far
+    ///
+    /// # Errors
+    ///
+    /// A sum past 128 bits, or a field no aggregate may name.
+    pub fn fold_by(&self, params: &SortedGet<T>, set: &T::FilterSet, total: &mut Partial) -> Result<(), AggregateError> {
+        let filters = params.filters.as_deref();
+        let mut fold = |row: &T| fold_row(filters, set, row, total);
+        match &params.sort_select {
+            // every live row
+            SortSelect::All => self.live_row_values().try_for_each(&mut fold),
+            // each row named, sought rather than walked to
+            SortSelect::Keys(keys) => keys.iter().filter_map(|key| self.live_row(key)).try_for_each(&mut fold),
+            // a range that cannot contain a key holds no rows, and would panic the seek
+            SortSelect::Range(range) if range.is_empty() => Ok(()),
+            SortSelect::Range(range) => self.live_rows_in_range(range).try_for_each(&mut fold),
+        }
+    }
+
     /// Check if any of the rows this exists selected are in this partition
     ///
     /// This is the twin of [`Self::get`] and selects its rows exactly the same three ways.
@@ -3254,6 +3397,12 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
             MaybeRow::Row(row) => Some(row),
             MaybeRow::Tombstone => None,
         })
+    }
+
+    /// Whether this partition holds any row that is no tombstone, from its counts alone
+    #[must_use]
+    pub fn has_live_row(&self) -> bool {
+        self.rows.len() > self.tombstones
     }
 
     /// Check if this partition is empty
@@ -3831,6 +3980,63 @@ where
                     }
                 })
             }
+        }
+    }
+
+    /// Fold the rows a get would answer with into a total, whether this partition is loaded or still an archive
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// The twin of [`Self::get_by`], over every record of an archived partition (F133), with nothing of it read
+    /// into memory. Another key's rows of a named identity are folded into nothing (item 453).
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The get whose rows are folded
+    /// * `set` - Its filter held for lookup, built from its own filter
+    /// * `seek` - The archived keys of this get, built the first time one is needed
+    /// * `total` - The total so far
+    ///
+    /// # Errors
+    ///
+    /// A sum past 128 bits, or a field no aggregate may name.
+    pub fn fold_by(
+        &self,
+        params: &SortedGet<R>,
+        set: &R::FilterSet,
+        seek: &mut Option<SeekBytes<R::Sort>>,
+        total: &mut Partial,
+    ) -> Result<(), AggregateError> {
+        // another key's rows of this identity are no rows this total is of
+        if !self.is_named(&params.names) {
+            return Ok(());
+        }
+        let read = match self {
+            // this partition is already in memory so fold it directly
+            MaybeLoaded::Loaded { partition, .. } => return partition.fold_by(params, set, total),
+            MaybeLoaded::Accessible(read) => read,
+        };
+        let pieces = read.pieces();
+        // put this get's keys in the form this archive's keys are in, once per query
+        let seek: &SeekBytes<R::Sort> = seek.get_or_insert_with(|| SeekBytes::new(&params.sort_select));
+        let filters = params.filters.as_deref();
+        let mut fold = |row: &<R as Archive>::Archived| fold_archived::<R>(filters, set, row, total);
+        match &params.sort_select {
+            // every live row of every record
+            SortSelect::All => pieces
+                .iter()
+                .flat_map(|piece| piece.archived().live_row_values())
+                .try_for_each(&mut fold),
+            // each row named, sought in the one record that holds it
+            SortSelect::Keys(_) => seek
+                .keys()
+                .filter_map(|raw| pieces.iter().find_map(|piece| Self::seek_archived(piece.archived(), raw)))
+                .try_for_each(&mut fold),
+            // a range that cannot contain a key holds no rows, and panics a seek
+            SortSelect::Range(range) if range.is_empty() => Ok(()),
+            SortSelect::Range(range) => pieces
+                .iter()
+                .flat_map(|piece| Self::archived_rows_in_range(piece.archived(), range, seek))
+                .try_for_each(&mut fold),
         }
     }
 

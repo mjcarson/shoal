@@ -22,8 +22,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::serde_json::Value;
-use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan};
-use shoal::shared::queries::parser::{self, ColumnInfo, FieldInfo, FieldRole};
+use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan, ShqlShow};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, FieldInfo, FieldRole};
 use shoal::traits::QuerySupport;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -295,6 +295,8 @@ pub struct Grid {
     total: bool,
     /// How many groups the total has, those not drawn yet among them, for one by group (F191)
     groups: Option<u64>,
+    /// How many columns, from the first, are the values a group is named by: one a field of its `GROUP BY` (F194)
+    keys: usize,
     /// The cell the cursor is on
     cursor: Spot,
     /// The cell a selection was started from
@@ -367,6 +369,8 @@ pub struct Grid {
     pub editor: Option<CellEditor>,
     /// What is said under the rows in place of how many there are, if anything is
     pub note: Option<Note>,
+    /// What the rows do not say of themselves, such as a member that did not answer, said for as long as they are shown
+    pub caution: Option<String>,
 }
 
 impl Grid {
@@ -387,6 +391,7 @@ impl Grid {
             key,
             total: false,
             groups: None,
+            keys: 0,
             cursor: start,
             anchor: start,
             shape: Shape::Cell,
@@ -423,6 +428,7 @@ impl Grid {
             deletes: Deletes::default(),
             editor: None,
             note: None,
+            caution: None,
         }
     }
 
@@ -498,34 +504,39 @@ impl Grid {
         Grid { total: true, ..Self::new(columns, None) }
     }
 
-    /// A grid of an aggregate's total by group, a group a row under its value
-    /// ([F191](../../../../docs/src/features/grouped-aggregates.md))
+    /// A grid of an aggregate's total by group, a group a row under its value of each field it is grouped by
+    /// ([F191](../../../../docs/src/features/grouped-aggregates.md),
+    /// [F194](../../../../docs/src/features/group-by-several-fields.md))
     ///
     /// # Arguments
     ///
-    /// * `headings` - The heading of each column, the field grouped by first
+    /// * `headings` - The heading of each column, the fields grouped by first
+    /// * `keys` - How many fields it is grouped by
     #[must_use]
-    pub fn of_groups(headings: &[String]) -> Self {
+    pub fn of_groups(headings: &[String], keys: usize) -> Self {
         let mut grid = Self::of_aggregate(headings);
         // a group's value is written as a row writes the field, so a text that reads `NULL` is not drawn as a null
-        if let Some(value) = grid.columns.first_mut() {
+        for value in grid.columns.iter_mut().take(keys) {
             value.written = Written::Debug;
         }
-        grid.groups = Some(0);
+        (grid.groups, grid.keys) = (Some(0), keys);
         grid
     }
 
-    /// Say which column counts a group's rows and what field the groups are of, which its histogram goes by
+    /// Say which column counts a group's rows and what fields the groups are of, which its histogram goes by
     ///
     /// # Arguments
     ///
     /// * `counts` - The place of the statement's `COUNT(*)`, if it has one
-    /// * `info` - The field grouped by, if the schema describes it
+    /// * `infos` - The columns of the table, as far as the schema describes them
     #[must_use]
-    pub fn counted(mut self, counts: Option<usize>, info: Option<&ColumnInfo>) -> Self {
+    pub fn counted(mut self, counts: Option<usize>, infos: &[ColumnInfo]) -> Self {
         self.counts = counts;
-        if let (Some(value), Some(info)) = (self.columns.first_mut(), info) {
-            value.holds = Holds::of(info);
+        for value in self.columns.iter_mut().take(self.keys) {
+            // each column of a group's values is headed by its field
+            if let Some(info) = infos.iter().find(|info| info.name == value.name) {
+                value.holds = Holds::of(info);
+            }
         }
         self
     }
@@ -555,18 +566,36 @@ impl Grid {
     pub fn of_scan<S: QuerySupport>(scan: &ShqlScan) -> Self {
         // an aggregate's columns are its statement's, a scan's of rows its table's fields
         match &scan.aggregate {
-            // by group its rows are its groups', their value first
-            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+            // by group its rows are its groups', their values first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| !ask.by.is_empty()) => {
                 let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
-                // what the groups' values are goes by the type of the field they are of
-                let field = aggregate.headings.first();
-                let info = S::table_columns(scan.table_name)
-                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
-                Self::of_groups(&aggregate.headings).counted(counts, info.as_ref())
+                let keys = aggregate.group.as_ref().map_or(0, |ask| ask.by.len());
+                // what the groups' values are goes by the types of the fields they are of
+                let infos = S::table_columns(scan.table_name).unwrap_or_default();
+                Self::of_groups(&aggregate.headings, keys).counted(counts, &infos)
             }
             Some(aggregate) => Self::of_aggregate(&aggregate.headings),
             None => Self::of_rows::<S, _>(scan.table_name, &scan.headers),
         }
+    }
+
+    /// A grid of a table's largest or busiest partitions, each under its key and with no row to edit or delete
+    /// ([F193](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// It is named for its table, so a partition is opened from its row as it is from one of the table's.
+    ///
+    /// # Arguments
+    ///
+    /// * `show` - The statement, as SHQL bound it
+    #[must_use]
+    pub fn of_show<S: QuerySupport>(show: &ShqlShow) -> Self {
+        // the key's fields are written as a row writes them, and the figures are bare numbers
+        let keys = show.keys.iter().map(|key| Column::new(*key, Written::Debug));
+        let figures = show.figures().iter().map(|figure| Column::new(*figure, Written::Number));
+        // a field of the table's may be called what a figure is, so its key's alone describe a column
+        let described = S::table_columns(show.table_name)
+            .map(|columns| columns.into_iter().filter(|column| column.has_role(ColumnRole::Partition)).collect());
+        Self::new(keys.chain(figures).collect(), None).named(show.table_name).described(described)
     }
 
     /// A grid of rows of a table the schema describes, named for it
@@ -583,9 +612,10 @@ impl Grid {
     /// The columns, as what writes rows takes them, each with what judges its values where it is a table's field
     #[must_use]
     pub fn fields<S: QuerySupport>(&self) -> Vec<Field> {
-        let judge = |name: &str| S::table_field_validator(self.table.as_deref()?, name);
+        // a figure beside a table's fields is none of them, whatever it is called
+        let judge = |it: &Column| S::table_field_validator(self.table.as_deref().filter(|_| it.written == Written::Debug)?, &it.name);
         let columns = self.columns.iter();
-        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
+        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(it) }).collect()
     }
 
     /// Hold at most [`SCAN_VIEW_ROWS`] rows, letting the earliest go
@@ -693,6 +723,7 @@ impl Grid {
         }
         (self.rows, self.dropped, self.groups) = (new.rows, new.dropped, new.groups);
         (self.cost, self.limit, self.answered) = (new.cost, new.limit, Instant::now());
+        self.caution = new.caution;
         // a delete that landed was of a row by the number it had then
         self.deletes = Deletes::default();
         let place = self.cursor.row.min(self.last()).max(self.first());
@@ -959,6 +990,11 @@ impl Grid {
     /// Whether its rows are a total's by group
     pub(super) fn is_grouped(&self) -> bool {
         self.groups.is_some()
+    }
+
+    /// How many columns, from the first, are the values a group is named by, none for rows that are no groups
+    pub(super) fn group_keys(&self) -> usize {
+        self.keys
     }
 
     /// Whether its rows are matched to another result's as they are now
@@ -1303,7 +1339,8 @@ impl Grid {
     /// under the cursor is
     ///
     /// A total by group is of the field it is grouped by, whichever column the cursor is in, each group as many rows as
-    /// its `COUNT(*)` says. It is folded again only when a summary would be.
+    /// its `COUNT(*)` says. One by several is of the one the cursor is in, its rows summed over the others, or of the
+    /// first where the cursor is on a figure (F194). It is folded again only when a summary would be.
     ///
     /// # Errors
     ///
@@ -1320,7 +1357,10 @@ impl Grid {
                 Some(selection) if selection.shape != Shape::Cell => selection.rows,
                 _ => self.first()..=self.last(),
             },
-            column: if counts.is_some() { 0 } else { self.cursor.column },
+            column: match counts {
+                Some(_) if self.cursor.column >= self.keys => 0,
+                _ => self.cursor.column,
+            },
             revision: self.revision,
             gone: self.deletes.gone(self.first()),
         };
@@ -1431,15 +1471,71 @@ impl Grid {
             RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram | RowsAs::Route => (down, right),
         };
         // where the cursor would land were there rows and columns enough
-        let row = self.cursor.row.saturating_add_signed(down);
+        let row = match self.adrift.filter(|_| down != 0 && self.rows_as != RowsAs::Expanded) {
+            Some(line) => self.row_from(line, down),
+            None => self.cursor.row.saturating_add_signed(down),
+        };
         let column = self.cursor.column.saturating_add_signed(right);
         let near = down > 0 && self.near_end(row);
+        // a move across a line the other result has alone stays on that line
+        let adrift = self.adrift.filter(|_| down == 0);
         // held to the cells there are
         self.move_to(Spot {
             row: row.min(self.last()).max(self.first()),
             column: column.min(self.columns.len().saturating_sub(1)),
         });
+        self.adrift = adrift;
         near
+    }
+
+    /// The place some rows from a line that has none here, the first of them being the nearest that way
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line
+    /// * `down` - The rows to move down by, or up if negative
+    fn row_from(&self, line: u64, down: i64) -> u64 {
+        // the last row over the line, or one before the first where it is over every row
+        let over = (self.first()..line).rev().find_map(|line| self.place_on(line)).unwrap_or(self.first() - 1);
+        // the row over it is one up already, and the one under it one down
+        over.saturating_add_signed(if down < 0 { down + 1 } else { down })
+    }
+
+    /// Go to the nearest line under or over the cursor's with a difference on it, in either result compared, returning what
+    /// [`Grid::move_cursor`] does
+    ///
+    /// A line only the other result has a row on is gone to as a line, the cursor left on the row over it.
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - Whether to look under the cursor's line, rather than over it
+    pub fn go_to_difference(&mut self, down: bool) -> bool {
+        let from = self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row)).saturating_sub(self.first());
+        let found = self.side.as_ref().and_then(|side| side.next_stop(usize::try_from(from).ok()?, down));
+        let Some(line) = found.map(|line| self.first() + line as u64) else {
+            // more rows may have one, so a move down asks for them
+            let way = if down { "down" } else { "up" };
+            self.say(format!("nothing further {way} differs in the rows loaded"), false);
+            return down;
+        };
+        match self.place_on(line) {
+            Some(row) => {
+                // a value that differs is brought on screen, unless the cursor's own column has one
+                let column = match self.standing(self.number_at(row)) {
+                    Some(Standing::Differs(columns)) if !columns.contains(&self.cursor.column) => columns.first().copied(),
+                    _ => None,
+                };
+                self.move_to(Spot { row, column: column.unwrap_or(self.cursor.column) });
+            }
+            None => {
+                self.move_to(Spot { row: self.place_by(line), ..self.cursor });
+                self.adrift = Some(line);
+                self.say("only the other pane has this row", false);
+            }
+        }
+        // rows a field a line are found by the cursor's
+        self.expanded.find_cursor();
+        down && self.near_end(self.place_by(line))
     }
 
     /// The rows and the columns a move over the fields of expanded rows is, down going on into the next row and right to
@@ -1706,7 +1802,7 @@ impl Grid {
     }
 
     /// Whether what differs from another result is marked
-    fn compared(&self) -> bool {
+    pub(crate) fn compared(&self) -> bool {
         self.side.as_ref().is_some_and(|side| side.marks)
     }
 
@@ -1941,7 +2037,9 @@ impl Grid {
         let selection = self.selection();
         let foot = (self.top + height as u64).min(self.last_line_at() + 1);
         // the cursor is left out where the row it goes along with is not one of these
-        let astray = self.level.is_some_and(|level| self.first() + level.line != self.line_of(self.cursor.row));
+        let along = self.level.is_some_and(|level| self.first() + level.line != self.line_of(self.cursor.row));
+        // nor where it is on a line only the other result has a row on
+        let astray = along || (self.level.is_none() && self.adrift.is_some());
         let digits = self.last().to_string().len();
         let mut formatted = 0;
         // format the rows on screen and no others
@@ -2143,6 +2241,11 @@ impl Grid {
             line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         } else if let Some(gone) = self.changes.as_ref().and_then(Changes::gone) {
             line.push_span(Span::styled(gone, changed(theme)));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
+        }
+        // what the rows leave out may be what they were asked for
+        if let Some(caution) = &self.caution {
+            line.push_span(Span::styled(caution.clone(), theme.fg(Role::Warning)));
             line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         }
         // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so

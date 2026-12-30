@@ -672,7 +672,8 @@ where
     let named = |key: u64, error: rkyv::rancor::Error| {
         ServerError::GlommioGeneric(format!("walked partition {key:016x} does not validate as rows: {error}"))
     };
-    let filter = spec.spec.filters.as_ref();
+    // whether each row is held to a filter or a null test, asked once (F196)
+    let filters = spec.filters_rows();
     let mut chunk = Gathering::<P>::new();
     // the chunk placed last that a partition ended inside, kept up to that end so a shed can make it again (O183)
     let mut marked: Option<Gathering<'_, P>> = None;
@@ -758,8 +759,8 @@ where
                 #[allow(clippy::cast_possible_truncation)]
                 steps.take(each as usize).await;
                 // a row the filter drops is read and never handed out
-                if let Some(filter) = filter {
-                    let kept = spec.keeps_archived(filter, row);
+                if filters {
+                    let kept = spec.keeps_archived(row);
                     // what holding a row to a filter cost is not in the row's bytes, so the core
                     // is offered up after each
                     steps.offer().await;

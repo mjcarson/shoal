@@ -3569,6 +3569,24 @@ impl Core {
                 ))));
                 return;
             }
+            // what is running is the shards' to say and to stop, on the connection's own (F192)
+            AdminKind::Running | AdminKind::Stop { .. } => {
+                let _ = call.reply.send(answer(Err(AdminError::new(
+                    ErrorCode::InvalidRequest,
+                    "what is running is listed and stopped by the shard a client connection reached, \
+                     never by the control thread",
+                ))));
+                return;
+            }
+            // and a table's partitions are the shards' to size and count (F193)
+            AdminKind::Partitions(_) => {
+                let _ = call.reply.send(answer(Err(AdminError::new(
+                    ErrorCode::InvalidRequest,
+                    "a table's largest and busiest partitions are said by the shard a client connection \
+                     reached, never by the control thread",
+                ))));
+                return;
+            }
             // a stripe's resolution is a commit to its row, made by the shard the client's
             // connection reached as an object operation is; nothing routes one here (F93)
             AdminKind::ResolveStripe { .. } => {

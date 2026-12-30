@@ -17,6 +17,7 @@ mod partitions;
 mod persistent;
 mod resident;
 pub mod saved;
+pub mod sizes;
 pub mod storage;
 pub mod walk;
 

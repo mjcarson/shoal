@@ -32,21 +32,23 @@ use super::{ColumnInfo, ColumnRole, FieldRole, TypeValidator};
 use crate::shared::traits::QuerySupport;
 
 mod scan;
+mod show;
 
 #[cfg(test)]
 mod tests;
 
 pub use scan::{ExpectingScan, OrderClause};
+pub use show::ExpectingShow;
 
 /// The kind of thing the grammar expects at the cursor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expecting {
-    /// The keyword that starts a statement: a read's `SELECT`, `SCAN` or `LIST`, or a write's `INSERT`, `UPDATE` or
+    /// The keyword that starts a statement: a read's `SELECT`, `SCAN`, `LIST` or `SHOW`, or a write's `INSERT`, `UPDATE` or
     /// `DELETE`, or the `AT` that names its latency level first
     Select,
     /// The latency level an `AT` names: `CRITICAL`, `STANDARD` or `BULK` (F173)
     Level,
-    /// The `*` that asks for whole rows, or the name of a projection
+    /// The `*` that asks for whole rows, the name of a projection, or the first of its aggregates
     Star,
     /// The `FROM` keyword
     From,
@@ -94,6 +96,8 @@ pub enum Expecting {
     Write(ExpectingWrite),
     /// A part of a `SCAN` or a `LIST` that no `SELECT` has
     Scan(ExpectingScan),
+    /// A part only a `SHOW` has
+    Show(ExpectingShow),
     /// Nothing at all, either because the query is already complete or because it is malformed
     Nothing,
 }
@@ -620,6 +624,8 @@ pub(super) struct Walk {
     writing: WriteWalk,
     /// How far they have got as a scan or a listing
     scanning: scan::ScanWalk,
+    /// How far they have got as a `SHOW`
+    showing: show::ShowWalk,
 }
 
 impl Default for Walk {
@@ -629,6 +635,7 @@ impl Default for Walk {
             expecting: Expecting::Select,
             writing: WriteWalk::default(),
             scanning: scan::ScanWalk::default(),
+            showing: show::ShowWalk::default(),
         }
     }
 }
@@ -647,9 +654,10 @@ impl Walk {
         if current == Expecting::Nothing {
             return;
         }
-        // a write has a walk of its own past its first keyword, and so do a scan and a listing
+        // a write has a walk of its own past its first keyword, and so do a scan with a listing, and a SHOW
         let own = self.writing.step(&current, token, context);
-        if let Some(next) = own.or_else(|| self.scanning.step(&current, token, context)) {
+        let own = own.or_else(|| self.scanning.step(&current, token, context));
+        if let Some(next) = own.or_else(|| self.showing.step(&current, token, context)) {
             self.expecting = next;
             return;
         }
@@ -1187,6 +1195,7 @@ fn may_end<S: QuerySupport>(context: &CompletionContext) -> bool {
             columns_left(&columns, &context.named, &is_keyed).is_empty()
         }
         Expecting::Scan(expecting) => scan::may_end::<S>(expecting, context),
+        Expecting::Show(expecting) => show::may_end(*expecting),
         _ => false,
     }
 }
@@ -1205,8 +1214,12 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
         S::parse_scan(query).is_ok()
     } else if super::is_list(query) {
         super::ParsedList::new(query).is_ok_and(|list| S::bucket_names().contains(&list.bucket_name.as_str()))
+    } else if super::is_show(query) {
+        crate::shared::queries::ShqlShow::parse::<S>(query).is_ok()
     } else if super::is_write(query) {
         S::parse_write(query).is_ok()
+    } else if super::is_total(query) {
+        S::parse_total(query).is_ok()
     } else {
         S::parse(query).is_ok()
     }
@@ -1223,7 +1236,7 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
     match &context.expecting {
         // the keywords and punctuation that hold a query together, a write's first words, and the AT that may name its
         // level first, unless one has (Resolved #533)
-        Expecting::Select => ["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE"]
+        Expecting::Select => ["SELECT", "SCAN", "LIST", "SHOW", "INSERT", "UPDATE", "DELETE"]
             .iter()
             .map(|keyword| keyword_suggestion(keyword, &context.word))
             .chain(context.level.is_none().then(|| keyword_suggestion("AT", &context.word)))
@@ -1237,6 +1250,8 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
         Expecting::Write(expecting) => write_candidates::<S>(expecting, context),
         // and those only a scan or a listing has
         Expecting::Scan(expecting) => scan::scan_candidates::<S>(expecting, context, before),
+        // and those only a SHOW has
+        Expecting::Show(expecting) => show::show_candidates::<S>(*expecting, context),
         // a query asks for whole rows with a star, or for a subset of them by naming one of
         // this databases projections. the table is not known yet at this point in the query,
         // so every projection is offered and binding is what rejects one of another table
@@ -1249,17 +1264,30 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
                         format!("projection of {table}"),
                     )
                 }))
+                // or for totals of them, and no row at all (F195)
+                .chain(scan::functions(&context.word, true))
                 .collect()
         }
         Expecting::From => vec![keyword_suggestion("FROM", &context.word)],
         Expecting::Where => vec![keyword_suggestion("WHERE", &context.word)],
         // the operators this field can be constrained by, which depends on the role it plays
         Expecting::Operator { field } => {
-            // every field can be matched against one value or against a list of them
-            let mut operators = vec![
-                Suggestion::new("=", SuggestionKind::Keyword, "equals"),
-                keyword_suggestion("IN", &context.word),
-            ];
+            // a scan may ask whether an optional field has a value, and compares its filter fields alone (F196)
+            let scans = super::is_scan(before);
+            let column = context
+                .table
+                .as_ref()
+                .and_then(|table| S::table_columns(table))
+                .and_then(|columns| columns.into_iter().find(|column| column.name == field.as_str()));
+            let mut operators = Vec::new();
+            // every other field can be matched against one value or against a list of them
+            if !scans || column.as_ref().is_none_or(|column| column.has_role(ColumnRole::Filter)) {
+                operators.push(Suggestion::new("=", SuggestionKind::Keyword, "equals"));
+                operators.push(keyword_suggestion("IN", &context.word));
+            }
+            if scans && column.is_some_and(|column| column.optional) {
+                operators.push(keyword_suggestion("IS", &context.word));
+            }
             // only a sort key of one field can be bounded, so offering a range on anything else
             // teaches the wrong thing and lands the user on a binding error: a filter is a
             // membership test, and a field of a composite sort key takes points alone (item 42)
@@ -1295,12 +1323,15 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
             Suggestion::new(",", SuggestionKind::Keyword, "another value"),
             Suggestion::new(")", SuggestionKind::Keyword, "end of value list"),
         ],
-        Expecting::Continuation => vec![
-            keyword_suggestion("AND", &context.word),
-            keyword_suggestion("OR", &context.word),
-            keyword_suggestion("LIMIT", &context.word),
-            Suggestion::new(";", SuggestionKind::Keyword, "end of query"),
-        ],
+        Expecting::Continuation => {
+            let mut next = vec![keyword_suggestion("AND", &context.word), keyword_suggestion("OR", &context.word)];
+            // a total is of every row it keeps, so it takes no limit
+            if !super::is_total(before) {
+                next.push(keyword_suggestion("LIMIT", &context.word));
+            }
+            next.push(Suggestion::new(";", SuggestionKind::Keyword, "end of query"));
+            next
+        }
         Expecting::End => vec![Suggestion::new(
             ";",
             SuggestionKind::Keyword,

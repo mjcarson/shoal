@@ -250,6 +250,11 @@
   - [F189. Conditional writes in SHQL](features/shql-conditions.md)
   - [F190. A condition on any field of a row](features/conditions-on-any-field.md)
   - [F191. Counts by group, distinct counts and a field's count](features/grouped-aggregates.md)
+  - [F192. What a cluster is running, listed and stopped](features/running-operations.md)
+  - [F193. A table's largest and busiest partitions](features/hot-partitions.md)
+  - [F194. `GROUP BY` several fields](features/group-by-several-fields.md)
+  - [F195. Totals of a partition, folded on its shard](features/partition-totals.md)
+  - [F196. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
 
 # Direction
 
@@ -867,11 +872,13 @@
   - [550. A std receive the kanal guard read as kept](appendix/resolved/discarded-std-receive-read-as-kept.md)
   - [555. shoalctl where nothing names an inventory](appendix/resolved/shoalctl-starts-with-no-inventory.md)
   - [556. Closing the first tab](appendix/resolved/closing-the-first-tab.md)
+  - [557. A peak read with its memory](appendix/resolved/a-peak-read-with-its-memory.md)
   - [558. An open object on a task](appendix/resolved/an-open-object-on-a-task.md)
   - [559. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)
   - [560. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
   - [561. A page's answer timed when it was read](appendix/resolved/a-pages-answer-timed-when-read.md)
   - [562. The cluster tab signed in to the leader](appendix/resolved/cluster-tab-leader-signed-in.md)
+  - [565. A dropped client's scan connection](appendix/resolved/dropped-scans-connections.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

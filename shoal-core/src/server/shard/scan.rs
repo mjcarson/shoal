@@ -64,7 +64,9 @@ use crate::server::database::ShoalDatabase;
 use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, Waiter, PRINCIPAL_HELD_SHARE};
+use crate::server::running::PageBegun;
 use crate::server::scans::{OwedPage, PageWatch};
+use crate::shared::protocol::running::RunningKind;
 use crate::server::faults;
 use crate::server::step_clock::{enter_poll_part, PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
@@ -85,6 +87,7 @@ use crate::server::tables::storage::fs::order_index::{OrderIndex, RangeRead, IND
 use crate::server::tables::walk::ordered::{OrderedChunks, OrderedScratch};
 use crate::shared::placement::tablet_range;
 use crate::shared::protocol::read::ReadLevel;
+use crate::shared::queries::NullTests;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::scan::{
@@ -2971,6 +2974,13 @@ where
                 "a listing reads a bucket's object table alone",
             ));
         }
+        // an ordered page's rows are every row of its range, and no client asks a null test of them (F196)
+        if call.ask.ordered.is_some() && NullTests::carried(&call.ask.spec) {
+            return Err(WalkRefusal::new(
+                ErrorCode::InvalidRequest,
+                "an ordered page asks no field whether it has a value",
+            ));
+        }
         // the spec is its table's filter and projection, read once by the page's first admission and
         // carried with it from there, through its route, its wait and its task (O176)
         if call.ask.read.is_none() && !call.ask.spec.is_empty() && !call.ask.listing {
@@ -3890,6 +3900,9 @@ pub struct Served {
 ///   last frame is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
 /// * `held` - Its principal's count of what its unwritten answers hold, which the body's draws are
 ///   counted against until it is written ([F148](../../../../docs/src/features/scan-shares.md))
+///
+/// Returns the tablets the answer finished beside it, none for a page answered with a failure
+/// ([F192](../../../../docs/src/features/running-operations.md)).
 fn scan_reply(
     asked: &ScanPage,
     mut read: ScanRead,
@@ -3897,7 +3910,7 @@ fn scan_reply(
     span: &Span,
     owed: Arc<OwedPage>,
     held: Arc<AtomicU64>,
-) -> Reply {
+) -> (Reply, TabletSet) {
     // the body first, since the answer's head says what it holds; an aggregate has none, its count and
     // values in the answer's frame alone (F156), but one by group, whose groups are its body (F191)
     let (answer, range) = match (read.rows_body.take(), read.groups_body.take()) {
@@ -3936,7 +3949,8 @@ fn scan_reply(
                 Ok(body) => body,
                 Err(error) => {
                     let why = format!("the page's partitions could not be written: {error:?}");
-                    return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+                    let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+                    return (reply, TabletSet::new());
                 }
             };
             let mut answer = read.answer(asked, body.chunks(), body.len());
@@ -3956,18 +3970,21 @@ fn scan_reply(
             why,
         );
         let why = format!("the page's answer could not be right: {why}");
-        return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+        let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+        return (reply, TabletSet::new());
     }
     let body = match answer.encode_body() {
         Ok(body) => body,
         Err(error) => {
             let why = format!("the page's answer did not encode: {error}");
-            return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+            let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+            return (reply, TabletSet::new());
         }
     };
     let mut archived = AlignedVec::with_capacity(body.len());
     archived.extend_from_slice(&body);
-    Reply {
+    let finished = answer.finished(asked);
+    let reply = Reply {
         id: asked.page,
         index: 0,
         end: true,
@@ -3984,7 +4001,8 @@ fn scan_reply(
         token: None,
         leader: None,
         op: None,
-    }
+    };
+    (reply, finished)
 }
 
 impl<D: ShoalDatabase> Shard<D>
@@ -3995,6 +4013,54 @@ where
             rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
         >,
 {
+    /// Whether a connection may read a table whole, and by what name not: the table and its name
+    ///
+    /// A table this schema lacks, a bucket's generated table, whoever asks, a table not committed, and a principal
+    /// without `scan` on it, in that order.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `table_id` - The table
+    pub(super) fn judge_table(&self, client: Uuid, table_id: TableId) -> Result<(D::TableNames, &'static str), (ErrorCode, String)> {
+        let Some(table) = D::table_of_id(table_id) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema has no table with the identity {table_id}"),
+            ));
+        };
+        let position = table.position();
+        let name = <D::ClientType as QuerySupport>::table_names()
+            .get(position)
+            .copied()
+            .unwrap_or("?");
+        // a bucket's generated table is reached only through its listing, whoever asks (F79)
+        if let Some(bucket) = table.bucket() {
+            return Err((
+                ErrorCode::GeneratedTable,
+                format!("{name} is generated for bucket {bucket}, and no client scans it"),
+            ));
+        }
+        if self.uncommitted.get(position).copied().unwrap_or(false) {
+            return Err((
+                ErrorCode::UncommittedTable,
+                format!("{name} is not in the cluster's committed schema yet"),
+            ));
+        }
+        // a scan reads a table whole, which reading its rows by key never grants
+        if let Some(access) = self.restricted_access(client) {
+            let held = access.on(position);
+            if !held.contains(Privileges::SCAN) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name}: it holds {held} on it"),
+                ));
+            }
+        }
+        Ok((table, name))
+    }
+
     /// Whether this node answers a page a connection sent, and by what name if not
     ///
     /// In the order a page is refused in: tablets cut otherwise, and a listing that asks for more
@@ -4040,44 +4106,13 @@ where
             return self.judge_ordered(client, page);
         }
         let table_id = TableId(page.target);
-        let Some(table) = D::table_of_id(table_id) else {
-            return Err((
-                ErrorCode::UnknownOperation,
-                format!("this schema has no table with the identity {table_id}"),
-            ));
-        };
-        let position = table.position();
-        let name = <D::ClientType as QuerySupport>::table_names()
-            .get(position)
-            .copied()
-            .unwrap_or("?");
-        // a bucket's generated table is reached only through its listing, whoever asks (F79)
-        if let Some(bucket) = table.bucket() {
-            return Err((
-                ErrorCode::GeneratedTable,
-                format!("{name} is generated for bucket {bucket}, and no client scans it"),
-            ));
-        }
-        if self.uncommitted.get(position).copied().unwrap_or(false) {
-            return Err((
-                ErrorCode::UncommittedTable,
-                format!("{name} is not in the cluster's committed schema yet"),
-            ));
-        }
-        // a scan reads a table whole, which reading its rows by key never grants
+        let (table, name) = self.judge_table(client, table_id)?;
+        // and the level it asked at, refused rather than lowered: Critical needs a grant of its own
+        // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)), and Standard on a whole scan
+        // or an aggregate, above its kind's default of Bulk, `standard` or `critical`
+        // ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
         if let Some(access) = self.restricted_access(client) {
-            let held = access.on(position);
-            if !held.contains(Privileges::SCAN) {
-                let principal = self.principals.get(&client).cloned().unwrap_or_default();
-                return Err((
-                    ErrorCode::Unauthorized,
-                    format!("{principal} may not scan {name}: it holds {held} on it"),
-                ));
-            }
-            // and the level it asked at, refused rather than lowered: Critical needs a grant of its own
-            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)), and Standard on a whole scan
-            // or an aggregate, above its kind's default of Bulk, `standard` or `critical`
-            // ([Resolved #537](../../../../docs/src/appendix/resolved/standard-scans-granted.md))
+            let held = access.on(table.position());
             if !held.admits(page.request_kind(), page.latency) {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
                 let level = page.latency_level().name();
@@ -4096,6 +4131,21 @@ where
         }
         if let Some((code, why)) = page.refusal() {
             return Err((code, why.to_owned()));
+        }
+        // whether a field has a value is asked in rows and in aggregates alike, and a cluster answers neither before
+        // every member can (F196)
+        if self.local.is_some() && NullTests::carried(&page.spec) {
+            let activated = self.map.get().activated_wire;
+            if activated < crate::shared::protocol::NULL_TESTS_WIRE_VERSION {
+                return Err((
+                    ErrorCode::WireVersion,
+                    format!(
+                        "this cluster answers no scan with IS NULL or IS NOT NULL until its null tests' wire version, {}, \
+                         is activated: it has activated {activated}",
+                        crate::shared::protocol::NULL_TESTS_WIRE_VERSION
+                    ),
+                ));
+            }
         }
         // an aggregate's page: a cluster answers none before its aggregates' wire version, whose grant a
         // connection could not hold before it, and each term names a field the table aggregates, judged
@@ -4129,6 +4179,17 @@ where
                                 "this cluster answers no aggregate by group until its groups' wire version, {}, is \
                                  activated: it has activated {activated}",
                                 crate::shared::protocol::GROUP_WIRE_VERSION
+                            ),
+                        ));
+                    }
+                    // and by several fields together only past a version of its own (F194)
+                    if group.by.len() > 1 && activated < crate::shared::protocol::GROUP_FIELDS_WIRE_VERSION {
+                        return Err((
+                            ErrorCode::WireVersion,
+                            format!(
+                                "this cluster answers no aggregate grouped by several fields until their wire \
+                                 version, {}, is activated: it has activated {activated}",
+                                crate::shared::protocol::GROUP_FIELDS_WIRE_VERSION
                             ),
                         ));
                     }
@@ -4321,6 +4382,23 @@ where
         Ok(table_id)
     }
 
+    /// The name a scan is listed by: its bucket's for a listing, and its table's for any other (F192)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table the page reads
+    /// * `page` - The page
+    fn scanned_name(&self, table: TableId, page: &ScanPage) -> &'static str {
+        // a listing reads a generated table, which no client is told of
+        if page.kind == ScanTarget::Listing {
+            return listed_bucket::<D>(BucketId(page.target)).map_or("", |(name, _, _)| name);
+        }
+        D::table_of_id(table)
+            .and_then(|table| <D::ClientType as QuerySupport>::table_names().get(table.position()))
+            .copied()
+            .unwrap_or("")
+    }
+
     /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
     /// executor hosting its lowest tablet read it, and hand its answer to the connection's writer
     ///
@@ -4429,6 +4507,36 @@ where
             }
             Serve::Admitted(owed) => owed,
         };
+        // the scan is listed from here, or refused if someone stopped it: this page's place goes back
+        // with it, its client told by name (F192)
+        let running = self.comms.running().clone();
+        let scan_for = match &principal {
+            ScanPrincipal::Named(name) => Some(name.clone()),
+            _ => None,
+        };
+        let begun = PageBegun {
+            scan: page.scan,
+            page: id,
+            kind: match (page.kind, page.body) {
+                (ScanTarget::Listing, _) => RunningKind::Listing,
+                (ScanTarget::Ordered, _) => RunningKind::Ordered,
+                (ScanTarget::Table, ScanBody::Aggregate) => RunningKind::Aggregate,
+                (ScanTarget::Table, _) => RunningKind::Scan,
+            },
+            on: self.scanned_name(table, &page),
+            principal: scan_for.clone(),
+            client,
+            tablets: &page.tablets,
+            watch: watch.clone(),
+        };
+        if let Err(why) = running.begin(begun, Instant::now()) {
+            self.walks.unserve(client, id);
+            self.walks.client.refused += 1;
+            let _ = reply_tx
+                .send(objects::failure_reply(id, ErrorCode::Stopped, &why, attempt, &span))
+                .await;
+            return;
+        }
         let body = ask.body;
         let listing = ask.listing;
         let ordered = ask.ordered.is_some();
@@ -4480,6 +4588,13 @@ where
                     }
                 }
             };
+            // a page someone stopped is told so, whatever it came to by then: its client still waits (F192)
+            let outcome = match running.stopped(page.scan, scan_for.as_ref(), Instant::now()) {
+                Some(why) => Some(Err(WalkRefusal::new(ErrorCode::Stopped, why))),
+                None => outcome,
+            };
+            // what the page adds to what its scan is listed with, if it was read
+            let mut came_to = None;
             let mut served = Served {
                 client,
                 page: id,
@@ -4502,7 +4617,8 @@ where
                     served.tablets_refused = read.refusals.len() as u64;
                     // its answer's holds counted before the reservation goes, so the principal's
                     // count never dips under what the page holds (item 396)
-                    let reply = scan_reply(&page, read, attempt, &span, owed, held);
+                    let (reply, finished) = scan_reply(&page, read, attempt, &span, owed, held);
+                    came_to = Some((served.rows, served.bytes, finished));
                     drop(reserved);
                     Some(reply)
                 }
@@ -4512,6 +4628,10 @@ where
                 }
                 None => None,
             };
+            // off what is listed as being read before its answer goes, so a client that has its last page
+            // finds its scan listed no more (F192)
+            let came_to = came_to.as_ref().map(|(rows, bytes, finished)| (*rows, *bytes, finished));
+            running.end(page.scan, scan_for, id, came_to, Instant::now());
             // a page its client cancelled is answered by the cancel alone, and one whose connection
             // ended by nobody; its answer, and the draw it holds, are dropped here. A page its own
             // waiter gave up is told so: its client still waits (Resolved #383)

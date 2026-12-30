@@ -35,6 +35,17 @@ pub fn add(
         })
         .collect();
 
+    // the same for one field by its name, which formats nothing else of the row
+    let named_value_arms: Vec<_> = all_fields
+        .iter()
+        .map(|(ident, _)| {
+            let name = ident.to_string();
+            quote! {
+                #name => Some(format!("{:?}", self.#ident))
+            }
+        })
+        .collect();
+
     stream.extend(quote! {
         #[automatically_derived]
         impl ::shoal::shared::traits::TableRowFormat for #archived_name {
@@ -44,6 +55,16 @@ pub fn add(
 
             fn row_values(&self) -> Vec<String> {
                 vec![#(#row_value_exprs),*]
+            }
+
+            fn values_of(&self, names: &[&str]) -> Vec<String> {
+                names
+                    .iter()
+                    .filter_map(|name| match *name {
+                        #(#named_value_arms,)*
+                        _ => None,
+                    })
+                    .collect()
             }
         }
     });

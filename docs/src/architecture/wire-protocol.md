@@ -64,7 +64,7 @@ exact match is what keeps it out.
 | `GoAway` | 11 | server → client | reserved — the clean close [item 32](../appendix/resolved/client-gone-broadcast.md#alternatives-rejected) left to it |
 | `Cancel` | 12 | client → server, and node ↔ node | yes — [F75](../features/client-cancel.md): a bundle's id, from a client granted `CLIENT_CAP_CANCEL`, answered with one `Error` frame of code `Cancelled`; on a data lane, a forwarded bundle and an attempt bound, to a peer that negotiated `CAP_CANCEL_V1`. ~~reserved — [item 60](../appendix/known-issues.md#60-a-result-stream-that-is-not-drained-to-the-end-leaks-its-slot-in-the-client)~~ |
 | 13 – 22 | | node ↔ node | the peer protocol — [F38](../features/inter-node-transport.md) |
-| `Admin` | 23 | client → server | yes — [F39](../features/membership.md): an operation as JSON under a query id |
+| `Admin` | 23 | client → server | yes — [F39](../features/membership.md): an operation as JSON under a query id. Since [F192](../features/running-operations.md) also what a member is running and a stop of one operation, neither of them committed, which a cluster is asked only once wire 34 is activated. Since [F193](../features/hot-partitions.md) also a table's largest and busiest partitions, once wire 35 is |
 | `AdminResponse` | 24 | server → client | yes — [F39](../features/membership.md): its answer under the same id |
 | 25 – 26 | | node ↔ node | the replication lane — [F40](../features/replication.md) |
 | `Data` | 27 | both | yes — [F73](../features/bodies-across-frames.md): a stream's bytes, after an opener, between peers that granted `CLIENT_CAP_STREAMS` |
@@ -412,6 +412,8 @@ pub enum ResponseAction<T> {
     Error(ResponseError),
     /// since F68: a conditional write whose condition did not hold, and why
     Refused(ConditionRefusal),
+    /// since F195: what the rows a get names come to, and none of them
+    Total(TotalAnswer),
 }
 ```
 
@@ -425,7 +427,10 @@ not be read are no longer the same answer. The variant is appended, never insert
 wire representation from the declaration order. `Refused` is appended after it by
 [F68](../features/conditional-writes.md): a conditional write whose row was not as its writer
 expected answers `RowExists`, `RowMissing` or `RowMismatch`. That is a definite answer, not an
-`ErrorCode`, and the client raises it as `Errors::Refused`. The query it answers is
+`ErrorCode`, and the client raises it as `Errors::Refused`. `Total` is appended after that by
+[F195](../features/partition-totals.md), its payload boxed so an answer is no larger, and answers `Aggregate`, appended to both kinds of query
+and boxed too. A cluster answers one only once wire 37 is activated. A build before it ends the connection on the query, so the client
+asks for the activated wire before it sends one. The query it answers is
 `UnsortedQuery::Conditional` or `SortedQuery::Conditional`, also appended, which leaves
 `CLIENT_WIRE_VERSION` at 4. A replicated one needs wire 7 activated. ~~`CLIENT_WIRE_VERSION` is
 4~~ ~~It is 5~~ It was 5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds), which
@@ -593,7 +598,15 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   an operation and a field's position. Its answer is `STREAMED` when it kept a row, its body chunks of kind 6
   (`Vec<GroupEntry>`), with no values in its head. A cluster answers one only once wire 33 is activated, refusing
   `WireVersion` before. A build before it refuses one `InvalidRequest` and keeps the connection, so it takes no
-  capability bit.
+  capability bit. An ask by two to six fields ([F194](../features/group-by-several-fields.md)) is version 2 of the same 80 bytes,
+  their count in byte 3 and their positions a `u16` each from byte 4, answered from wire 36.
+- **A page with null tests** ([F196](../features/null-tests.md)), of rows, an aggregate or groups, has a trailer after its archived spec: a `u16` a test,
+  its field's position with the top bit set for `IS NULL`; their count, a `u16`; a version byte, 1; five zero bytes; and sixteen of `0xFF`. A build
+  before it reads the `0xFF` as the spec's projection, refuses the page `InvalidRequest` and keeps the connection, so it takes no capability bit. A
+  cluster answers one only once wire 38 is activated, refusing `WireVersion` before.
+- **A scan someone else stopped** ([F192](../features/running-operations.md)) has its pages answered with one `Error` frame each of code
+  `Stopped` (34), those in flight and any asked in the ten minutes after. It is not `Cancelled` (33), which a client drops as
+  the acknowledgement of its own cancel.
 - **An ordered page** ([F166](../features/ordered-pages.md)), target kind 3, on a connection granted
   `CLIENT_CAP_ORDERED_SCANS` (bit 7, the hello's last) too, names a table that declares an order and exactly one tablet,
   its spec section an `OrderedSpec`: `[flags][3 reserved][lower length u16][upper length u16][row spec length u32]`

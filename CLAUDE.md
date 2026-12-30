@@ -531,6 +531,11 @@ standalone node always has it.
 | | | 31 | the `standard` grant (item 537) |
 | | | 32 | a write held to any field of its row (F190) |
 | | | 33 | an aggregate by group (F191) |
+| | | 34 | what a member runs, listed and stopped (F192) |
+| | | 35 | a table's largest and busiest partitions (F193) |
+| | | 36 | an aggregate by several fields (F194) |
+| | | 37 | a partition's totals (F195) |
+| | | 38 | whether a field has a value (F196) |
 
 ### Wire protocol
 

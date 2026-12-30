@@ -46,6 +46,9 @@ pub struct HintField {
     pub roles: Vec<ColumnRole>,
     /// Whether only the `IF` of an `UPDATE` or a `DELETE` may name it
     pub condition: bool,
+    /// Whether only an `IS NULL` or an `IS NOT NULL` of a `SCAN` may name it
+    /// ([F196](../../../../../docs/src/features/null-tests.md))
+    pub tested: bool,
     /// Whether the statement names it already
     pub named: bool,
 }
@@ -64,8 +67,10 @@ pub struct SchemaHint {
 /// The kind of statement a hint is of
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A `SELECT`
+    /// A `SELECT` of rows
     Select,
+    /// A `SELECT` of aggregates
+    Total,
     /// A `SCAN` of rows
     Scan,
     /// A `SCAN` of aggregates
@@ -89,6 +94,7 @@ impl Kind {
     fn names_by(self, role: ColumnRole) -> bool {
         match self {
             Kind::Select => matches!(role, ColumnRole::Partition | ColumnRole::Sort | ColumnRole::Filter),
+            Kind::Total => Kind::Select.names_by(role) || role == ColumnRole::Aggregate,
             Kind::Scan => role == ColumnRole::Filter,
             Kind::Aggregate => matches!(role, ColumnRole::Filter | ColumnRole::Aggregate),
             Kind::Ordered => matches!(role, ColumnRole::Place | ColumnRole::Order { .. }),
@@ -110,6 +116,8 @@ impl Kind {
             Kind::Insert => true,
             // an `IF` holds a row to any field but those that found it
             Kind::Update | Kind::Delete => !roles.is_empty() || may_condition(column),
+            // a scan tests any field that may be without a value for one (F196)
+            Kind::Scan | Kind::Aggregate => !roles.is_empty() || column.optional,
             _ => !roles.is_empty(),
         }
     }
@@ -168,7 +176,7 @@ struct Given<'a> {
     clause: Clause,
     /// The field, as written
     field: &'a str,
-    /// Whether it is given a bound rather than a value or a list of them
+    /// Whether it is given a bound or a null test rather than a value or a list of them
     bounded: bool,
 }
 
@@ -243,8 +251,10 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
         let at = tokens.iter().position(|token| word(Some(token)).is_some_and(|word| is_keyword(word, keyword)))?;
         Some(at + 1)
     };
+    // a paren after a statement's first name is an aggregate's, which a table's name never has, nor a projection's
+    let called = word(tokens.get(1)).is_some() && tokens.get(2) == Some(&Token::OpenParen);
     let (mut kind, at) = if is_keyword(first, "SELECT") {
-        (Kind::Select, after("FROM")?)
+        (if called { Kind::Total } else { Kind::Select }, after("FROM")?)
     } else if is_keyword(first, "DELETE") {
         (Kind::Delete, after("FROM")?)
     } else if is_keyword(first, "INSERT") {
@@ -252,8 +262,7 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
     } else if is_keyword(first, "UPDATE") {
         (Kind::Update, 1)
     } else if is_keyword(first, "SCAN") {
-        // a paren after its first name is an aggregate's, which a table's name never has
-        match word(tokens.get(1)).is_some() && tokens.get(2) == Some(&Token::OpenParen) {
+        match called {
             true => (Kind::Aggregate, after("FROM")?),
             false => (Kind::Scan, 1),
         }
@@ -264,7 +273,7 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
     let rest = &tokens[at + 1..];
     // the fields that are named with no value beside them
     let mut names = match kind {
-        Kind::Aggregate => listed(&tokens[1..at]),
+        Kind::Aggregate | Kind::Total => listed(&tokens[1..at]),
         // the first list is of fields, and what follows is their values
         Kind::Insert => {
             let end = rest.iter().position(|token| *token == Token::CloseParen).unwrap_or(rest.len());
@@ -286,6 +295,11 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
             Some(Token::RangeOperator) => (begins_value(rest.get(index + 2)), true),
             Some(Token::Ident(word)) if is_keyword(word, "IN") => {
                 (rest.get(index + 2) == Some(&Token::OpenParen) && begins_value(rest.get(index + 3)), false)
+            }
+            // a null test names its field once it is whole, and no value of it
+            Some(Token::Ident(is)) if is_keyword(is, "IS") => {
+                let says = |at: usize, keyword: &str| word(rest.get(at)).is_some_and(|word| is_keyword(word, keyword));
+                (says(index + 2, "NULL") || (says(index + 2, "NOT") && says(index + 3, "NULL")), true)
             }
             _ => {
                 // what aggregates are grouped by is named alone, after the `BY`
@@ -341,7 +355,7 @@ fn needs(read: &Read<'_>, columns: &[ColumnInfo]) -> Vec<Need> {
     let sort = |column: &ColumnInfo| column.has_role(ColumnRole::Sort);
     let orders = |column: &ColumnInfo| column.roles.iter().any(|role| matches!(role, ColumnRole::Order { .. }));
     match read.kind {
-        Kind::Select => {
+        Kind::Select | Kind::Total => {
             let mut needs = missing(Clause::Where, &partition);
             needs.extend(whole(Clause::Where, &sort));
             needs
@@ -397,8 +411,8 @@ fn rank(role: ColumnRole) -> u8 {
 
 /// Say what a partially typed statement may name of its table, and what it still has to
 ///
-/// Nothing is said of a statement that names no table of the schema yet, of a `LIST`, whose bucket has no field to name, or of a table a
-/// bucket generated, which no statement reaches.
+/// Nothing is said of a statement that names no table of the schema yet, of a `LIST`, whose bucket has no field to name, of a `SHOW`,
+/// which takes none, or of a table a bucket generated, which no statement reaches.
 ///
 /// # Arguments
 ///
@@ -419,7 +433,9 @@ pub fn schema_hint<S: QuerySupport>(query: &str) -> Option<SchemaHint> {
             let roles: Vec<ColumnRole> = column.roles.iter().copied().filter(|role| read.kind.names_by(*role)).collect();
             // a field the statement would be refused for naming is left out
             let condition = matches!(read.kind, Kind::Update | Kind::Delete) && roles.is_empty();
-            read.kind.names(&column, &roles).then(|| HintField { named: named.contains(column.name), column, roles, condition })
+            let tested = matches!(read.kind, Kind::Scan | Kind::Aggregate) && roles.is_empty();
+            let named = named.contains(column.name);
+            read.kind.names(&column, &roles).then(|| HintField { named, column, roles, condition, tested })
         })
         .collect();
     // those of the same roles go together, one with none last, and an insert's that it cannot do without first

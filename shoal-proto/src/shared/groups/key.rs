@@ -47,7 +47,14 @@ pub enum GroupKind {
 /// A field's value as a key, owned: what a group is named by and what a distinct count holds
 ///
 /// Two keys are equal exactly when they are one group: a float's zeros are one key, and so is every NaN.
+///
+/// A new kind of key goes last: an answer of the kinds before it then keeps its bytes.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(
+    serialize_bounds(__S: rkyv::ser::Writer + rkyv::ser::Allocator, __S::Error: rkyv::rancor::Source),
+    deserialize_bounds(__D::Error: rkyv::rancor::Source),
+    bytecheck(bounds(__C: rkyv::validation::ArchiveContext, __C::Error: rkyv::rancor::Source)),
+)]
 pub enum GroupKey {
     /// No value: an optional field's empty rows
     Null,
@@ -63,6 +70,40 @@ pub enum GroupKey {
     Uuid([u8; 16]),
     /// A time's kind, its whole seconds or days, and the nanoseconds past them
     Time(TimeKind, i64, u32),
+    /// The value of each field a scan is grouped by, in the order it named them, for one grouped by several
+    /// ([F194](../../../../docs/src/features/group-by-several-fields.md)); none of them is one of these itself
+    Several(#[rkyv(omit_bounds)] Vec<GroupKey>),
+}
+
+/// The values a key of several fields is of, borrowed: from an owned key, or each from the row it lies in
+#[derive(Debug, Clone, Copy)]
+pub struct SeveralRef<'a>(Parts<'a>);
+
+/// Where the values of a [`SeveralRef`] lie
+#[derive(Debug, Clone, Copy)]
+enum Parts<'a> {
+    /// In an owned key
+    Held(&'a [GroupKey]),
+    /// Each in its row
+    Row(&'a [GroupKeyRef<'a>]),
+}
+
+impl<'a> SeveralRef<'a> {
+    /// How many fields the key is of
+    fn len(self) -> usize {
+        match self.0 {
+            Parts::Held(parts) => parts.len(),
+            Parts::Row(parts) => parts.len(),
+        }
+    }
+
+    /// Each field's value, in order, wherever it lies
+    pub fn iter(self) -> impl Iterator<Item = GroupKeyRef<'a>> {
+        (0..self.len()).map(move |at| match self.0 {
+            Parts::Held(parts) => parts[at].as_key_ref(),
+            Parts::Row(parts) => parts[at],
+        })
+    }
 }
 
 /// A field's value as a key, borrowed from the row it lies in, so a row of a group already met copies nothing
@@ -82,6 +123,20 @@ pub enum GroupKeyRef<'a> {
     Uuid([u8; 16]),
     /// A time's kind, its whole seconds or days, and the nanoseconds past them
     Time(TimeKind, i64, u32),
+    /// The value of each field a scan is grouped by, for one grouped by several
+    Several(SeveralRef<'a>),
+}
+
+impl<'a> GroupKeyRef<'a> {
+    /// The key of several fields' values, each where it lies
+    ///
+    /// # Arguments
+    ///
+    /// * `parts` - Each field's value, in the order they are grouped by
+    #[must_use]
+    pub fn several(parts: &'a [GroupKeyRef<'a>]) -> Self {
+        GroupKeyRef::Several(SeveralRef(Parts::Row(parts)))
+    }
 }
 
 impl GroupKeyRef<'_> {
@@ -114,20 +169,22 @@ impl GroupKeyRef<'_> {
             GroupKeyRef::Text(value) => GroupKey::Text(value.to_owned()),
             GroupKeyRef::Uuid(bytes) => GroupKey::Uuid(bytes),
             GroupKeyRef::Time(kind, whole, nanos) => GroupKey::Time(kind, whole, nanos),
+            GroupKeyRef::Several(parts) => GroupKey::Several(parts.iter().map(GroupKeyRef::to_key).collect()),
         }
     }
 
-    /// Whether the key is no value
+    /// Whether the key is no value, which a key of several fields never is, whatever each of them is
     #[must_use]
     pub fn is_null(self) -> bool {
         matches!(self, GroupKeyRef::Null)
     }
 
-    /// The bytes the key holds past its own size: a string's
+    /// The bytes the key's strings hold
     #[must_use]
     pub fn heap(self) -> u64 {
         match self {
             GroupKeyRef::Text(value) => value.len() as u64,
+            GroupKeyRef::Several(parts) => parts.iter().map(GroupKeyRef::heap).sum(),
             _ => 0,
         }
     }
@@ -150,6 +207,11 @@ impl GroupKeyRef<'_> {
                 raw[8..].copy_from_slice(&nanos.to_le_bytes());
                 gxhash::gxhash64(&raw, SKETCH_SEED)
             }
+            // a distinct count is of one field, so no sketch is fed one of these: its parts' hashes hashed
+            GroupKeyRef::Several(parts) => {
+                let hashes: Vec<u8> = parts.iter().flat_map(|part| part.sketch_hash().to_le_bytes()).collect();
+                gxhash::gxhash64(&hashes, SKETCH_SEED)
+            }
         }
     }
 
@@ -163,6 +225,7 @@ impl GroupKeyRef<'_> {
             GroupKeyRef::Text(_) => 4,
             GroupKeyRef::Uuid(_) => 5,
             GroupKeyRef::Time(..) => 6,
+            GroupKeyRef::Several(_) => 7,
         }
     }
 }
@@ -192,7 +255,7 @@ impl PartialOrd for GroupKeyRef<'_> {
 }
 
 impl Ord for GroupKeyRef<'_> {
-    /// Order two keys as their values order, no value first
+    /// Order two keys as their values order, no value first, and those of several fields by the first that differs
     ///
     /// # Arguments
     ///
@@ -209,6 +272,7 @@ impl Ord for GroupKeyRef<'_> {
             (GroupKeyRef::Time(one, whole, nanos), GroupKeyRef::Time(two, other_whole, other_nanos)) => {
                 (one, whole, nanos).cmp(&(two, other_whole, other_nanos))
             }
+            (GroupKeyRef::Several(left), GroupKeyRef::Several(right)) => left.iter().cmp(right.iter()),
             // two kinds, which one field never has but for no value
             _ => self.rank().cmp(&other.rank()),
         }
@@ -231,6 +295,8 @@ impl Hash for GroupKeyRef<'_> {
             GroupKeyRef::Text(value) => value.hash(state),
             GroupKeyRef::Uuid(bytes) => bytes.hash(state),
             GroupKeyRef::Time(kind, whole, nanos) => (kind, whole, nanos).hash(state),
+            // each part as it is hashed alone, wherever it lies
+            GroupKeyRef::Several(parts) => parts.iter().for_each(|part| part.hash(state)),
         }
     }
 }
@@ -250,6 +316,16 @@ impl std::fmt::Display for GroupKeyRef<'_> {
             GroupKeyRef::Text(value) => write!(f, "{value}"),
             GroupKeyRef::Uuid(bytes) => write!(f, "{}", Uuid::from_bytes(*bytes)),
             GroupKeyRef::Time(kind, whole, nanos) => write_time(f, *kind, *whole, *nanos),
+            GroupKeyRef::Several(parts) => {
+                // each part as it is written alone, a comma between
+                for (at, part) in parts.iter().enumerate() {
+                    if at > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{part}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -314,10 +390,20 @@ impl GroupKey {
             GroupKey::Text(value) => GroupKeyRef::Text(value),
             GroupKey::Uuid(bytes) => GroupKeyRef::Uuid(*bytes),
             GroupKey::Time(kind, whole, nanos) => GroupKeyRef::Time(*kind, *whole, *nanos),
+            GroupKey::Several(parts) => GroupKeyRef::Several(SeveralRef(Parts::Held(parts))),
         }
     }
 
-    /// Whether the key is no value
+    /// The value of each field the key is of: every one of a key of several, or the key itself
+    #[must_use]
+    pub fn fields(&self) -> &[GroupKey] {
+        match self {
+            GroupKey::Several(parts) => parts,
+            key => std::slice::from_ref(key),
+        }
+    }
+
+    /// Whether the key is no value, which a key of several fields never is, whatever each of them is
     #[must_use]
     pub fn is_null(&self) -> bool {
         matches!(self, GroupKey::Null)
@@ -325,7 +411,8 @@ impl GroupKey {
 
     /// Whether a field of a kind could have this key, as this build writes one
     ///
-    /// No value is any field's: whether a field is optional is its type's to say, not its kind's.
+    /// No value is any field's: whether a field is optional is its type's to say, not its kind's. A key of several
+    /// fields is no one field's.
     ///
     /// # Arguments
     ///
@@ -688,6 +775,17 @@ pub trait Emptied<T: Archive> {
     ///
     /// * `archived` - The archived field
     fn is_filled(&self, archived: &T::Archived) -> bool;
+
+    /// Whether a resident row has a value for the field
+    /// ([F196](../../../../docs/src/features/null-tests.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    fn is_filled_native(&self, field: &T) -> bool;
+
+    /// Whether a row may have no value for the field, as any may for an optional one
+    fn is_optional(&self) -> bool;
 }
 
 impl<T: Archive> Emptied<Option<T>> for Probe<Option<T>> {
@@ -699,6 +797,20 @@ impl<T: Archive> Emptied<Option<T>> for Probe<Option<T>> {
     fn is_filled(&self, archived: &<Option<T> as Archive>::Archived) -> bool {
         archived.is_some()
     }
+
+    /// Whether the option holds a value
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The option
+    fn is_filled_native(&self, field: &Option<T>) -> bool {
+        field.is_some()
+    }
+
+    /// An option may be empty
+    fn is_optional(&self) -> bool {
+        true
+    }
 }
 
 /// What a probe answers of any other field, which every row has a value for
@@ -709,6 +821,16 @@ pub trait Filled<T: Archive> {
     ///
     /// * `archived` - The archived field
     fn is_filled(&self, archived: &T::Archived) -> bool;
+
+    /// Whether a resident row has a value for the field: always
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    fn is_filled_native(&self, field: &T) -> bool;
+
+    /// Whether a row may have no value for the field: never
+    fn is_optional(&self) -> bool;
 }
 
 impl<T: Archive> Filled<T> for &Probe<T> {
@@ -719,5 +841,19 @@ impl<T: Archive> Filled<T> for &Probe<T> {
     /// * `_archived` - The archived field
     fn is_filled(&self, _archived: &T::Archived) -> bool {
         true
+    }
+
+    /// Every row has one
+    ///
+    /// # Arguments
+    ///
+    /// * `_field` - The field
+    fn is_filled_native(&self, _field: &T) -> bool {
+        true
+    }
+
+    /// No row is without one
+    fn is_optional(&self) -> bool {
+        false
     }
 }

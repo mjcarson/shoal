@@ -2558,3 +2558,32 @@ async fn a_scan_takes_connections_of_its_own() -> Result<(), TestError> {
     drop(pool);
     Ok(())
 }
+
+/// A client that scanned and is dropped closes every connection it opened, its scans' too
+/// ([Resolved #565](../../docs/src/appendix/resolved/dropped-scans-connections.md))
+///
+/// A page's slot held its connection's write half until the map of slots let go of it, which a client
+/// that is gone never has it do, so the connection its scan went on was open for as long as both processes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_client_closes_its_scans_connections() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, addr, _) = start(&temp_dir, 300, 1_000).await?;
+    let held = || -> Result<Vec<usize>, TestError> { Ok(pool.transport()?.iter().map(|view| view.clients).collect()) };
+    let before = held()?;
+    // a client that reads one film of a scan and goes
+    let gone = Shoal::<DriveDbClient>::new(&addr).await?;
+    let mut scan = gone.scan(FilmScan::new()).start().await?;
+    scan.next().await.expect("a first film")?;
+    assert!(gone.scan_connections() >= 1, "the scan went on no connection of its own");
+    drop(scan);
+    drop(gone);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held()? != before {
+        assert!(Instant::now() < deadline, "the node holds {:?} connections a shard, {before:?} before", held()?);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(client);
+    drop(pool);
+    Ok(())
+}

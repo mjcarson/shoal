@@ -206,6 +206,8 @@ actions! {
     OpenLogTab, "open_log_tab", "Open the log";
     CycleLatency, "cycle_latency", "Move the tab's latency level on";
     OpenStatsTab, "open_stats_tab", "Open the cluster's figures";
+    OpenRunningTab, "open_running_tab", "Open what the cluster is running";
+    StopRunning, "stop_running", "Stop the scan or read under the cursor, once previewed";
     NextScreen, "next_screen", "Show the figures' next screen";
     PreviousScreen, "previous_screen", "Show the figures' previous screen";
     ShowScreen1, "show_screen_1", "Show the figures' screen 1";
@@ -232,6 +234,8 @@ actions! {
     ClosePane, "close_pane", "Close the pane, its tab kept";
     CompareResults, "compare_results", "Mark what differs from the pane left last, or stop";
     ScrollTogether, "scroll_together", "Scroll with the pane left last, or stop";
+    NextDifference, "next_difference", "Go to the next row that differs from the other pane's";
+    PreviousDifference, "previous_difference", "Go to the last row before this that differs from the other pane's";
     ToggleWatch, "toggle_watch", "Run these rows' query again every 2s, or stop";
     OpenNotice, "open_notice", "Go to the tab where work ended last, out of sight";
     Quit, "quit", "Quit";
@@ -310,6 +314,10 @@ pub enum Context {
     ClusterTab,
     /// The tab shows the cluster's figures
     Stats,
+    /// The tab lists what the cluster is running
+    Running,
+    /// A stop of one of those is previewed
+    StopPreview,
     /// The schema's sidebar is focused, where a character is typed into its filter
     Sidebar,
     /// Anywhere outside the query box and insert mode
@@ -346,6 +354,8 @@ impl Context {
         Context::Bucket,
         Context::ClusterTab,
         Context::Stats,
+        Context::Running,
+        Context::StopPreview,
         Context::Sidebar,
         Context::Normal,
     ];
@@ -380,6 +390,8 @@ impl Context {
             Context::Bucket => "bucket",
             Context::ClusterTab => "cluster_tab",
             Context::Stats => "stats",
+            Context::Running => "running",
+            Context::StopPreview => "stop_preview",
             Context::Sidebar => "sidebar",
             Context::Normal => "normal",
         }
@@ -428,6 +440,8 @@ impl Context {
             Context::Preview | Context::DeletePreview | Context::EditPreview => {
                 &[(Action::SendPreviewed, "send"), (Action::ForgetPreview, "forget")]
             }
+            Context::StopPreview => &[(Action::SendPreviewed, "stop it"), (Action::ForgetPreview, "forget")],
+            Context::Running => &[(Action::StopRunning, "stop"), (Action::MoveDown, "down"), (Action::CloseTab, "close tab")],
             Context::UploadPreview => {
                 &[(Action::SendPreviewed, "send"), (Action::ToggleReplace, "replace"), (Action::ForgetPreview, "forget")]
             }
@@ -957,6 +971,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::UploadPreview, Action::ToggleReplace, &["ctrl-r"]),
     (Context::DeletePreview, Action::SendPreviewed, &["enter"]),
     (Context::DeletePreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
+    (Context::StopPreview, Action::SendPreviewed, &["enter"]),
+    (Context::StopPreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
@@ -1024,6 +1040,13 @@ const SHARED: &[PresetBinding] = &[
 
 /// What the vim preset binds beside the shared bindings
 const VIM: &[PresetBinding] = &[
+    (Context::Running, Action::MoveDown, &["j", "down"]),
+    (Context::Running, Action::MoveUp, &["k", "up"]),
+    (Context::Running, Action::PageDown, &["ctrl-f", "pagedown"]),
+    (Context::Running, Action::PageUp, &["ctrl-b", "pageup"]),
+    (Context::Running, Action::GoToEnd, &["G", "g e"]),
+    (Context::Running, Action::GoToStart, &["g g"]),
+    (Context::Running, Action::StopRunning, &["d"]),
     (Context::Grid, Action::MoveDown, &["j", "down"]),
     (Context::Grid, Action::MoveUp, &["k", "up"]),
     (Context::Grid, Action::MoveLeft, &["h", "left"]),
@@ -1062,6 +1085,8 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::Export, &["E"]),
     (Context::Grid, Action::CompareResults, &["D"]),
     (Context::Grid, Action::ScrollTogether, &["T"]),
+    (Context::Grid, Action::NextDifference, &["}"]),
+    (Context::Grid, Action::PreviousDifference, &["{"]),
     (Context::Grid, Action::ToggleWatch, &["W"]),
     (Context::Bucket, Action::MoveDown, &["j", "down"]),
     (Context::Bucket, Action::MoveUp, &["k", "up"]),
@@ -1090,6 +1115,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Normal, Action::NextTab, &["g n"]),
     (Context::Normal, Action::PreviousTab, &["g p"]),
     (Context::Normal, Action::OpenStatsTab, &["space s"]),
+    (Context::Normal, Action::OpenRunningTab, &["space o"]),
     // vim's own keys for its windows
     (Context::Normal, Action::SplitBeside, &["ctrl-w v"]),
     (Context::Normal, Action::SplitBelow, &["ctrl-w s"]),
@@ -1101,6 +1127,13 @@ const VIM: &[PresetBinding] = &[
 
 /// What the plain preset binds beside the shared bindings
 const PLAIN: &[PresetBinding] = &[
+    (Context::Running, Action::MoveDown, &["down"]),
+    (Context::Running, Action::MoveUp, &["up"]),
+    (Context::Running, Action::PageDown, &["pagedown"]),
+    (Context::Running, Action::PageUp, &["pageup"]),
+    (Context::Running, Action::GoToEnd, &["ctrl-end"]),
+    (Context::Running, Action::GoToStart, &["ctrl-home"]),
+    (Context::Running, Action::StopRunning, &["delete"]),
     (Context::Grid, Action::MoveDown, &["down"]),
     (Context::Grid, Action::MoveUp, &["up"]),
     (Context::Grid, Action::MoveLeft, &["left"]),
@@ -1139,6 +1172,8 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::Export, &["ctrl-e"]),
     (Context::Grid, Action::CompareResults, &["space ="]),
     (Context::Grid, Action::ScrollTogether, &["space T"]),
+    (Context::Grid, Action::NextDifference, &["f7"]),
+    (Context::Grid, Action::PreviousDifference, &["shift-f7"]),
     (Context::Grid, Action::ToggleWatch, &["space W"]),
     (Context::Bucket, Action::MoveDown, &["down"]),
     (Context::Bucket, Action::MoveUp, &["up"]),
@@ -1168,6 +1203,8 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Normal, Action::PreviousTab, &["ctrl-pageup"]),
     // `space s` sorts a bucket here
     (Context::Normal, Action::OpenStatsTab, &["space S"]),
+    // and `space o` selects a column
+    (Context::Normal, Action::OpenRunningTab, &["space O"]),
     (Context::Normal, Action::SplitBeside, &["space |"]),
     (Context::Normal, Action::SplitBelow, &["space -"]),
     (Context::Normal, Action::NextPane, &["f6"]),

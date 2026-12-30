@@ -94,7 +94,9 @@ pub fn host_roots(inventory: &Inventory) -> Vec<HostRoots> {
 /// Since F94 the same read prints how full each root's filesystem is, the host's cpu, network
 /// and memory counters, and each store process's cpu and resident memory, the processes found by
 /// their program's file name - the first word of their command line, which a name of sixteen
-/// bytes or more is cut from in `comm`.
+/// bytes or more is cut from in `comm`. A process's resident memory and its peak are taken in one
+/// read of its `status`: what it gives back between two would leave the peak under what it held
+/// ([Resolved #557](../../../docs/src/appendix/resolved/a-peak-read-with-its-memory.md)).
 ///
 /// ssh hands a command to the host's login shell, so the script is run under `sh` explicitly:
 /// a login shell of zsh ties a variable named `path` to `PATH`, which is how the first version
@@ -129,7 +131,8 @@ pub fn devices_script(paths: &[String], processes: &[String]) -> String {
          for interface in /sys/class/net/*; do [ -e \"$interface/device\" ] && printf 'nic\\t%s\\n' \"${{interface##*/}}\"; done; \
          sed -n 's/^\\(MemAvailable\\|Cached\\): *\\([0-9]*\\) kB$/mem\\t\\1\\t\\2/p' /proc/meminfo"
     );
-    // and every process run under one of the names, by its program's file name
+    // and every process run under one of the names, by its program's file name: its user and kernel
+    // ticks, then its peak and its resident memory in one read, the order the kernel writes them in
     if !processes.is_empty() {
         let names = processes.iter().map(|name| quote(name)).collect::<Vec<_>>().join(" ");
         body.push_str(&format!(
@@ -139,9 +142,8 @@ pub fn devices_script(paths: &[String], processes: &[String]) -> String {
                  if [ \"$base\" = \"$want\" ]; then \
                    line=$(cat /proc/$pid/stat 2>/dev/null) || continue; \
                    set -- ${{line##*) }}; \
-                   rss=$(sed -n 's/^VmRSS:[^0-9]*\\([0-9]*\\).*/\\1/p' /proc/$pid/status 2>/dev/null); \
-                   hwm=$(sed -n 's/^VmHWM:[^0-9]*\\([0-9]*\\).*/\\1/p' /proc/$pid/status 2>/dev/null); \
-                   printf 'proc\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$want\" \"$pid\" \"${{12}}\" \"${{13}}\" \"${{rss:-0}}\" \"${{hwm:-0}}\"; \
+                   set -- \"${{12}}\" \"${{13}}\" $(sed -n 's/^Vm\\(HWM\\|RSS\\):[^0-9]*\\([0-9]*\\).*/\\2/p' /proc/$pid/status 2>/dev/null); \
+                   printf 'proc\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$want\" \"$pid\" \"$1\" \"$2\" \"${{4:-0}}\" \"${{3:-0}}\"; \
                  fi; \
                done; \
              done"
@@ -847,6 +849,16 @@ mod tests {
         assert_eq!(snapshot.used, vec![None]);
     }
 
+    /// A process's memory and its peak come from one read of its status, since the memory it
+    /// gives back between two leaves the peak under what it held (Resolved #557)
+    #[test]
+    fn a_processs_memory_is_read_once() {
+        let script = devices_script(&[], &["tmdb-dataset-node".to_string()]);
+        // one command opens the file, and it takes both figures
+        assert_eq!(script.matches("/proc/$pid/status").count(), 1, "{script}");
+        assert!(script.contains("HWM") && script.contains("RSS"), "{script}");
+    }
+
     /// A process is found by its program's file name even past the sixteen bytes `comm` keeps,
     /// as `tmdb-dataset-node`'s seventeen are, and its cpu and memory are read (F94)
     #[test]
@@ -863,7 +875,11 @@ mod tests {
         let snapshot = parse_snapshot(&String::from_utf8_lossy(&output.stdout), 0);
         let found = snapshot.processes.get(&name).unwrap_or_else(|| panic!("{snapshot:?}"));
         assert!(found.iter().any(|process| process.pid == u64::from(std::process::id())), "{found:?}");
-        assert!(found.iter().all(|process| process.rss_kib > 0 && process.hwm_kib >= process.rss_kib));
+        // its peak is no less than what it holds, whatever the tests beside this one free
+        assert!(
+            found.iter().all(|process| process.rss_kib > 0 && process.hwm_kib >= process.rss_kib),
+            "{found:?}"
+        );
         assert!(!snapshot.processes.contains_key("no-such-program"));
         // and the host's own counters came with it
         assert!(snapshot.cpu.is_some() && !snapshot.net.is_empty() && snapshot.memory.0.is_some(), "{snapshot:?}");

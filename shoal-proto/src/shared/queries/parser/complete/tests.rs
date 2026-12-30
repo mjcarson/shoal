@@ -509,6 +509,15 @@ fn walks_each_scan() {
         ("SCAN Movie WHERE year IN (1, 2) ", Scan::FilterEnd { aggregated: rows }, &["year"]),
         ("SCAN Movie WHERE year = 1 OR ", Scan::SameField, &["year"]),
         ("SCAN Movie WHERE year = 1 OR year = 2 AND ", Scan::FilterField, &["year"]),
+        // a null test, a word at a time (F196)
+        ("SCAN Movie WHERE year IS ", Scan::Null, &["year"]),
+        ("scan Movie where year is no", Scan::Null, &["year"]),
+        ("SCAN Movie WHERE year IS NOT ", Scan::NotNull, &["year"]),
+        ("SCAN Movie WHERE year IS NULL ", Scan::NullEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year IS NOT NULL ", Scan::NullEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year IS NOT NULL AND ", Scan::FilterField, &["year"]),
+        ("SCAN SUM(year) FROM Movie WHERE year IS NULL ", Scan::NullEnd { aggregated: true }, &["year"]),
+        ("SCAN SUM(year) FROM Movie WHERE year IS NULL GROUP ", Scan::By, &["year"]),
         // an aggregate, known by its paren, and what it is of
         ("SCAN COUNT(", argument(Function::Count), &[]),
         ("SCAN count (* ", end(Function::Count), &[]),
@@ -528,7 +537,11 @@ fn walks_each_scan() {
         ("SCAN SUM(year) FROM Movie ", Scan::TableEnd { aggregated: true }, &[]),
         ("SCAN SUM(year) FROM Movie WHERE year = 1 ", Scan::FilterEnd { aggregated: true }, &["year"]),
         ("SCAN SUM(year) FROM Movie GROUP ", Scan::By, &[]),
-        ("SCAN SUM(year) FROM Movie WHERE year = 1 GROUP BY ", Scan::GroupField, &["year"]),
+        // what it is grouped by, named apart from its filter
+        ("SCAN SUM(year) FROM Movie WHERE year = 1 GROUP BY ", Scan::GroupField, &[]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year ", Scan::GroupEnd, &["year"]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year, ", Scan::GroupField, &["year"]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year, day ", Scan::GroupEnd, &["year", "day"]),
         // an ordered scan's clauses, each with fields of its own
         ("SCAN Movie UNDER ", Scan::OrderField { clause: Under }, &[]),
         ("SCAN Movie UNDER year ", Scan::OrderEquals { clause: Under, field: "year".to_owned() }, &["year"]),
@@ -546,6 +559,10 @@ fn walks_each_scan() {
         assert_eq!(context.named, named, "after '{typed}'");
         // the table is known as soon as it is named
         assert_eq!(context.table.is_some(), typed.contains("Movie"), "after '{typed}'");
+    }
+    // a null test is its field's only condition, and no SELECT has one
+    for typed in ["SCAN Movie WHERE year IS NULL OR ", "SELECT * FROM Movie WHERE year IS ", "SELECT COUNT(*) FROM Movie WHERE year IS "] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
     // a condition is walked as a read's is
     let year = || "year".to_owned();
@@ -569,6 +586,39 @@ fn an_aggregates_table_is_found_past_the_cursor() {
     assert_eq!(analyze("SELECT * FROM Movie", "SELECT ".len()).table, None);
 }
 
+/// A `SELECT` of aggregates is walked as a scan's up to its table and as a read's from there, and takes no `LIMIT`
+/// ([F195](../../../../../../docs/src/features/partition-totals.md))
+#[test]
+fn walks_a_select_of_aggregates() {
+    use AggregateFunction as Function;
+    use ExpectingScan as Scan;
+    for (typed, expecting) in [
+        ("SELECT COUNT(", Scan::Argument { function: Function::Count }),
+        ("SELECT SUM(year ", Scan::ArgumentEnd { function: Function::Sum }),
+        ("SELECT SUM(year) ", Scan::AggregateEnd),
+        ("SELECT SUM(year), ", Scan::Aggregate),
+        ("SELECT SUM(year) FROM ", Scan::AggregateTable),
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Scan(expecting), "after '{typed}'");
+    }
+    // a name is a projection's until its paren
+    assert_eq!(at_end("SELECT COUNT ").expecting, Expecting::From);
+    let year = || "year".to_owned();
+    for (typed, expecting) in [
+        ("SELECT SUM(year) FROM Movie ", Expecting::Where),
+        ("SELECT SUM(year) FROM Movie WHERE year = ", Expecting::Value { field: year() }),
+        ("SELECT SUM(year) FROM Movie WHERE year = 1 ", Expecting::Continuation),
+        ("SELECT SUM(year) FROM Movie WHERE year = 1 LIMIT ", Expecting::Nothing),
+    ] {
+        let context = at_end(typed);
+        assert_eq!(context.expecting, expecting, "after '{typed}'");
+        assert_eq!(context.table.as_deref(), Some("Movie"), "after '{typed}'");
+    }
+    // its table is known while its aggregates are typed, as a scan's is
+    let typed = "SELECT SUM(ye";
+    assert_eq!(analyze("SELECT SUM(year) FROM Movie WHERE id = 1", typed.len()).table.as_deref(), Some("Movie"));
+}
+
 /// Each part of a listing is expected in its turn
 #[test]
 fn walks_a_list() {
@@ -578,6 +628,32 @@ fn walks_a_list() {
     // a bucket is no table
     assert_eq!(at_end("LIST Posters ").table, None);
     assert_eq!(at_end("LIST Posters LIMIT ").expecting, Expecting::LimitCount);
+}
+
+/// Each part of a `SHOW` is expected in its turn
+#[test]
+fn walks_a_show() {
+    use crate::shared::queries::parser::ExpectingShow as Show;
+    for (typed, expected) in [
+        ("SHOW ", Show::Rank),
+        ("SHOW LARGEST ", Show::Partitions),
+        ("show busiest partitions ", Show::Of),
+        ("SHOW LARGEST PARTITIONS OF ", Show::Table),
+        ("SHOW LARGEST PARTITIONS OF Movie ", Show::TableEnd { busiest: false }),
+        ("SHOW BUSIEST PARTITIONS OF Movie ", Show::TableEnd { busiest: true }),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER ", Show::Window),
+        // the time is the word being typed until it is left
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10", Show::Window),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10s ", Show::WindowEnd),
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Show(expected), "after '{typed}'");
+    }
+    assert_eq!(at_end("SHOW LARGEST PARTITIONS OF Movie ").table.as_deref(), Some("Movie"));
+    assert_eq!(at_end("SHOW BUSIEST PARTITIONS OF Movie OVER 10s LIMIT ").expecting, Expecting::LimitCount);
+    // only a count has a time, and nothing follows a limit
+    for typed in ["SHOW LARGEST PARTITIONS OF Movie OVER ", "SHOW LARGEST PARTITIONS OF Movie LIMIT 5 ", "SHOW Movie ", "SHOW LARGEST OF "] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
+    }
 }
 
 /// Nothing is expected after a scan's or a listing's last clause, or once one is malformed
@@ -597,7 +673,8 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
         "SCAN SUM(year), Movie ",
         "SCAN COUNT(*) FROM Movie LIMIT ",
         "SCAN COUNT(*) FROM Movie UNDER ",
-        "SCAN COUNT(*) FROM Movie GROUP BY year ",
+        "SCAN COUNT(*) FROM Movie GROUP BY year LIMIT ",
+        "SCAN COUNT(*) FROM Movie GROUP BY year day ",
         "SCAN Movie UNDER year = 1 WHERE ",
         "SCAN Movie UNDER year > ",
         "SCAN Movie UNDER year = 1 TO day = 1 FROM ",

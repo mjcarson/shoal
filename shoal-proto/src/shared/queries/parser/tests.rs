@@ -1193,10 +1193,16 @@ fn a_scan_counts_fields_and_groups_by_one() {
     // each of several fields points at itself, and a field alone at its call
     assert_eq!(&query[parsed.aggregates[1].start..parsed.aggregates[1].end], "year");
     assert_eq!(&query[parsed.aggregates[2].start..parsed.aggregates[2].end], "count( distinct title )");
-    let by = parsed.group_by.expect("a field to group by");
-    assert_eq!((by.field.as_str(), &query[by.start..by.end]), ("year", "year"));
+    let by = |query: &str| -> Vec<(String, String)> {
+        let fields = ParsedScan::new(query).unwrap().group_by.into_iter();
+        fields.map(|by| (by.field, query[by.start..by.end].to_owned())).collect()
+    };
+    let named = |field: &str| (field.to_owned(), field.to_owned());
+    assert_eq!(by(query), [named("year")]);
+    // several, each pointing at itself, in the order written
+    assert_eq!(by("SCAN COUNT(*) FROM Movie GROUP BY year ,title,  id ;"), ["year", "title", "id"].map(named));
     assert_eq!(parsed.conditions.len(), 1);
-    assert!(ParsedScan::new("SCAN COUNT(*) FROM Movie").unwrap().group_by.is_none());
+    assert!(ParsedScan::new("SCAN COUNT(*) FROM Movie").unwrap().group_by.is_empty());
 }
 
 #[test]
@@ -1210,7 +1216,10 @@ fn an_aggregate_list_that_cannot_be_read_says_where() {
         ("SCAN APPROX_COUNT_DISTINCT(*) FROM Movie", "takes a field"),
         ("SCAN COUNT(*) FROM Movie GROUP year", "Expected GROUP BY"),
         ("SCAN COUNT(*) FROM Movie GROUP BY ;", "Expected GROUP BY <field>"),
-        ("SCAN COUNT(*) FROM Movie GROUP BY year, title", "GROUP BY takes one field"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year, ;", "Expected GROUP BY <field>"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year, title, year", "GROUP BY names 'year' twice"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY a, b, c, d, e, f, g", "GROUP BY takes at most 6 fields"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year title", "Unexpected trailing input"),
         ("SCAN COUNT(*) FROM Movie GROUP BY year LIMIT 4", "no LIMIT"),
         ("SCAN Movie GROUP BY year", "GROUP BY groups aggregates"),
         ("SCAN SUM(*) FROM Movie", "SUM takes a field"),
@@ -1232,6 +1241,36 @@ fn an_aggregate_list_that_cannot_be_read_says_where() {
     assert!(message.contains("at most 64"), "{message}");
 }
 
+/// A SELECT names aggregates in its projection's place, and one of rows is read as it was
+/// ([F195](../../../../../docs/src/features/partition-totals.md))
+#[test]
+fn a_select_names_its_aggregates_before_from() {
+    let parsed = ParsedSelect::new("select count(*), SUM(revenue), avg( runtime ) FROM Movie WHERE id = 3 AND year > 1979;").unwrap();
+    let headings: Vec<String> = parsed.aggregates.iter().map(ParsedAggregate::heading).collect();
+    assert_eq!(headings, ["COUNT(*)", "SUM(revenue)", "AVG(runtime)"]);
+    assert_eq!((parsed.table_name.as_str(), parsed.conditions.len()), ("Movie", 2));
+    assert!(parsed.projection.is_none() && parsed.limit.is_none());
+    // a projection called what a function is is a projection
+    for query in ["SELECT * FROM Movie WHERE id = 3", "SELECT Count FROM Movie WHERE id = 3"] {
+        assert!(ParsedSelect::new(query).unwrap().aggregates.is_empty() && !is_total(query), "{query}");
+    }
+    for query in ["SELECT COUNT(*) FROM Movie WHERE id = 3", " select sum (x", "SELECT MEDIAN(x)"] {
+        assert!(is_total(query), "{query}");
+    }
+    assert!(!is_total("SCAN COUNT(*) FROM Movie") && !is_total("SELECT"));
+    // what it takes none of is said by its name
+    for (statement, says) in [
+        ("SELECT COUNT(*) FROM Movie WHERE id = 3 LIMIT 4", "LIMIT"),
+        ("SELECT COUNT(*) FROM Movie WHERE id = 3 GROUP BY year", "GROUP BY"),
+        ("SELECT SUM(*) FROM Movie WHERE id = 3", "SUM takes a field"),
+        ("SELECT MEDIAN(x) FROM Movie WHERE id = 3", "is not COUNT"),
+        ("SELECT COUNT(*), FROM Movie WHERE id = 3", "FROM is not COUNT"),
+    ] {
+        let message = ParsedSelect::new(statement).unwrap_err().to_string();
+        assert!(message.contains(says), "{statement:?} said {message:?}");
+    }
+}
+
 /// A `LIST` names its bucket and an optional limit, whatever the keywords' case, and anything else is
 /// refused where it starts ([F160](../../../../../docs/src/features/shql-list.md))
 #[test]
@@ -1250,6 +1289,40 @@ fn a_list_names_its_bucket_and_limit() {
     ] {
         let error: ShqlParseError = ParsedList::new(statement).unwrap_err();
         assert_eq!(error.start, at, "{statement}: {error}");
+    }
+}
+
+/// A `SHOW` names a table, what its partitions are ranked by, and for how long and how many, and anything else is refused
+/// where it starts ([F193](../../../../../docs/src/features/hot-partitions.md))
+#[test]
+fn a_show_names_its_table_window_and_limit() {
+    use std::time::Duration;
+    assert!(is_show("  show largest") && !is_show("SHOWN x") && !is_show("LIST Posters"));
+    let plain = ParsedShow::new("SHOW LARGEST PARTITIONS OF Movie").unwrap();
+    assert_eq!((plain.by, plain.table_name.as_str(), plain.table_span, plain.limit), (ShowBy::Largest, "Movie", (27, 32), 20));
+    // a count is for ten seconds unless it says
+    let busiest = |secs| ShowBy::Busiest { window: Duration::from_secs(secs) };
+    assert_eq!(ParsedShow::new("SHOW BUSIEST PARTITIONS OF Movie").unwrap().by, busiest(10));
+    let whole = ParsedShow::new("show busiest  partitions of Movie over 1m limit 1000 ;").unwrap();
+    assert_eq!((whole.by, whole.limit), (busiest(60), 1000));
+    for (statement, at, says) in [
+        ("SHOW", 4, "LARGEST or BUSIEST"),
+        ("SHOW TABLES", 5, "LARGEST or BUSIEST"),
+        ("SHOW LARGEST", 12, "PARTITIONS"),
+        ("SHOW LARGEST PARTITIONS Movie", 24, "Expected OF"),
+        ("SHOW LARGEST PARTITIONS OF", 26, "a table"),
+        ("SHOW LARGEST PARTITIONS OF Movie OVER 10s", 33, "only for the BUSIEST"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 999ms", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 61s", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie LIMIT 5 OVER 10s", 41, "trailing"),
+        ("SHOW LARGEST PARTITIONS OF Movie LIMIT 0", 33, "from 1 to 1000"),
+        ("SHOW LARGEST PARTITIONS OF Movie LIMIT 1001", 33, "from 1 to 1000"),
+        ("SHOW LARGEST PARTITIONS OF Movie WHERE id = 1", 33, "trailing"),
+    ] {
+        let error = ParsedShow::new(statement).unwrap_err();
+        assert_eq!(error.start, at, "{statement}: {error}");
+        assert!(error.to_string().contains(says), "{statement}: {error}");
     }
 }
 
@@ -1466,4 +1539,50 @@ fn a_fix_of_another_text_does_not_apply() {
     assert_eq!(fix.apply("ab"), None);
     assert_eq!(fix.apply("日本"), None);
     assert_eq!(fix.after(2).apply("__abcd").as_deref(), Some("__axd"));
+}
+
+/// A null test is read in any case and spacing, names no value, and leaves what follows it to be read
+/// ([F196](../../../../../docs/src/features/null-tests.md))
+#[test]
+fn a_null_test_is_read_however_it_is_spelled() {
+    for (test, negated) in [("IS NULL", false), ("is null", false), ("Is  Not\tNull", true), ("IS NOT NULL", true)] {
+        for (after, conditions, limit) in [("", 1, None), (";", 1, None), (" AND b = 1", 2, None), (" LIMIT 5", 1, Some(5))] {
+            let query = format!("SCAN T WHERE a {test}{after}");
+            let parsed = ParsedScan::new(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert_eq!((parsed.conditions.len(), parsed.limit), (conditions, limit), "{query}");
+            let clause = &parsed.conditions[0];
+            assert!(matches!(clause.constraint, WhereConstraint::Null { negated: read } if read == negated), "{query}");
+            assert!(clause.is_null_test() && clause.values().next().is_none(), "{query}");
+            assert!(clause.as_values().is_none() && clause.as_range().is_none(), "{query}");
+        }
+    }
+    // two fields each have their own, and an aggregate's WHERE takes them too
+    let parsed = ParsedScan::new("SCAN COUNT(*) FROM T WHERE a IS NOT NULL AND b IS NULL GROUP BY c").expect("it parses");
+    assert!(parsed.conditions.iter().all(WhereClause::is_null_test));
+}
+
+/// A null test that is cut short, and one joined to anything else on its field, is refused by what is wrong with it
+#[test]
+fn a_null_test_that_says_too_little_or_too_much_is_refused() {
+    for (query, says) in [
+        ("SCAN T WHERE a IS", "Expected NULL or NOT NULL after 'a IS'"),
+        ("SCAN T WHERE a IS 5", "Expected NULL or NOT NULL after 'a IS'"),
+        ("SCAN T WHERE a IS NOT", "Expected NULL after 'a IS NOT'"),
+        ("SCAN T WHERE a IS NOT 'x'", "Expected NULL after 'a IS NOT'"),
+        ("SCAN T WHERE a IS NULLS", "Expected NULL or NOT NULL"),
+        ("SCAN T WHERE a ISNULL", "Expected an operator after field 'a'"),
+        ("SCAN T WHERE a IS NULL AND a = 1", "constrained again by AND"),
+        ("SCAN T WHERE a > 1 AND a IS NOT NULL", "constrained again by AND"),
+        ("SCAN T WHERE a IS NULL AND a IS NOT NULL", "constrained again by AND"),
+        ("SCAN T WHERE a IS NULL OR a = 1", "constrained again by OR"),
+        ("SCAN T WHERE a = 1 OR a IS NULL", "constrained again by OR"),
+        ("SCAN T WHERE a IS NULL OR b IS NULL", "'a' cannot be OR'd with 'b'"),
+    ] {
+        let error = ParsedScan::new(query).expect_err(query);
+        assert!(error.message.contains(says), "{query} said {}", error.message);
+        assert_eq!(error.fix, None, "{query}");
+    }
+    // a field may be named as either keyword is
+    let parsed = ParsedScan::new("SCAN T WHERE is IS NOT NULL AND null = 1").expect("it parses");
+    assert_eq!([&parsed.conditions[0].field, &parsed.conditions[1].field], ["is", "null"]);
 }

@@ -384,6 +384,31 @@ pass, the put's answer, and every node's reclaimer figures, when a chunk is gone
 
 ---
 
+### 566. A get of several partitions can lose one that could not be read
+
+`shoal-core/src/server/tables/persistent/sorted.rs` and `unsorted.rs`, `handle` and `get`; `tables/persistent.rs`, `apply_failure`
+
+**High: rows are missing from an answer that says nothing failed.** A get that names several partitions waits on a read of each that is not
+resident. When one read fails and another is still in flight, the get is released with the failure, finds the failed partition `Absent`
+(`skip_disk`), fills its slot with no rows and goes on waiting. `handle` had already taken the failure from the query's metadata, and
+`apply_failure` puts one only on an answer, so with none it is dropped. The last read's release then answers every other partition's rows,
+as a success. Its comment says the failure "travels on", and nothing carries it. If the failed read is the last to end, the get is refused
+`ArchiveMissing` as it should be.
+
+**Reproduced** on 2026-12-25, while building [F195](../features/partition-totals.md), on a sorted table of one shard with the archive of one partition
+moved away. A get of it and four others, of a row each, answered four rows and no error with it named first, and an error with it named last:
+
+```text
+get [0, 20, 21, 22, 23]: error false rows Some(Some(4))
+get [20, 21, 22, 23, 0]: error true rows None
+```
+
+The unsorted table's get has the same shape **by reading alone**. So does a second fault, in `exists`: it answers at once on a hit, or a read that
+could not be asked for, while other partitions of it are parked, and each of those is released later with nothing to say it was answered.
+
+**Fix direction:** keep the failure beside the rows in the get's pending state and answer it once nothing is waited for, as a total's `PendingTotal`
+does. `partition_totals.rs` `one_unreadable_partition_of_several_fails_the_total` has the setup a test needs. `exists` should hold its answer the same way.
+
 ## Medium — robustness
 
 ### 208. A write that fits a client frame can make a log entry no peer frame carries
@@ -1223,6 +1248,7 @@ take the arm.
 **Fix direction:** in each arm, add `partition.size()` and take the held copy's `len()` off the counter where the
 loaded rows replace it, as O227's landing does; a test reads the shard's counted rows (`ReadVerb::Evictions` or the
 table's `memory_usage`) before and after an insert into a copy held in one record, and after its eviction.
+  Again on 2026-12-25, in F194's run of the fixture and then 6 of 6 alone, one of them by `Ok`.
 
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 
@@ -3217,22 +3243,6 @@ program today gets silence unless it calls `setup` itself, and nothing tells it 
 built on it — then a test scopes one for its own duration and the global install stays the binary's
 decision.
 
-### 557. A process's peak memory can be read below what it holds, in a bench's device read
-
-`shoaladm/src/bench/devices.rs`, `devices_script`
-
-The script `shoaladm bench` runs on a host reads each named process's `VmRSS` and `VmHWM` with two `sed`s of
-`/proc/<pid>/status`. A process that gives memory back between them is recorded with a peak under its resident memory,
-which one read of the file never shows. A capture's peak can then be low by whatever was given back.
-
-**Reproduced** (2026-12-22, on `jove`) by `processes_match_by_argv0`, which holds that the peak is no less: 27 of 218 runs
-of `shoaladm`'s unit tests at full parallelism failed at `devices.rs:866`. The five read each found the test's own
-process and no other, its peak 544 to 3,716 KiB short, such as `rss_kib: 42436, hwm_kib: 38720`: the other tests free what
-they held as they end. At one thread it failed in none of 17 runs, too few to say it cannot. That the two reads are the
-cause is read from the source.
-
-**Fix direction:** read the file once, one `sed` printing both lines.
-
 ### 70. An axis writes more digits than its ticks have room for, and twice labels two at the same number
 
 `shoal-bench/src/render/chart/sweep.rs`, the `y_label_formatter` passed to `themed_mesh!`
@@ -3889,7 +3899,10 @@ when the scan took the page in. A scan raises its floors only as it takes a page
 was asked is a floor to the oracle and not yet one to the scan.
 
 **Established by running it**, on 2026-12-24 on jove, alone: 10 of 25 runs failed at `820b1a7a`. In each of the four histories kept from the tree
-after it, the higher answer came 43 to 125 microseconds before the page below it was asked. That the scan never asks below a floor it holds is
+after it, the higher answer came 43 to 125 microseconds before the page below it was asked. `a_scan_survives_a_rebalance` fails the same way, *BelowFloor { boundary: 83, floor: 84 }*,
+in the fixture's run for [F196](../features/null-tests.md) on 2026-12-25 and in 1 of 8 alone after. In the history kept from the first the higher answer came 106 ms before, not
+microseconds: that test stops polling its scan for 50 ms and more between pages, and an answer that comes meanwhile waits to be taken in. That this is the same cause is **by reading**, and
+whether that row failed before F196, whose scans with no null test send the bytes they did, was not run. That the scan never asks below a floor it holds is
 read from the source, and `d6c53cb4` (#561) being where it began is **not established**: the commit before it was not run.
 
 **Fix direction:** have [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts) say when the scan took a page in beside when it
@@ -3909,6 +3922,23 @@ red it says nothing of a kanal receive raced after it.
 
 **Fix direction:** have the import read its bundles as `shoaladm/src/cluster/stats/tui.rs` reads its own, by a function that awaits the
 receive, with a word on why it may be raced; or teach the guard which receivers are tokio's.
+
+### 567. A cluster scan's lanes can differ by a few tablets more than a run
+
+`shoal-proto/src/shared/scan_lanes.rs`, `deal_runs`; `shoal-client/src/client/scans/cluster/tests.rs`, `a_members_lane_holds_runs_of_its_slots_tablets_in_key_order`
+
+**Low: a scan is dealt slightly unevenly, about once in ninety, and a test is red when it is.** `deal_runs` says its lanes "stay within a run of each other however
+unevenly the members may be dealt to", and its test holds every lane to within 64 tablets of the least. A run stops growing once its member is
+64 ahead of the member dealt the fewest. The tablet that starts a run is held to nothing: it goes to the least dealt of the members *it may go to*.
+Where the least dealt of all leads what is left, which followers are preferred for, the others take those starts one at a time past the bound.
+Every tablet is still dealt once, so no row is missed or read twice.
+
+**Reproduced** on 2026-12-25 on jove, in [F196](../features/null-tests.md)'s run and then alone in 4 of 360 runs. One such scan's lanes were 1,322, 1,387 and
+1,387 tablets, 65 apart, and another's least and most were 1,320 and 1,388. A scan's id is random and seeds its deal, so it does not repeat.
+The cause is **by reading**. F196 changed nothing of the deal, which is as [O213](optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records) left it.
+
+**Fix direction:** hold the start to the bound too, by a copy that is not preferred where every preferred one is a run ahead; or say in the doc and the test what the
+deal does promise. Seed the test's scans, so that a failure repeats.
 
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 

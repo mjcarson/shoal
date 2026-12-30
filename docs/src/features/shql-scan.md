@@ -41,7 +41,7 @@ reads every row. `parser::is_scan` says whether a statement begins with the keyw
 | Names a table a bucket generated | Refused by name, with its bucket |
 | Names a field its table does not have | `Unknown field`, with ~~the fields it has~~ its filter fields |
 | Names a field no `WHERE` may, such as an update's | `'x' is an update field of T, not a filter field, and this WHERE names no other`, with its filter fields ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)) |
-| Names a partition key or a sort key ~~or a field with no role~~ | `'x' is not a filter field of T: a SCAN reads its table whole and names filter fields only. To read by a key, SELECT` |
+| Names a partition key or a sort key ~~or a field with no role~~ | `'x' is not a filter field of T: a SCAN reads its table whole and ~~names~~ compares filter fields only. To read by a key, SELECT`. A null test names any optional field since [F196](null-tests.md) |
 | Gives a filter field a value it cannot hold | `Type mismatch` |
 | Has anything after its clauses | `Unexpected trailing input` |
 

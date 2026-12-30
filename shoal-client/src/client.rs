@@ -55,9 +55,12 @@ mod link;
 pub mod messages;
 pub mod objects;
 pub mod routing;
+pub mod partitions;
+pub mod running;
 pub mod scans;
 pub mod steps;
 pub mod tls;
+pub mod totals;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
 use cancel::{Canceller, ConnShared, RecentCancels, ScanPlace, Writers};
@@ -104,6 +107,41 @@ use shoal_proto::shared::tls::{self as shared_tls, TlsClientOptions};
 use shoal_proto::shared::traits::{
     ExistsQuery, QuerySupport, RkyvSupport, ShoalQuerySupport, ShoalResponseSupport,
 };
+
+/// Takes an admin request's slot out as the request ends, answered or given up
+///
+/// Its answer is one frame and nothing is cancelled for it, so one that comes later finds no slot and is
+/// dropped, as an answer to a bundle nobody waits on is.
+struct Untrack<'a> {
+    /// The client's slots
+    channel_map: &'a HashMap<Uuid, Waiter>,
+    /// The request
+    id: Uuid,
+}
+
+impl Drop for Untrack<'_> {
+    /// Take the slot out
+    fn drop(&mut self) {
+        forget_slot(self.channel_map, &self.id);
+    }
+}
+
+/// Take a slot out of the client's map, letting go of every connection it holds open
+///
+/// The map drops what it removes only later, once enough was removed after it, and for a client that is
+/// gone never. So whatever a slot holds of a connection goes here, and not as the slot is dropped, or a
+/// dropped client's connection stays open for good
+/// ([Resolved #565](../../../docs/src/appendix/resolved/dropped-scans-connections.md)).
+///
+/// # Arguments
+///
+/// * `channel_map` - The client's slots
+/// * `id` - The slot's id
+fn forget_slot(channel_map: &HashMap<Uuid, Waiter>, id: &Uuid) {
+    if let Some(waiter) = channel_map.pin().remove(id) {
+        waiter.owed.let_go();
+    }
+}
 
 /// Say that a send found nobody left to receive it
 ///
@@ -467,6 +505,15 @@ impl Owed {
             }
         };
         // a write half let go after the lock, since the last hold on one shuts it down
+        drop(conns);
+        drop(released);
+    }
+
+    /// Let go of every connection's write half, once nobody waits for what they still owe
+    fn let_go(&self) {
+        let mut conns = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        let released: Vec<Arc<ConnShared>> = conns.iter_mut().filter_map(|owing| owing.held.take()).collect();
+        // let go after the lock, since the last hold on one shuts it down
         drop(conns);
         drop(released);
     }
@@ -1416,6 +1463,9 @@ pub struct Shoal<S: QuerySupport> {
     /// The congestion control a connection runs under once it carries an object operation, if one
     /// is named ([F112](../../../docs/src/features/object-congestion.md))
     object_congestion: Option<String>,
+    /// Whether the cluster is known to answer a partition's totals, which it is asked once
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    totals_served: AtomicBool,
     /// What this client was built from, for one that [`Shoal::pinned`] builds beside it
     parts: Arc<Parts>,
     /// Where the connections opened through the endpoints are counted
@@ -1842,6 +1892,7 @@ impl<S: QuerySupport> Shoal<S> {
             object_attempt: deadlines.object_attempt,
             // and the congestion control a connection takes once it carries an object (F112)
             object_congestion,
+            totals_served: AtomicBool::new(false),
             parts: kept,
             links,
             phantom: PhantomData,
@@ -2211,6 +2262,11 @@ impl<S: QuerySupport> Shoal<S> {
         // an id for the answer to come back under, tracked like a query's
         let mut id = Uuid::new_v4();
         let (response_tx, response_rx) = self.track_response(&mut id, false)?;
+        // its slot goes with it however this ends, a caller that gave up waiting included (F192)
+        let _slot = Untrack {
+            channel_map: &self.channel_map,
+            id,
+        };
         // the body, then the header that announces it
         let body = proto_admin::encode_body(&id, request)
             .map_err(|error| Errors::Config(format!("encoding an admin request: {error}")))?;
@@ -2255,7 +2311,7 @@ impl<S: QuerySupport> Shoal<S> {
         }
         .await;
         // whatever happened, this id is done and its channel pair goes back to the queue
-        self.channel_map.pin().remove(&id);
+        forget_slot(&self.channel_map, &id);
         let _ = self.channel_queue_tx.send((response_tx, response_rx)).await;
         outcome
     }
@@ -2422,7 +2478,7 @@ impl<S: QuerySupport> Shoal<S> {
             Ok(runs) => runs,
             Err(error) => {
                 // nothing will be written, so the waiter goes and the channels go back
-                self.channel_map.pin().remove(&id);
+                forget_slot(&self.channel_map, &id);
                 let _ = self.channel_queue_tx.send((response_tx, response_rx)).await;
                 return Err(error);
             }
@@ -2531,7 +2587,7 @@ impl<S: QuerySupport> Shoal<S> {
         let (trace, framed, targets, mut conns) = match before_write.await {
             Ok(ready) => ready,
             Err(error) => {
-                self.channel_map.pin().remove(&id);
+                forget_slot(&self.channel_map, &id);
                 let _ = self.channel_queue_tx.send((response_tx, response_rx)).await;
                 return Err(error);
             }
@@ -2559,7 +2615,7 @@ impl<S: QuerySupport> Shoal<S> {
         // a socket that failed mid-write may or may not have delivered its run, so the waiter
         // goes; a bundle part of which is already on a socket is an unknown outcome
         if let Err((error, any_written, start)) = written {
-            self.channel_map.pin().remove(&id);
+            forget_slot(&self.channel_map, &id);
             let _ = self.channel_queue_tx.send((response_tx, response_rx)).await;
             return Err(if any_written {
                 partly_written(id, start, &error)
@@ -2579,7 +2635,7 @@ impl<S: QuerySupport> Shoal<S> {
             .any(|(_, conn)| self.dead_conns.pin().contains_key(&conn.id))
         {
             // this stream is over before it started, so give its slot straight back
-            self.channel_map.pin().remove(&id);
+            forget_slot(&self.channel_map, &id);
             let _ = self.channel_queue_tx.send((response_tx, response_rx)).await;
             return Err(Errors::Server {
                 query_id: Some(id),
@@ -4406,7 +4462,7 @@ impl TcpProxy {
             )
         };
         for id in &bundles {
-            self.channel_map.pin().remove(id);
+            forget_slot(&self.channel_map, id);
         }
         // an idle connection has nobody to tell, but is still marked dead above so that the
         // pool discards it rather than handing it to the next query
@@ -4490,7 +4546,7 @@ impl TcpProxy {
             .as_ref()
             .is_some_and(|open| !open.load(Ordering::Acquire))
         {
-            self.channel_map.pin().remove(&query_id);
+            forget_slot(&self.channel_map, &query_id);
             return;
         }
         // rejoin the trace the query was sent in
@@ -4503,7 +4559,7 @@ impl TcpProxy {
         // when it is exited, so one that is never entered exports with no duration
         let span = info_span!(parent: &waiter.span, "Shoal::response", %query_id);
         if waiter.tx.send(msg).instrument(span).await.is_err() {
-            self.channel_map.pin().remove(&query_id);
+            forget_slot(&self.channel_map, &query_id);
             event!(
                 Level::WARN,
                 msg = "dropped a frame for a stream whose reader is gone",
@@ -4545,7 +4601,7 @@ impl TcpProxy {
                     if let Some(waiter) = found {
                         waiter.owed.answered(self.conn_id);
                         if waiter.bundle && waiter.owed.settled() {
-                            self.channel_map.pin().remove(&query_id);
+                            forget_slot(&self.channel_map, &query_id);
                             let msg = ClientMsg::Response(aligned_buff, stamps, token, framing);
                             self.deliver(query_id, &waiter, msg).await;
                             continue;
@@ -4580,7 +4636,7 @@ impl TcpProxy {
                     // a failure ends the stream a bundle belongs to, so its slot goes with it
                     let found = self.channel_map.pin().get(&query_id).cloned();
                     if let Some(waiter) = found.filter(|waiter| waiter.bundle) {
-                        self.channel_map.pin().remove(&query_id);
+                        forget_slot(&self.channel_map, &query_id);
                         let failure = ClientMsg::ServerError(code, msg, stamps);
                         self.deliver(query_id, &waiter, failure).await;
                         continue;
@@ -5016,6 +5072,17 @@ impl<S: QuerySupport> ShoalResponse<S> {
         <S as QuerySupport>::get_exists(archived)
     }
 
+    /// Get the totals if this is a Total response, still as its node answered them
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// Returns `Some` if this is a Total response, `None` otherwise. [`Shoal::total`] holds one to what it asked.
+    pub fn get_total(&self) -> Option<&shoal_proto::shared::totals::ArchivedTotalAnswer> {
+        // get a reference to our archived data
+        let archived = unsafe { &*self.archived };
+        // get the totals
+        <S as QuerySupport>::get_total(archived)
+    }
+
     /// Get the failure this query answered with, if it failed
     ///
     /// Returns `Some` only for a query the server could not run. A query that ran and found
@@ -5119,15 +5186,20 @@ fn cancel_owed(
     let map = channel_map.pin();
     // the stream's own slot, which a sent bundle's runs are all owed under, read where it lies
     // rather than copied, since this is every early end's path
-    let owing = map.remove(&id).and_then(|waiter| {
+    let slot = map.remove(&id);
+    let owing = slot.and_then(|waiter| {
         (canceller.is_some() && !waiter.owed.settled()).then(|| waiter.owed.owing())
     });
+    if let (Some(canceller), Some(owing)) = (canceller, owing) {
+        canceller.cancel(id, &owing);
+    }
+    // its connections are let go of once the cancel is queued on them, since the map keeps the slot (item 565)
+    if let Some(waiter) = slot {
+        waiter.owed.let_go();
+    }
     let Some(canceller) = canceller else {
         return;
     };
-    if let Some(owing) = owing {
-        canceller.cancel(id, &owing);
-    }
     // and a query stream's bundles still owed answers, found by the flag they share
     let Some(open) = bundles else {
         return;
@@ -5147,6 +5219,7 @@ fn cancel_owed(
     for (bundle, waiter) in owed {
         map.remove(&bundle);
         canceller.cancel(bundle, &waiter.owed.owing());
+        waiter.owed.let_go();
     }
 }
 
@@ -5378,7 +5451,7 @@ where
         // an error cancels what it is still owed, while one that reached its end is owed nothing
         // and keeps the cancel's bookkeeping off every ordinary query's path (F75)
         if clean {
-            self.channel_map.pin().remove(&self.id);
+            forget_slot(&self.channel_map, &self.id);
         } else {
             let bundles = self.unbounded_queries.then_some(&self.open);
             cancel_owed(&self.channel_map, self.canceller.as_ref(), self.id, bundles);
@@ -5677,7 +5750,7 @@ where
         // an error cancels what it is still owed, while one that reached its end is owed nothing
         // and keeps the cancel's bookkeeping off every ordinary query's path (F75)
         if clean {
-            self.channel_map.pin().remove(&self.id);
+            forget_slot(&self.channel_map, &self.id);
         } else {
             let bundles = self.unbounded_queries.then_some(&self.open);
             cancel_owed(&self.channel_map, self.canceller.as_ref(), self.id, bundles);
@@ -5921,7 +5994,7 @@ impl<Q: QuerySupport> ShoalQueryStream<Q> {
         // and what they took on the wire, every header and all
         self.bytes_sent += sent;
         if let Err((error, any, start)) = written {
-            self.channel_map.pin().remove(&bundle);
+            forget_slot(&self.channel_map, &bundle);
             // nothing written: the bundle never happened, and its indexes are the next one's
             if !any {
                 return Err(error);
@@ -5950,7 +6023,7 @@ impl<Q: QuerySupport> ShoalQueryStream<Q> {
             .iter()
             .any(|(_, conn)| self.dead_conns.pin().contains_key(&conn.id))
         {
-            self.channel_map.pin().remove(&bundle);
+            forget_slot(&self.channel_map, &bundle);
             return Err(Errors::Server {
                 query_id: Some(bundle),
                 index: None,

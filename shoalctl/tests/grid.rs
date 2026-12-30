@@ -460,6 +460,24 @@ fn a_total_by_group_draws_into_the_grid() {
     assert_eq!((buffer[(5, 2)].fg, buffer[(5, 3)].fg), (Color::White, Color::DarkGray));
 }
 
+/// A total by two fields draws a column for each, both written as their fields are
+#[test]
+fn a_total_by_two_fields_draws_each_in_its_column() {
+    let mut state = TabState::<GridDbClient>::default();
+    let scan = <GridDbClient as QuerySupport>::parse_scan("SCAN COUNT(*) FROM Film GROUP BY title, id").expect("the scan binds");
+    state.tabs[0].open_scan(&scan);
+    let row = |cells: [&str; 3]| cells.map(str::to_owned).to_vec();
+    state.tabs[0].show_folded(vec![row(["\"NULL\"", "7", "12"]), row(["None", "7", "3"])], Some(2), 15, true);
+    press(&mut state, "l");
+    let buffer = draw(&mut state, (70, 7));
+    let drawn = lines(&buffer);
+    assert_eq!(drawn[1], "# │ title │ id │ COUNT(*)");
+    assert_eq!(drawn[2], "1 │ NULL  │  7 │       12");
+    assert_eq!(drawn[3], "2 │ NULL  │  7 │        3");
+    // the text is drawn as text, and no value as a null
+    assert_eq!((buffer[(5, 2)].fg, buffer[(5, 3)].fg), (Color::White, Color::DarkGray));
+}
+
 /// A limited listing's objects are drawn a row each, a path that reads as a null or a number drawn as the path it is
 #[test]
 fn a_listing_draws_into_the_grid() {

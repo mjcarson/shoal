@@ -1,9 +1,11 @@
-//! A stub node that answers the `Stats` read and nothing else, and counts how often it was asked
+//! A stub node that answers the `Stats` read, says what it runs and stops it, and counts how often it was asked
 
-use shoal::serde_json::Value;
+use shoal::serde_json::{self, Value, json};
 use shoal::shared::identity::NodeId;
-use shoal::shared::protocol::admin::{self, AdminKind, AdminOutcome, AdminRequest, AdminResponse, TopologyFrame};
+use shoal::shared::protocol::admin::{self, AdminError, AdminKind, AdminOutcome, AdminRequest, AdminResponse, TopologyFrame};
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
+use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::running::{RunningAnswer, RunningId, StopAnswer};
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,52 @@ pub struct Node {
     pub stats: Option<Value>,
     /// How many `Stats` reads it was sent
     pub asked: usize,
+    /// The wire its cluster has activated, or none for a node in no cluster
+    pub activated: Option<u8>,
+    /// What it says it is running
+    pub running: RunningAnswer,
+    /// How often it was asked that
+    pub listed: usize,
+    /// What it was told to stop
+    pub stops: Vec<RunningId>,
+}
+
+impl Node {
+    /// What it answers an admin request with, or none to say nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - What it was asked
+    fn outcome(&mut self, kind: &AdminKind) -> Option<Result<AdminOutcome, AdminError>> {
+        let read = match kind {
+            AdminKind::Stats { table: None } => {
+                self.asked += 1;
+                self.stats.clone()?
+            }
+            // whether it is a cluster's, and what that has activated
+            AdminKind::Members => match self.activated {
+                Some(wire) => json!({ "wire": { "activated": wire } }),
+                None => {
+                    let msg = "this node has no cluster to administer".to_owned();
+                    return Some(Err(AdminError { code: ErrorCode::Unavailable as u16, msg }));
+                }
+            },
+            AdminKind::Running => {
+                self.listed += 1;
+                serde_json::to_value(&self.running).expect("a list encodes")
+            }
+            // one it is running is off its list from then on
+            AdminKind::Stop { target } => {
+                self.stops.push(*target);
+                let before = self.running.operations.len();
+                self.running.operations.retain(|op| op.id != *target);
+                let found = self.running.operations.len() < before;
+                serde_json::to_value(StopAnswer { found, ended: u32::from(found) }).expect("an answer encodes")
+            }
+            other => panic!("{other:?}"),
+        };
+        Some(Ok(AdminOutcome::Read(read)))
+    }
 }
 
 /// The id of a stub node
@@ -65,12 +113,10 @@ async fn serve<S: QuerySupport>(mut sock: TcpStream, node: Arc<Mutex<Node>>) -> 
             MessageType::Admin => {
                 let (id_bytes, rest) = body.split_at(protocol::QUERY_ID_LEN);
                 let request: AdminRequest = admin::decode_rest(rest).expect("an admin request");
-                assert!(matches!(request.kind, AdminKind::Stats { table: None }), "{:?}", request.kind);
                 let mut node = node.lock().unwrap();
-                node.asked += 1;
-                node.stats.clone().map(|stats| {
-                    let response =
-                        AdminResponse { node: id(1), topology_version: 1, outcome: Ok(AdminOutcome::Read(stats)) };
+                let outcome = node.outcome(&request.kind);
+                outcome.map(|outcome| {
+                    let response = AdminResponse { node: id(1), topology_version: 1, outcome };
                     let asked = Uuid::from_slice(id_bytes).expect("a request's id");
                     (MessageType::AdminResponse, admin::encode_body(&asked, &response).expect("an answer's body"))
                 })

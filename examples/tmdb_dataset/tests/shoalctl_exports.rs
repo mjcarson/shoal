@@ -214,6 +214,9 @@ fn what_is_exported_is_what_was_put() {
         assert_eq!(serde_json::from_str::<Value>(&file).expect("one object")["overview"], overview(7));
         let file = screen.export("SCAN COUNT(*) FROM Movie", &out.path().join("total.csv"), "1 row exported").await;
         assert_eq!(file, "COUNT(*)\n500\n");
+        let total = "SELECT COUNT(*) FROM Movie WHERE id IN (1, 2, 3, 9999)";
+        let file = screen.export(total, &out.path().join("some.csv"), "1 row exported").await;
+        assert_eq!(file, "COUNT(*)\n3\n");
         // a bucket's tree is its whole listing, from inside whichever directory
         let file = screen.export("LIST Posters", &out.path().join("posters.csv"), "10,000 rows exported").await;
         let mut reader = csv::Reader::from_reader(file.as_bytes());

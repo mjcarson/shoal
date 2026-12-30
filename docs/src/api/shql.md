@@ -13,16 +13,19 @@ mean — see [shoalctl](../operations/shoalctl.md#writing-queries).
 
 ## Grammar
 
-A `SELECT`'s. The writes' is [below](#writes), and `SCAN` and `LIST` are under
+A `SELECT`'s. The writes' is [below](#writes), and so is [`SHOW`'s](#show). `SCAN` and `LIST` are under
 [What it does not support](#what-it-does-not-support).
 
 ```
-query      := ws "SELECT" ws1 projection ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
+query      := ws "SELECT" ws1 ( projection | aggregates ) ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
 projection := "*" | identifier
+aggregates := aggregate { ws "," ws aggregate }        (and then no limit)
+aggregate  := "COUNT" ws "(" ws "*" ws ")" | ( "SUM" | "MIN" | "MAX" | "AVG" ) ws "(" ws identifier ws ")"
 where      := ws1 "WHERE" ws1 condition { ws "AND" ws1 condition }
 condition  := comparison { ws "OR" ws1 comparison }
 comparison := identifier ws ( "=" ws value
                             | "IN" ws "(" ws value { ws "," ws value } ws ")"
+                            | "IS" ws1 [ "NOT" ws1 ] "NULL"        (a SCAN's alone)
                             | range_op ws value )
 range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
@@ -254,6 +257,28 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
   names any other field from wire 32 ([F190](../features/conditions-on-any-field.md)).
 
+## `SHOW`
+
+Since [F193](../features/hot-partitions.md) (2026-12-25) a table's largest partitions, and those its queries name most, are asked for by a
+statement of their own:
+
+```
+show    := "SHOW" ws1 ( "LARGEST" ws1 of | "BUSIEST" ws1 of [ws1 "OVER" ws1 time] ) [ws limit] [ws ";"]
+of      := "PARTITIONS" ws1 "OF" ws1 identifier
+time    := digits ( "ms" | "s" | "m" )
+```
+
+```sql
+SHOW LARGEST PARTITIONS OF Movie
+SHOW BUSIEST PARTITIONS OF MovieByKeyword OVER 30s LIMIT 5
+```
+
+`LIMIT` is 20 unless written, from 1 to 1,000, and `OVER` 10s, from 1s to 60s. One out of bounds is refused where it is written. A row is
+the table's partition fields, then `bytes`, or `queries`, `reads`, `writes` and `per_second`. The fields are null for a partition that holds no row.
+
+It is parsed by `ParsedShow::new`, bound by `ShqlShow::parse` and asked by `show_shql`, whose answer [`ShqlShow::row`](code:shoal-proto/src/shared/queries/show.rs::ShqlShow::row)
+draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
+
 ## What it does not support
 
 - ~~**Only `SELECT *`.** No projection — the literal `*` is required.~~ A projection is now a
@@ -280,9 +305,16 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
   `LIMIT`. ~~There is still no grouping, no `COUNT(field)` and no `DISTINCT`.~~ Since [F191](../features/grouped-aggregates.md)
-  they take `GROUP BY <field>` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
-  beside the rest, of any field whose type fits and with no attribute. `GROUP BY` takes one field, and `COUNT(a, b)` counts
-  each field by itself, with the rows that have no value for it beside it. There is no `HAVING`, and no `SELECT` aggregates.
+  they take `GROUP BY <field>[, <field>]..` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
+  beside the rest, of any field whose type fits and with no attribute. ~~`GROUP BY` takes one field~~ `GROUP BY` takes up to six
+  fields, each named once, since [F194](../features/group-by-several-fields.md), and `COUNT(a, b)` counts
+  each field by itself, with the rows that have no value for it beside it. There is no `HAVING`~~, and no `SELECT` aggregates~~.
+  Since [F195](../features/partition-totals.md) a `SELECT` takes `COUNT(*)`, `SUM`, `MIN`, `MAX` and `AVG` too, over the rows its `WHERE`
+  selects, and answers one total: `SELECT COUNT(*) FROM Credit WHERE person = 'x'`. It is bound by `QuerySupport::parse_total` and asked by
+  `total_shql` or `total_text`, never `parse`. It refuses `LIMIT`, `GROUP BY` and any other count by name.
+- **`IS NULL` and `IS NOT NULL` are a `SCAN`'s alone.** Since [F196](../features/null-tests.md) its `WHERE` tests any optional field for a value, filter field
+  or not, for rows, aggregates and groups: `SCAN COUNT(*) FROM Visit WHERE country IS NOT NULL AND took IS NOT NULL`. A field that always has a value
+  is refused by name, and so is a test in a `SELECT`. A cluster answers one from wire 38.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
   [F188](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
   condition ([F189](../features/shql-conditions.md)).
@@ -511,7 +543,8 @@ like `SortedGet` does, and both split across shards the same way.
 A field marked neither partition, sort, nor filter has no `FieldRole`, so no condition may name it.
 It is refused by what it was declared to do: `'data' is an update field of Movie, which this WHERE
 cannot name`. Only a name that is no field of the table is `Unknown field`. Both list the fields the
-statement may name and no others: keys and filters for a `SELECT`, filters alone for a `SCAN`.
+statement may name and no others: keys and filters for a `SELECT`, filters alone for a `SCAN`'s values. A `SCAN`'s null test names any optional
+field, and `NullTests::bind` takes it out before a role is looked at ([F196](../features/null-tests.md)).
 ~~It was called unknown while the list held every field, itself among them~~
 ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)).
 
@@ -715,7 +748,10 @@ reads, and it pairs each projection with the table it projects so the menu can s
 
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,
-so offering one there would walk a user straight into an error the menu could see coming.
+so offering one there would walk a user straight into an error the menu could see coming. In a `SCAN`, `IS` is offered for an optional field alone, and `=`
+and `IN` for a filter field alone ([F196](../features/null-tests.md)).
+
+A `SHOW` is completed by `parser/complete/show.rs`, and has no schema hint, as it names no field.
 
 Where a query starts the menu offers `AT` beside `SELECT`, and after `AT` the three levels; past a level, the query is
 analysed as though it began there (`Expecting::Level`, [F173](../features/latency-levels-on-the-wire.md)).

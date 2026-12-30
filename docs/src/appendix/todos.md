@@ -2165,7 +2165,8 @@ after the error code. ~~Settle it~~ Settled by F75 for the bundle: no caller aba
 recorded so it is not rediscovered:
 
 - **Work already running.** A shard that dequeued a query runs it; nothing interrupts a scan or a
-  write being applied. A query parked on a partition load replays and runs, since refusing its
+  write being applied. A client's scan has ended between its reads since [F144](../features/scan-pages-on-the-wire.md), and any
+  client's is stopped from another since [F192](../features/running-operations.md). A query parked on a partition load replays and runs, since refusing its
   replay would leak the rows a parked get keeps in `PendingGets`; it could be refused if the table
   forgot those rows at the same moment.
 - **A strong read's waits.** The barrier and apply waits run on a detached task to their deadline,
@@ -4239,15 +4240,31 @@ answering their distinct values, and `APPROX_COUNT_DISTINCT(f)` estimated from t
 
 ## A filter on whether a field has a value
 
-`WHERE f IS NOT NULL` and `WHERE f IS NULL`, in SHQL and the typed filter. A filter matches values, and only of fields marked
+**Built** for a `SCAN`, its aggregates and its groups by [F196](../features/null-tests.md) (2026-12-25), on wire 38. **A `SELECT` takes none yet**, for rows
+or totals, and says to `SCAN`: a get's filter has no place for one, so it needs a query variant and a wire of its own, and an A/B on the lab, since it is
+on every get's path (`select-on-null` in reef's `shoalctl` plan).
+
+~~`WHERE f IS NOT NULL` and `WHERE f IS NULL`, in SHQL and the typed filter.~~ A filter matches values, and only of fields marked
 `#[shoal(filter)]`. Asked for on 2026-12-23: how many rows have both of two fields is `COUNT(*)` of the rows where neither is null, which
 `COUNT(a, b)` does not answer ([F191](../features/grouped-aggregates.md)). The fields a caller counts are often not those it filters
 on, so it is wanted on any field, as a write's [condition](../features/conditions-on-any-field.md) is.
 
 ## `GROUP BY` several fields
 
-Left out of [F191](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
-ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.
+~~Left out of [F191](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
+ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.~~ Built as
+[F194](../features/group-by-several-fields.md) (2026-12-25), on wire 36. The ask's 80 bytes did have room, for six.
+
+## What `SHOW LARGEST` and `SHOW BUSIEST PARTITIONS` leave out
+
+Left out of [F193](../features/hot-partitions.md) (2026-12-25), none of it asked for yet:
+
+- **Listed and stopped.** A pass or a count is not among [what a cluster is running](../features/running-operations.md), so another client cannot stop one, and one
+  its own client gave up on goes on until its time is up.
+- **History.** Queries are counted from the ask on. A count kept always would be paid for by every query, which the user chose against.
+- **Scans.** A scan names no partition, so it is in no count. The tablets it reads are in the [figures](../features/cluster-stats.md).
+- **Rows and records.** A partition's rows, and the records its chain is of, are in the map beside its bytes, and no column says them.
+- **A key for its rows.** A watched `SHOW` matches whole rows, since a grid's key is also what an edit names.
 
 ## A shoalctl key that groups by a column
 
@@ -4553,3 +4570,11 @@ and is not queued ahead of them.
 - **Why not yet.** No test or lab run has shown a Critical query shed by one of them. ~~M40's exit (`m40-exit`) is the
   run that would show it.~~ [M40's exit](../future-work/scans/m40-exit.md)'s Critical row, one shard in process beside Standard gets at
   saturation, had every one of its Critical gets answered, but whether its Standard load reached any of these bounds was not read.
+## Groups and distinct counts of a partition
+
+Left out of [F195](../features/partition-totals.md), whose `SELECT` refuses `GROUP BY`, `COUNT(f)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)` by name. A
+`SCAN` takes each ([F191](../features/grouped-aggregates.md)), but of filter fields, so none can be asked of one partition without reading its table.
+
+- **What it would be.** `Groups` folded by `fold_by` as a `Partial` is, and an answer that carries them.
+- **Why not yet.** The groups of a partition may be as many as its rows, so the answer needs a bound or a body in pages, where a response is one
+  archive. Nothing waits on it.

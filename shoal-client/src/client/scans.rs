@@ -467,7 +467,7 @@ impl AskFront {
         if stopped {
             let mut guard = guard;
             guard.armed = false;
-            self.channel_map.pin().remove(&id);
+            super::forget_slot(&self.channel_map, &id);
             return Err(Errors::Server {
                 query_id: Some(id),
                 index: None,
@@ -1182,16 +1182,13 @@ impl<S: QuerySupport> Shoal<S> {
         P: ScanRow<R>,
         ScanSpec<R>: RkyvSupport,
     {
-        let spec = scan.spec();
         self.scan_of(ScanOf {
             kind: ScanTarget::Table,
             target: TableScan::<R, P>::table().0,
             table: TableScan::<R, P>::table(),
             table_name: TableScan::<R, P>::table_name(),
-            plain: spec.is_plain(),
-            spec: RkyvSupport::serialize(&spec)
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("a scan's filter could not be archived: {error}")),
+            plain: scan.is_plain(),
+            spec: scan.spec_bytes(),
             partitions: scan.partitions,
             limit: scan.limit,
             read: PageReader::Typed(<P as ScanRow<R>>::read_body),
@@ -1228,12 +1225,9 @@ impl<S: QuerySupport> Shoal<S> {
         R: ShoalTableSupport + ShoalProjection<Row = R>,
         ScanSpec<R>: RkyvSupport,
     {
-        let spec = scan.spec();
         // what a page cannot carry is refused at the scan's start, by name
         let spec = match aggregates.check() {
-            Ok(()) => RkyvSupport::serialize(&spec)
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("a scan's filter could not be archived: {error}")),
+            Ok(()) => scan.spec_bytes(),
             Err(why) => Err(why.to_owned()),
         };
         self.scan_of(ScanOf {
@@ -1312,15 +1306,12 @@ impl<S: QuerySupport> Shoal<S> {
         R: ShoalTableSupport + ShoalProjection<Row = R>,
         ScanSpec<R>: RkyvSupport,
     {
-        let spec = scan.spec();
         // what a page cannot carry, or no node could group by, is refused at the scan's start, by name
         let spec = grouped
             .check()
             .map_err(str::to_owned)
             .and_then(|()| grouped.ask().refusal(R::group_fields()).map_or(Ok(()), Err))
-            .and_then(|()| {
-                RkyvSupport::serialize(&spec).map_err(|error| format!("a scan's filter could not be archived: {error}"))
-            })
+            .and_then(|()| scan.spec_bytes())
             .map(|spec| grouped_spec(grouped.ask(), &spec));
         self.scan_of(ScanOf {
             kind: ScanTarget::Table,
@@ -1349,7 +1340,7 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// * `token` - The checkpoint's bytes
     /// * `scan` - The same scan the checkpoint was taken from
-    /// * `grouped` - The same field to group by, columns and terms
+    /// * `grouped` - The same fields to group by, columns and terms
     ///
     /// # Errors
     ///
@@ -3209,7 +3200,7 @@ async fn ask_on<S: QuerySupport>(
     };
     // answered: nothing is owed, and its channel pair goes back to the queue
     guard.armed = false;
-    client.channel_map.pin().remove(&id);
+    super::forget_slot(&client.channel_map, &id);
     let _ = client.channel_queue_tx.send((tx, rx)).await;
     outcome
 }

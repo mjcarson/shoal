@@ -75,6 +75,7 @@ pub mod notices;
 mod password;
 mod reads;
 pub mod resume;
+pub mod running;
 mod same;
 pub mod saved;
 pub mod script;
@@ -143,6 +144,8 @@ pub enum AppEvent<S: QuerySupport> {
         read: components::ScanRead,
         /// Whether the scan has ended
         done: bool,
+        /// What the rows do not say of themselves, if there is anything
+        caution: Option<String>,
     },
     /// Pages of a scan that handed out no row, so there is nothing of them to show but how far it has got
     ScanProgress {
@@ -330,6 +333,23 @@ pub enum AppEvent<S: QuerySupport> {
         tab_id: Uuid,
         /// The answer, or why there is none
         answer: Result<shoaladm::cluster::StatsModel, String>,
+    },
+    /// What the cluster is running was read again, or why it could not be
+    /// ([F192](../../docs/src/features/running-operations.md))
+    Running {
+        /// The tab
+        tab_id: Uuid,
+        /// What is running, or why that is not known
+        answer: Result<shoal::client::running::ClusterRunning, String>,
+    },
+    /// An operation was stopped from a running tab, or why it could not be
+    Stopped {
+        /// The tab
+        tab_id: Uuid,
+        /// The operation
+        target: components::Target,
+        /// What came of it
+        outcome: Result<shoal::client::running::ClusterStop, String>,
     },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))

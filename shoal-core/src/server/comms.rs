@@ -9,6 +9,7 @@ use crate::server::cancel::CancelBoard;
 use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
 use crate::server::messages::ServerMsg;
+use crate::server::running::RunningBoard;
 use crate::server::shard::ShardContact;
 use crate::server::ServerError;
 
@@ -22,6 +23,9 @@ pub(super) struct Comms<S: ShoalDatabase> {
     /// The bundles this node's clients cancelled, which every shard reads rather than is told
     /// ([F75](../../../docs/src/features/client-cancel.md))
     cancels: Arc<CancelBoard>,
+    /// The scans this node is reading pages of, which any shard lists and stops
+    /// ([F192](../../../docs/src/features/running-operations.md))
+    running: Arc<RunningBoard>,
 }
 
 /// # Safety
@@ -46,7 +50,21 @@ impl<S: ShoalDatabase> Comms<S> {
         let held = (0..shard_count).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         // and the one board of cancels they all read
         let cancels = Arc::new(CancelBoard::default());
-        Comms { shards, held, cancels }
+        // and of the scans they read pages of
+        let running = Arc::new(RunningBoard::default());
+        Comms { shards, held, cancels, running }
+    }
+
+    /// The scans this node is reading pages of, shared by every shard of the node (F192)
+    #[must_use]
+    pub fn running(&self) -> &Arc<RunningBoard> {
+        &self.running
+    }
+
+    /// How many shards this node has
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
     /// The bundles this node's clients cancelled, shared by every shard of the node
@@ -173,6 +191,7 @@ impl<S: ShoalDatabase> Clone for Comms<S> {
             shards: self.shards.clone(),
             held: self.held.clone(),
             cancels: self.cancels.clone(),
+            running: self.running.clone(),
         }
     }
 }

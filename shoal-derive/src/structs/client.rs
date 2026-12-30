@@ -87,6 +87,24 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 #archived_response_ident::#variant_ident(response)=> response.get_exists(),
             }
         });
+    // build our get_total arms
+    let get_total_arms = tables
+        .iter()
+        .map(|table| table.variant_ident.clone())
+        // a projected get answers in a variant of its own, which reads the same way
+        .chain(projected.iter().map(|projection| (*projection).clone()))
+        .map(|variant_ident| {
+            quote! {
+                #archived_response_ident::#variant_ident(response)=> response.get_total(),
+            }
+        });
+    // build the arms that ask a get's totals of its table instead of its rows
+    let into_total_arms = tables.iter().map(|table| {
+        let variant_ident = &table.variant_ident;
+        quote! {
+            #query_ident::#variant_ident(query) => Ok(#query_ident::#variant_ident(query.into_total(terms)?)),
+        }
+    });
     // build our error arms
     let error_arms = tables
         .iter()
@@ -268,7 +286,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_name_str => Err(::shoal::shared::queries::parser::WriteError::new(#message, table.span)),
         }
     });
-    // build the scan arms for each table a client can scan: a `SCAN` names filter fields alone
+    // build the scan arms for each table a client can scan: a `SCAN` compares filter fields alone, and tests any
+    // optional field for a value (F196)
     let scan_arms = tables
         .iter()
         .zip(&schema.tables)
@@ -279,7 +298,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         let table_name_str = inner_type.to_string();
         quote! {
             #table_name_str => {
-                for condition in &parsed.conditions {
+                // whether a field has a value is asked of any optional one, whatever its role
+                let (nulls, conditions) = ::shoal::shared::queries::NullTests::bind::<#inner_type>(
+                    #table_name_str,
+                    &parsed.conditions,
+                    query,
+                )?;
+                for condition in &conditions {
                     // the field is one a where clause may name, or is refused by its role
                     let role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)
                         .ok_or_else(|| ::shoal::client::ShqlParseError::new(
@@ -300,7 +325,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     if role != ::shoal::shared::queries::parser::FieldRole::Filter {
                         return Err(::shoal::client::ShqlParseError::new(
                             format!(
-                                "'{}' is not a filter field of {}: a SCAN reads its table whole and names \
+                                "'{}' is not a filter field of {}: a SCAN reads its table whole and compares \
                                  filter fields only. To read by a key, SELECT",
                                 condition.field,
                                 #table_name_str,
@@ -331,7 +356,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
                 // the scan's spec: the filter its conditions name, and every field of each row
                 let spec = ::shoal::shared::queries::ScanSpec::<#inner_type> {
-                    filters: <#inner_type>::shql_build_filters(&parsed.conditions, query)?,
+                    filters: <#inner_type>::shql_build_filters(&conditions, query)?,
                     projection: ::core::default::Default::default(),
                 };
                 let spec = <::shoal::shared::queries::ScanSpec<#inner_type> as ::shoal::shared::traits::RkyvSupport>::serialize(&spec)
@@ -340,14 +365,19 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         0,
                         query.len(),
                         query,
-                    ))?
-                    .to_vec();
+                    ))?;
+                // and its null tests after it, if it has any
+                let spec = nulls.follow(&spec);
                 // the aggregate it asks instead of rows, its fields the table's own that aggregate (F156), or
                 // are counted or grouped by (F191)
                 let aggregate = if parsed.aggregates.is_empty() {
                     None
                 } else {
-                    Some(::shoal::shared::queries::ShqlAggregate::bind::<#inner_type>(&parsed, query)?)
+                    Some(::shoal::shared::queries::ShqlAggregate::bind::<#inner_type>(
+                        &parsed.aggregates,
+                        &parsed.group_by,
+                        query,
+                    )?)
                 };
                 Ok(::shoal::shared::queries::ShqlScan {
                     table: ::shoal::shared::identity::TableId::of(#table_name_str),
@@ -462,6 +492,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         // a condition may name several values, and each of them has to be one this field can
         // actually hold, so the check runs per value rather than per condition
         let check_conditions = quote! {
+            // whether a field has a value is a scan's to ask, which is offered where this can be one (F196)
+            ::shoal::shared::queries::NullTests::refuse(&parsed.conditions, query)
+                .map_err(|error| ::shoal::shared::queries::parser::offer_scan::<Self>(error, query))?;
             for condition in &parsed.conditions {
                 // Validate a where clause may name this field, refusing it by its role if not
                 let _role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)
@@ -604,6 +637,21 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             }
         }
     });
+    // build the arms that bind a SELECT's aggregates to each table a client can query (F195)
+    let total_arms = tables
+        .iter()
+        .zip(&schema.tables)
+        .filter(|(_, table)| table.bucket.is_none())
+        .map(|(table, _)| {
+            let inner_type = &table.inner_type;
+            let table_name_str = inner_type.to_string();
+            quote! {
+                #table_name_str => Ok((
+                    #table_name_str,
+                    ::shoal::shared::queries::ShqlAggregate::bind_total::<#inner_type>(&parsed.aggregates, query)?,
+                )),
+            }
+        });
     // fold every table, projection and row of this database into one constant
     //
     // this is what the two peers compare when a connection opens, so it has to move whenever
@@ -804,6 +852,34 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
             }
 
+            /// Get the totals this query answered with, if it asked for them
+            ///
+            /// # Arguments
+            ///
+            /// * `archived` - The archived response to get the totals from
+            fn get_total(
+                archived: &<Self::ResponseKinds as ::shoal::rkyv::Archive>::Archived,
+            ) -> Option<&::shoal::shared::totals::ArchivedTotalAnswer> {
+                match archived {
+                    #(#get_total_arms)*
+                }
+            }
+
+            /// The query for the totals of the rows a get would answer with
+            ///
+            /// # Arguments
+            ///
+            /// * `query` - The get
+            /// * `terms` - What is asked of its rows beside how many there are
+            fn into_total(
+                query: Self::QueryKinds,
+                terms: &[::shoal::shared::aggregates::AggregateTerm],
+            ) -> Result<Self::QueryKinds, &'static str> {
+                match query {
+                    #(#into_total_arms)*
+                }
+            }
+
             /// Get the failure this query answered with, if it failed
             ///
             /// # Arguments
@@ -826,16 +902,38 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
             }
 
-            /// Parse a SHQL query string into a QueryKinds
+            /// Bind the aggregates of a parsed SHQL `SELECT` to the fields of its table, with the table's name
             ///
             /// # Arguments
             ///
-            /// * `query` - The SHQL query string to parse
-            fn parse(query: &str) -> Result<Self::QueryKinds, ::shoal::client::ShqlParseError> {
-                // Parse the query string
-                let parsed = ::shoal::shared::queries::parser::ParsedSelect::new(query)
-                    // one with no WHERE may be meant as a scan of the whole table
-                    .map_err(|error| ::shoal::shared::queries::parser::offer_scan::<Self>(error, query))?;
+            /// * `parsed` - The statement
+            /// * `query` - Its text, for pointing at what cannot be bound
+            fn bind_aggregates(
+                parsed: &::shoal::shared::queries::parser::ParsedSelect,
+                query: &str,
+            ) -> Result<(&'static str, ::shoal::shared::queries::ShqlAggregate), ::shoal::client::ShqlParseError> {
+                // Match on the table name, which the statement's keys were bound to already
+                match parsed.table_name.as_str() {
+                    #(#total_arms)*
+                    _ => Err(::shoal::client::ShqlParseError::new(
+                        format!("Unknown table '{}'", parsed.table_name),
+                        parsed.table_span.0,
+                        parsed.table_span.1,
+                        query,
+                    )),
+                }
+            }
+
+            /// Bind a parsed SHQL `SELECT` to the get it asks for
+            ///
+            /// # Arguments
+            ///
+            /// * `parsed` - The statement
+            /// * `query` - Its text, for pointing at what cannot be bound
+            fn bind_select(
+                parsed: &::shoal::shared::queries::parser::ParsedSelect,
+                query: &str,
+            ) -> Result<Self::QueryKinds, ::shoal::client::ShqlParseError> {
                 // Match on the table name
                 match parsed.table_name.as_str() {
                     #(#parse_arms)*

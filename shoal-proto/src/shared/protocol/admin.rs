@@ -220,6 +220,28 @@ pub enum AdminKind {
         /// What to trust
         resolution: StripeResolution,
     },
+    /// What the node asked is running for its clients: their scans, and the reads split over its shards
+    /// ([F192](../../../../docs/src/features/running-operations.md))
+    ///
+    /// Answered with a [`RunningAnswer`](super::running::RunningAnswer) by the shard the request reached, on
+    /// a standalone node too. An admin is answered every operation, and anyone else its own alone.
+    Running,
+    /// Stop one operation the node asked is running, its client told `Stopped` by name (F192)
+    ///
+    /// Answered with a [`StopAnswer`](super::running::StopAnswer). Sent to every member, since a scan's next
+    /// page may go to any: each refuses the scan's later pages for a while, whether it knew the scan or not.
+    /// Nothing is committed, so it carries no version. A write is never stopped.
+    Stop {
+        /// What to stop
+        target: super::running::RunningId,
+    },
+    /// A table's largest partitions on the node asked, or those most of the queries it serves name
+    /// ([F193](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// Answered with a [`PartitionsAnswer`](super::partitions::PartitionsAnswer) by the shard the request
+    /// reached, on a standalone node too, to whoever may scan the table, since it names their keys. Nothing is
+    /// counted before it is asked, and nothing is committed.
+    Partitions(super::partitions::PartitionsAsk),
     /// Suspend or resume the grace a down member is removed after
     Maintenance {
         /// The member
@@ -702,6 +724,9 @@ impl AdminKind {
             AdminKind::BucketStats { .. } => "bucket_stats",
             AdminKind::Walk { .. } => "walk",
             AdminKind::ResolveStripe { .. } => "resolve_stripe",
+            AdminKind::Running => "running",
+            AdminKind::Stop { .. } => "stop",
+            AdminKind::Partitions(_) => "partitions",
         }
     }
 }
@@ -1103,6 +1128,15 @@ mod tests {
                 decode_rest::<AdminKind>(&json).expect("a kind decodes"),
                 kind
             );
+        }
+        // what is running and a stop of it commit nothing, so neither is a mutation (F192)
+        let stop = AdminKind::Stop {
+            target: super::super::running::RunningId::Scan(Uuid::now_v7()),
+        };
+        for kind in [AdminKind::Running, stop] {
+            assert!(!kind.is_mutation());
+            let json = serde_json::to_vec(&kind).expect("a kind encodes");
+            assert_eq!(decode_rest::<AdminKind>(&json).expect("a kind decodes"), kind);
         }
         // the placement operations are mutations and the plan reads are not, and all round trip (F46)
         let node = NodeId::mint();

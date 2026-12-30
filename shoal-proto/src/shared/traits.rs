@@ -20,7 +20,8 @@ mod sorted;
 mod unsorted;
 
 use crate::client::{Errors, QuerySuceededOpts, ShqlParseError};
-use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, ParsedWrite, TypeValidator, WriteError};
+use crate::shared::queries::parser::{
+    offer_scan, ColumnInfo, FieldInfo, FieldRole, ParsedSelect, ParsedWrite, TypeValidator, WriteError};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
 pub use cover::CoverValue;
@@ -35,6 +36,15 @@ pub use unsorted::{BytesApart, ShoalUnsortedTable};
 /// This trait is used to constrain the `exists` method on the Shoal client
 /// to only accept Exists queries at compile time, preventing incorrect usage.
 pub trait ExistsQuery {}
+
+/// A get whose rows can be asked for as totals, with none of them answered
+/// ([F195](../../../docs/src/features/partition-totals.md))
+///
+/// This constrains the `total` method on the Shoal client to gets, and its aggregates to the get's own table.
+pub trait TotalQuery {
+    /// The row whose totals are asked
+    type Row: ShoalTableSupport;
+}
 
 impl RkyvSupport for String {}
 
@@ -263,6 +273,32 @@ pub trait QuerySupport: 'static + Sized {
     /// * `archived` - The archived response to get the exists result from
     fn get_exists(archived: &<Self::ResponseKinds as Archive>::Archived) -> Option<bool>;
 
+    /// Get the totals this query answered with, if it asked for them
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The archived response to get the totals from
+    fn get_total(
+        archived: &<Self::ResponseKinds as Archive>::Archived,
+    ) -> Option<&crate::shared::totals::ArchivedTotalAnswer>;
+
+    /// The query for the totals of the rows a get would answer with
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The get
+    /// * `terms` - What is asked of its rows beside how many there are
+    ///
+    /// # Errors
+    ///
+    /// Why it has none: it is no get, or it asks for some of its rows alone.
+    fn into_total(
+        query: Self::QueryKinds,
+        terms: &[crate::shared::aggregates::AggregateTerm],
+    ) -> Result<Self::QueryKinds, &'static str>;
+
     /// Get the failure this query answered with, if it failed
     ///
     /// This is separate from [`QuerySupport::succeeded`] on purpose. `succeeded` answers "may I
@@ -303,7 +339,77 @@ pub trait QuerySupport: 'static + Sized {
     /// # Arguments
     ///
     /// * `query` - The SHQL query string to parse
-    fn parse(query: &str) -> Result<Self::QueryKinds, ShqlParseError>;
+    fn parse(query: &str) -> Result<Self::QueryKinds, ShqlParseError> {
+        // one with no WHERE may be meant as a scan of the whole table
+        let parsed = ParsedSelect::new(query).map_err(|error| offer_scan::<Self>(error, query))?;
+        // a total is no rows, and a cluster may not answer one yet, which its own call asks first (F195)
+        if let (Some(first), Some(last)) = (parsed.aggregates.first(), parsed.aggregates.last()) {
+            return Err(ShqlParseError::new(
+                "A SELECT of aggregates answers a total and no rows, so it is sent by itself, with total_shql",
+                first.start,
+                last.end,
+                query,
+            ));
+        }
+        Self::bind_select(&parsed, query)
+    }
+
+    /// Bind a parsed SHQL `SELECT` to the get it asks for, whatever it asks of that get's rows
+    ///
+    /// # Arguments
+    ///
+    /// * `parsed` - The statement
+    /// * `query` - Its text, for pointing at what cannot be bound
+    ///
+    /// # Errors
+    ///
+    /// A table this schema does not have, or a condition or a projection the table does not.
+    fn bind_select(parsed: &ParsedSelect, query: &str) -> Result<Self::QueryKinds, ShqlParseError>;
+
+    /// Bind the aggregates of a parsed SHQL `SELECT` to the fields of its table, with the table's name
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `parsed` - The statement
+    /// * `query` - Its text, for pointing at what cannot be bound
+    ///
+    /// # Errors
+    ///
+    /// A table this schema does not have, or an aggregate that is not one a total answers.
+    fn bind_aggregates(
+        parsed: &ParsedSelect,
+        query: &str,
+    ) -> Result<(&'static str, crate::shared::queries::ShqlAggregate), ShqlParseError>;
+
+    /// Parse a SHQL `SELECT` of aggregates into the query for the total it asks
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// ```text
+    /// SELECT COUNT(*), SUM(<field>) FROM <table_name> WHERE <partition_key> = '<value>' [AND ...];
+    /// ```
+    ///
+    /// Its `WHERE` is any `SELECT`'s. `MIN`, `MAX` and `AVG` of a field are the others it may ask.
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The SHQL statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A statement that is not a well formed `SELECT` of aggregates of one of this schema's tables.
+    fn parse_total(query: &str) -> Result<crate::shared::queries::ShqlTotal<Self::QueryKinds>, ShqlParseError> {
+        // one with no WHERE may be meant as a scan of the whole table
+        let parsed = ParsedSelect::new(query).map_err(|error| offer_scan::<Self>(error, query))?;
+        if parsed.aggregates.is_empty() {
+            return Err(ShqlParseError::new("This SELECT asks for rows and no aggregate of them", 0, query.len(), query));
+        }
+        // the get of the rows it is of, and what it asks of them
+        let get = Self::bind_select(&parsed, query)?;
+        let (table_name, aggregate) = Self::bind_aggregates(&parsed, query)?;
+        let query = Self::into_total(get, &aggregate.terms).map_err(|why| ShqlParseError::new(why, 0, query.len(), query))?;
+        Ok(crate::shared::queries::ShqlTotal { query, table_name, aggregate })
+    }
 
     /// Bind a parsed SHQL write to the typed query it asks for
     /// ([F188](../../../docs/src/features/shql-writes.md))
@@ -342,7 +448,7 @@ pub trait QuerySupport: 'static + Sized {
     /// SCAN <table_name> [WHERE <filter_field> = '<value>'] [LIMIT <n>];
     /// ```
     ///
-    /// Its `WHERE` names filter fields only: a partition key or a sort key named is a get's, and
+    /// Its `WHERE` compares filter fields only, and tests any optional field for a value (F196): a partition key or a sort key named is a get's, and
     /// is refused by name ([F146](../../../docs/src/features/shql-scan.md)).
     ///
     /// # Arguments
@@ -694,6 +800,16 @@ pub trait TableRowFormat {
 
     /// Convert this row's field values to strings for display
     fn row_values(&self) -> Vec<String>;
+
+    /// Convert some of this row's field values to strings, as [`TableRowFormat::row_values`] does, reading
+    /// none of the others
+    ///
+    /// A name the row has no field of is left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The fields, in the order their values are wanted
+    fn values_of(&self, names: &[&str]) -> Vec<String>;
 }
 
 /// The core traits that all tables require
@@ -785,6 +901,17 @@ pub trait ShoalTableSupport:
         None
     }
 
+    /// The value of the field at a position of a resident row, the same one
+    /// [`ShoalTableSupport::aggregate_value`] reads of its archive
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    fn aggregate_native(&self, _position: u16) -> Option<Option<crate::shared::aggregates::Number>> {
+        None
+    }
+
     /// What kind of number the field at a position is, if a scan's aggregate may name it
     ///
     /// # Arguments
@@ -827,6 +954,17 @@ pub trait ShoalTableSupport:
     /// * `position` - The field's position among the row's fields
     /// * `row` - The archived row
     fn has_value(_position: u16, _row: &<Self as rkyv::Archive>::Archived) -> Option<bool> {
+        None
+    }
+
+    /// Whether a resident row has a value for the field at a position, the same answer
+    /// [`ShoalTableSupport::has_value`] reads of its archive
+    /// ([F196](../../../docs/src/features/null-tests.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    fn has_value_native(&self, _position: u16) -> Option<bool> {
         None
     }
 

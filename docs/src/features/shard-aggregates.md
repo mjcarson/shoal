@@ -327,6 +327,10 @@ the first thing a caller asks.
   draws [the total at each](../operations/shoalctl.md#an-aggregates-running-total). Since 2026-12-22 it says how long the
   fold has run, and `Ctrl-c` [stops it](../operations/shoalctl.md#what-a-tab-is-running).
 
+- **Its `WHERE` tests a field for a value too** since [F196](null-tests.md) (2026-12-25), and a count under a test reads its rows, where one of the whole
+  table reads none.
+- ~~**Only a scan is folded.**~~ A `SELECT`'s rows are too since [F195](partition-totals.md) (2026-12-25), in one answer with no pages.
+
 ## Invariants to uphold
 
 - **A page's partial is folded once, where its rows would be handed out**, never earlier: a page dropped, refused or

@@ -515,6 +515,10 @@ pub trait AggregateField: Archive {
     ///
     /// * `archived` - The archived field
     fn number(archived: &Self::Archived) -> Option<Number>;
+
+    /// The value of the field of a resident row, the same one [`number`](Self::number) reads of its archive
+    /// ([F195](../../../docs/src/features/partition-totals.md))
+    fn native(&self) -> Option<Number>;
 }
 
 /// Implement [`AggregateField`] for integers whose archived form converts to the native one
@@ -531,6 +535,11 @@ macro_rules! aggregate_integers {
                 /// * `archived` - The archived integer
                 fn number(archived: &Self::Archived) -> Option<Number> {
                     Some(Number::Int(i128::from(<$ty>::from(*archived))))
+                }
+
+                /// The integer, widened to 128 bits
+                fn native(&self) -> Option<Number> {
+                    Some(Number::Int(i128::from(*self)))
                 }
             }
         )*
@@ -559,6 +568,11 @@ impl AggregateField for f32 {
     fn number(archived: &Self::Archived) -> Option<Number> {
         Some(Number::Float(f64::from(f32::from(*archived))))
     }
+
+    /// The float, widened to 64 bits
+    fn native(&self) -> Option<Number> {
+        Some(Number::Float(f64::from(*self)))
+    }
 }
 
 impl AggregateField for f64 {
@@ -572,6 +586,11 @@ impl AggregateField for f64 {
     fn number(archived: &Self::Archived) -> Option<Number> {
         Some(Number::Float(f64::from(*archived)))
     }
+
+    /// The float
+    fn native(&self) -> Option<Number> {
+        Some(Number::Float(*self))
+    }
 }
 
 impl<T: AggregateField> AggregateField for Option<T> {
@@ -584,6 +603,11 @@ impl<T: AggregateField> AggregateField for Option<T> {
     /// * `archived` - The archived option
     fn number(archived: &Self::Archived) -> Option<Number> {
         archived.as_ref().and_then(T::number)
+    }
+
+    /// The value of a row that has one, and none for an empty row
+    fn native(&self) -> Option<Number> {
+        self.as_ref().and_then(T::native)
     }
 }
 
@@ -809,15 +833,39 @@ impl Partial {
         values: Vec<TermValue>,
         kind_of: impl Fn(u16) -> Option<AggregateKind>,
     ) -> Result<Self, &'static str> {
+        Self::judged(u64::from(rows), terms, values, kind_of)
+    }
+
+    /// A partial a node answered over so many rows, once it is judged to be one they could have come to
+    ///
+    /// What [`from_answer`](Self::from_answer) holds a page's to, and a partition's total is held to
+    /// ([F195](../../../docs/src/features/partition-totals.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The rows it is of
+    /// * `terms` - The terms asked
+    /// * `values` - The values answered, one a term
+    /// * `kind_of` - The kind of number the field at a position is, if it aggregates
+    ///
+    /// # Errors
+    ///
+    /// What about the answer no rows could have come to.
+    pub fn judged(
+        rows: u64,
+        terms: &[AggregateTerm],
+        values: Vec<TermValue>,
+        kind_of: impl Fn(u16) -> Option<AggregateKind>,
+    ) -> Result<Self, &'static str> {
         if values.len() != terms.len() {
             return Err("an aggregate's answer holds another number of terms than its page asked");
         }
         for (term, value) in terms.iter().zip(&values) {
             let kind = kind_of(term.field).ok_or("an aggregate's page named a field that does not aggregate")?;
-            value.judge(term.op, kind, u64::from(rows))?;
+            value.judge(term.op, kind, rows)?;
         }
         Ok(Partial {
-            rows: u64::from(rows),
+            rows,
             terms: terms.to_vec(),
             values,
         })

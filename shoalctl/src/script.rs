@@ -30,11 +30,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::app::{outcome, write_failure};
-use crate::components::{Grid, QueryError, Statement, explained, found_none};
+use crate::components::{Grid, QueryError, Statement, explained, found_none, refusal};
 use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
 use crate::imports::{self, Checked, Import, Progress};
-use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
+use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::{Session, Set};
 use crate::table::TableWriter;
 
@@ -312,11 +312,11 @@ pub trait Output: Send {
     /// * `bytes` - The bytes, whole lines of text
     fn write(&mut self, bytes: &[u8]) -> impl Future<Output = std::io::Result<()>> + Send;
 
-    /// Say what a write did
+    /// Say what a write did, or what a read's rows do not say of themselves
     ///
     /// # Arguments
     ///
-    /// * `said` - What it did
+    /// * `said` - What there is to say
     fn note(&mut self, said: &str);
 
     /// Hear that an import begins, and where to read how far it has got
@@ -555,6 +555,15 @@ impl<O: Output> RowSink for Sink<'_, O> {
         }
         Ok(())
     }
+
+    /// Say what the rows do not, apart from them
+    ///
+    /// # Arguments
+    ///
+    /// * `said` - What there is to say
+    fn caution(&mut self, said: &str) {
+        self.out.note(said);
+    }
 }
 
 /// Run a statement that reads, writing its rows
@@ -603,8 +612,14 @@ where
                 None => (found_none::<S>(text, &table).fields::<S>(), Vec::new(), None),
             }
         }
+        Statement::Total(total) => {
+            let fields = Grid::of_aggregate(&total.aggregate.headings).fields::<S>();
+            let (row, _) = read_total(session, total).await.map_err(|error| (refusal(&error), false))?;
+            (fields, vec![row], None)
+        }
         Statement::Scan(scan) => (Grid::of_scan::<S>(&scan).fields::<S>(), Vec::new(), Some(Statement::Scan(scan))),
         Statement::List(list) => (Grid::of_listing().fields::<S>(), Vec::new(), Some(Statement::List(list))),
+        Statement::Show(show) => (Grid::of_show::<S>(&show).fields::<S>(), Vec::new(), Some(Statement::Show(show))),
         Statement::Ordered(ordered) => {
             let fields = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers).fields::<S>();
             (fields, Vec::new(), Some(Statement::Ordered(ordered)))

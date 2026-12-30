@@ -200,6 +200,15 @@ pub(super) fn add(
             }
         })
         .collect();
+    // and the same of a resident row, which a partition's totals are folded from (F195)
+    let aggregate_natives: Vec<_> = aggregate_fields
+        .iter()
+        .map(|(position, ident, ty)| {
+            quote_spanned! {ty.span()=>
+                #position => Some(<#ty as ::shoal::shared::aggregates::AggregateField>::native(&self.#ident)),
+            }
+        })
+        .collect();
     // every field a scan may be grouped by or count, what kind of key each is, and each one's value (F191)
     let groups = add_groups(stream, name, all_fields);
     let group_infos: Vec<_> = all_fields
@@ -210,6 +219,7 @@ pub(super) fn add(
                 ::shoal::shared::groups::GroupFieldInfo {
                     name: #field,
                     kind: (&::shoal::shared::groups::Probe::<#ty>::new()).kind(),
+                    optional: (&::shoal::shared::groups::Probe::<#ty>::new()).is_optional(),
                 },
             }
         })
@@ -227,6 +237,15 @@ pub(super) fn add(
         .map(|(position, (ident, ty))| {
             quote_spanned! {ty.span()=>
                 #position => Some((&::shoal::shared::groups::Probe::<#ty>::new()).is_filled(&row.#ident)),
+            }
+        })
+        .collect();
+    // and the same of a resident row, which a scan's null tests are held to on its loop (F196)
+    let group_fills_native: Vec<_> = (0u16..)
+        .zip(all_fields)
+        .map(|(position, (ident, ty))| {
+            quote_spanned! {ty.span()=>
+                #position => Some((&::shoal::shared::groups::Probe::<#ty>::new()).is_filled_native(&self.#ident)),
             }
         })
         .collect();
@@ -266,13 +285,21 @@ pub(super) fn add(
                 }
             }
 
+            /// The value of the field at a position of a resident row, if an aggregate may name it (F195)
+            fn aggregate_native(&self, position: u16) -> Option<Option<::shoal::shared::aggregates::Number>> {
+                match position {
+                    #(#aggregate_natives)*
+                    _ => None,
+                }
+            }
+
             /// The fields a scan may be grouped by or count
             type Groups = #groups;
 
-            /// Every field's name and what kind of key it is, which its own type says (F191)
+            /// Every field's name, what kind of key it is and whether it is optional, which its own type says (F191)
             #[allow(clippy::needless_borrow, unused_imports)]
             fn group_fields() -> &'static [::shoal::shared::groups::GroupFieldInfo] {
-                use ::shoal::shared::groups::{Keyed as _, Unkeyed as _};
+                use ::shoal::shared::groups::{Emptied as _, Filled as _, Keyed as _, Unkeyed as _};
                 static FIELDS: ::std::sync::LazyLock<Vec<::shoal::shared::groups::GroupFieldInfo>> =
                     ::std::sync::LazyLock::new(|| vec![#(#group_infos)*]);
                 &FIELDS
@@ -297,6 +324,16 @@ pub(super) fn add(
                 use ::shoal::shared::groups::{Emptied as _, Filled as _};
                 match position {
                     #(#group_fills)*
+                    _ => None,
+                }
+            }
+
+            /// Whether this resident row has a value for the field at a position (F196)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn has_value_native(&self, position: u16) -> Option<bool> {
+                use ::shoal::shared::groups::{Emptied as _, Filled as _};
+                match position {
+                    #(#group_fills_native)*
                     _ => None,
                 }
             }

@@ -1,5 +1,5 @@
 //! The queries a cell of a grid implies: the rows that have its value or how many there are, how many have each value of its
-//! field, its partition, or the rows after its own
+//! field, its partition or how many rows are in it, or the rows after its own
 //!
 //! Nothing here draws or sends anything. An action on a cell is a statement written out of what its row shows, for the
 //! query box to hold and run. A value is read back out of its debug text by [`read_debug`], and one that cannot be is
@@ -12,18 +12,21 @@ use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole};
 use shoal::traits::QuerySupport;
 
 use super::edits::read_debug;
-use super::grid::Grid;
+use super::grid::{Grid, Shape, Written};
 use crate::components::sidebar::Opened;
 use crate::keymap::Action;
 
 /// A query that a cell implies
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drill {
-    /// Every row with this value of a filter field
+    /// Every row with this value of a filter field, or with none of an optional one, whatever its role
+    /// ([F196](../../../../docs/src/features/null-tests.md))
     Filter,
-    /// How many rows have this value of a filter field, which the nodes count
+    /// How many rows have this value of a filter field, have none of an optional one, or are in the partition with this row's key, which the nodes
+    /// count ([F195](../../../../docs/src/features/partition-totals.md))
     Count,
-    /// How many rows of the table have each value of this field, which the nodes count
+    /// How many rows of the table have each value of this field, or each values together of those selected, which the
+    /// nodes count
     Group,
     /// The partition with this row's key, every field of it
     Partition,
@@ -52,6 +55,49 @@ fn names(columns: &[ColumnInfo], role: ColumnRole) -> Vec<&'static str> {
     columns.iter().filter(|info| info.has_role(role)).map(|info| info.name).collect()
 }
 
+/// The fields a grid's cell is grouped by: those of every column a selection was made over, or the cell's own
+/// ([F194](../../../../docs/src/features/group-by-several-fields.md))
+///
+/// A selection of whole rows picks rows and no column, so it groups by the cursor's as a cell alone does.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `table` - The table its rows are of
+/// * `columns` - Every column of that table
+///
+/// # Errors
+///
+/// A column selected that is no field of the table's.
+fn grouped_by<'a>(grid: &'a Grid, table: &str, columns: &[ColumnInfo]) -> Result<Vec<&'a str>, String> {
+    let (_, at) = grid.cursor();
+    let picked = match grid.selection() {
+        Some(selection) if matches!(selection.shape, Shape::Block | Shape::Columns) => selection.columns,
+        _ => at..=at,
+    };
+    let fields = picked.filter_map(|at| grid.columns.get(at)).map(|column| {
+        // a figure beside a table's fields may be called what one of them is
+        match columns.iter().any(|info| info.name == column.name) && column.written == Written::Debug {
+            true => Ok(column.name.as_str()),
+            false => Err(format!("'{}' is no field of {table}", column.name)),
+        }
+    });
+    fields.collect()
+}
+
+/// Whether a cell of an optional field holds no value
+///
+/// Only an option's own `None` is written so: whatever one holds is written inside a `Some`, and text in quotes.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `number` - The row's number
+/// * `info` - The cell's column
+fn is_empty(grid: &Grid, number: u64, info: &ColumnInfo) -> bool {
+    info.optional && grid.shown(number, info.name) == Some("None")
+}
+
 impl Drill {
     /// The query an action asks a cell for, if it asks for one
     ///
@@ -77,15 +123,19 @@ impl Drill {
     ///
     /// * `info` - The cell's column
     /// * `columns` - Every column of its table
+    /// * `empty` - Whether the cell holds no value, which a scan tests a field of any role for
     ///
     /// # Errors
     ///
     /// Why they do not, by the column's name or by those SHQL cannot name together.
-    fn fits(self, info: &ColumnInfo, columns: &[ColumnInfo]) -> Result<(), String> {
+    fn fits(self, info: &ColumnInfo, columns: &[ColumnInfo], empty: bool) -> Result<(), String> {
         // the role this needs of the cell, and what it is called
         let (has, needs) = match self {
-            Drill::Filter => (info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
-            Drill::Count => (info.has_role(ColumnRole::Filter), "only a filter field's value can be counted by"),
+            Drill::Filter => (empty || info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
+            Drill::Count => (
+                empty || info.has_role(ColumnRole::Filter) || info.has_role(ColumnRole::Partition),
+                "only a filter or a partition field's value can be counted by",
+            ),
             // a field is grouped by for its type and not its role, which binding the statement judges
             Drill::Group => (true, ""),
             Drill::Partition => (info.has_role(ColumnRole::Partition), "only a partition field's value names a partition"),
@@ -118,7 +168,7 @@ impl Drill {
     ///
     /// Why it cannot: there is no cell, it is of no table, or its field has another role.
     fn cell<S: QuerySupport>(self, grid: &Grid) -> Result<(&str, Vec<ColumnInfo>), String> {
-        let (_, at) = grid.cursor();
+        let (number, at) = grid.cursor();
         let Some(column) = grid.columns.get(at).filter(|_| !grid.rows.is_empty()) else {
             return Err("there is no cell to read on from".to_owned());
         };
@@ -127,10 +177,12 @@ impl Drill {
         let Some((table, columns)) = described else {
             return Err("these are no table's rows, so none of their values can be read on from".to_owned());
         };
-        let Some(info) = columns.iter().find(|info| info.name == column.name) else {
+        // a figure beside a table's fields may be called what one of them is
+        let field = columns.iter().find(|info| info.name == column.name && column.written == Written::Debug);
+        let Some(info) = field else {
             return Err(format!("'{}' is no field of {table}", column.name));
         };
-        self.fits(info, &columns)?;
+        self.fits(info, &columns, is_empty(grid, number, info))?;
         Ok((table, columns))
     }
 
@@ -174,10 +226,16 @@ impl Drill {
         // a partition is named by every field of its key, whichever of them the cursor is on
         let partition = || each(&|info| info.has_role(ColumnRole::Partition), " AND ");
         let cell = grid.columns[at].name.as_str();
+        let keyed = columns.iter().any(|info| info.name == cell && info.has_role(ColumnRole::Partition));
+        // a field with no value is tested for one, since only a filter field's is compared
+        let empty = columns.iter().any(|info| info.name == cell && is_empty(grid, number, info));
+        let held = || if empty { Ok(format!("{cell} IS NULL")) } else { compared(cell, "=") };
         let query = match self {
-            Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
-            Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
-            Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {cell}"),
+            Drill::Filter => format!("SCAN {table} WHERE {}", held()?),
+            // a partition's rows are where its key says, so no more than it is read
+            Drill::Count if keyed => format!("SELECT COUNT(*) FROM {table} WHERE {}", partition()?),
+            Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", held()?),
+            Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {}", grouped_by(grid, table, &columns)?.join(", ")),
             Drill::Partition => partition_of::<S>(grid, number)?,
             Drill::NextRows => {
                 // the row's partition, then the end of what was read of it
@@ -191,6 +249,7 @@ impl Drill {
         };
         // whatever else SHQL cannot take of it is said here, over the rows, rather than in a tab opened for nothing
         let bound = match self {
+            Drill::Count if keyed => S::parse_total(&query).map(drop),
             Drill::Filter | Drill::Count | Drill::Group => S::parse_scan(&query).map(drop),
             Drill::Partition | Drill::NextRows => S::parse(&query).map(drop),
             Drill::Order => S::parse_ordered(&query).map(drop),

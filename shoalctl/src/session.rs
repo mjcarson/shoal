@@ -15,12 +15,17 @@
 //! **A write is never given up on here.** Its deadline is the node's to hold, since one dropped may be applied all the same.
 
 use rkyv::Archive;
+use shoal::client::partitions::ClusterPartitions;
 use shoal::client::scans::ScanBuilder;
 use shoal::client::scans::ordered::OrderedBuilder;
 use shoal::client::{Errors, ReadLevel, SendOptions, Shoal, ShoalResponse, ShqlParseError};
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::identity::NodeId;
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::protocol::partitions::PARTITIONS_DEFAULT_WITHIN_MS;
+pub(crate) use shoal::shared::queries::parser::read_time;
+use shoal::shared::aggregates::Partial;
+use shoal::shared::queries::{ShqlShow, ShqlTotal};
 use shoal::shared::protocol::scan::SCAN_MAX_ROWS;
 use shoal::shared::scan_lanes::Prefer;
 use shoal::traits::QuerySupport;
@@ -124,25 +129,6 @@ pub fn read_copies(word: &str) -> Result<Prefer, String> {
 /// How one is written, where this is not.
 pub fn read_deadline(text: &str) -> Result<Duration, String> {
     read_time(text).ok_or_else(|| format!("`{text}` is no deadline: write one such as 500ms, 5s or 2m"))
-}
-
-/// Read a time a user wrote as a whole number of milliseconds, seconds or minutes, or nothing where it is none
-///
-/// # Arguments
-///
-/// * `text` - The time, such as `500ms`, `5s` or `2m`
-pub(crate) fn read_time(text: &str) -> Option<Duration> {
-    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
-    let number: u64 = number.parse().ok()?;
-    let each = match unit.to_ascii_lowercase().as_str() {
-        "ms" => 1,
-        "s" => 1_000,
-        "m" => 60_000,
-        _ => return None,
-    };
-    // the wire has 32 bits of a deadline's milliseconds, and none at all would mean the node's own
-    let ms = number.checked_mul(each).filter(|ms| (1..=u64::from(u32::MAX)).contains(ms))?;
-    Some(Duration::from_millis(ms))
 }
 
 /// The word of a level
@@ -535,6 +521,28 @@ impl<S: QuerySupport> Session<S> {
         Ok(scan)
     }
 
+    /// Ask for a table's largest or busiest partitions, a pass over them given the session's deadline to run in
+    /// ([F193](../../docs/src/features/hot-partitions.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `show` - The statement
+    ///
+    /// # Errors
+    ///
+    /// That the session is pinned to one member, or what the members refused it as.
+    pub async fn show(&self, show: &ShqlShow) -> Result<ClusterPartitions, Errors> {
+        // what one member says of a partition is its own copy's bytes and its own share of the queries
+        if let Some(pinned) = &self.pinned {
+            return Err(Errors::Config(format!(
+                "a SHOW puts together what every member says, so it cannot be asked of {} alone: SET NODE ANY lifts the pin",
+                pinned.name
+            )));
+        }
+        let within = self.reads.deadline.unwrap_or(Duration::from_millis(PARTITIONS_DEFAULT_WITHIN_MS.into()));
+        self.routed.show_shql(show, within).await
+    }
+
     /// Say that a scan cannot be asked of the one member the session is pinned to, if it is
     fn scannable(&self) -> Result<(), Errors> {
         // only a member of a cluster is ever pinned to
@@ -574,7 +582,56 @@ impl<S: QuerySupport> Session<S> {
                 >,
             >,
     {
-        let sent = self.send(query, self.reads.options());
+        self.in_time(self.send(query, self.reads.options())).await
+    }
+
+    /// Ask for the total a `SELECT` of aggregates names, given up on at the session's deadline as a read is
+    /// ([F195](../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The statement
+    ///
+    /// # Errors
+    ///
+    /// What it was refused as, or that its deadline passed.
+    pub async fn total(&self, total: ShqlTotal<S::QueryKinds>) -> Result<Partial, Errors>
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        <S::ResponseKinds as Archive>::Archived:
+            rkyv::Deserialize<S::ResponseKinds, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        // a program's own client may have options of its own, which saying nothing leaves as they are
+        let options = self.reads.options();
+        self.in_time(async {
+            match options.is_empty() {
+                true => self.client().total_shql(total).await,
+                false => self.client().total_shql_with(total, &options).await,
+            }
+        })
+        .await
+    }
+
+    /// Wait for a read's answer until the session's deadline, if it has one
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - The read
+    ///
+    /// # Errors
+    ///
+    /// What the read was refused as, or that the deadline passed.
+    async fn in_time<T>(&self, sent: impl Future<Output = Result<T, Errors>>) -> Result<T, Errors> {
         let Some(deadline) = self.reads.deadline else {
             return sent.await;
         };

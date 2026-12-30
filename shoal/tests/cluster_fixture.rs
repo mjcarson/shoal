@@ -1821,6 +1821,8 @@ async fn cluster_server_child() {
         Some("bounded") => serve_child::<cluster::schema::BoundDb>(request, conf, trace_provider).await,
         // the colliding keys' schema, a table of each kind keyed by one string (item 453)
         Some("colliding") => serve_child::<cluster::schema::CollideDb>(request, conf, trace_provider).await,
+        // the null tests' schema, a table with an optional field (F196)
+        Some("nulls") => serve_child::<cluster::schema::NullDb>(request, conf, trace_provider).await,
         Some(other) => panic!("the fixture has no build {other} of the object schema"),
         None if objects => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         None => serve_child::<TestDb>(request, conf, trace_provider).await,
@@ -28166,7 +28168,20 @@ async fn a_long_answer_is_streamed_through_every_node() -> Result<(), FixtureErr
 ///
 /// * `addr` - The one node's client endpoint
 async fn routed(addr: &str) -> Result<Shoal<TestDbClient>, FixtureError> {
-    let client = Shoal::<TestDbClient>::builder()
+    routed_to::<TestDbClient>(addr).await
+}
+
+/// A client of any schema that routes by topology, once a node has pushed it one that places something
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+async fn routed_to<S>(addr: &str) -> Result<Shoal<S>, FixtureError>
+where
+    S: shoal::shared::traits::QuerySupport,
+    for<'a> <S::ResponseKinds as shoal::rkyv::Archive>::Archived: shoal::rkyv::bytecheck::CheckBytes<ChildValidator<'a>>,
+{
+    let client = Shoal::<S>::builder()
         .endpoint(addr)
         .routing(Routing::Topology)
         .build()
@@ -36877,6 +36892,196 @@ async fn an_aggregate_survives_a_copy_killed_under_a_page() -> Result<(), Fixtur
     Ok(())
 }
 
+/// A scan of a cluster is one operation however many members read its pages, and another client's stop
+/// ends it on all of them ([F192](../../docs/src/features/running-operations.md))
+///
+/// Three nodes at a factor of three, three hundred notes, every member's scan pages held at their reads.
+/// A second client, its endpoints another member's, lists one scan of every member it reads from and
+/// stops it: the first is told `Stopped` while the reads are held still, no page asked of another copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_of_a_cluster_is_stopped_from_another_client() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::running::RunningProgress;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addrs = [0, 1].map(|at| cluster.node(at).endpoints.client.to_string());
+    let keys: Vec<u64> = (0..300).collect();
+    write_notes_batch(&addrs[0], &keys, "stopped").await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for node in 0..3 {
+        let held = cluster.node_mut(node).command("HOLD_WALK_READS Note scan on")?;
+        assert!(held.get("ok").is_some(), "{held}");
+    }
+    let (scanning, watching) = (routed(&addrs[0]).await?, routed(&addrs[1]).await?);
+    let scanning = std::sync::Arc::new(scanning);
+    let client = scanning.clone();
+    let reading = tokio::spawn(async move {
+        let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await?;
+        while let Some(page) = scan.next_page().await {
+            page?;
+        }
+        Ok::<_, shoal::Errors>(scan.stats())
+    });
+    // listed once, by every member it is reading from
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let running = watching.running().await.map_err(ok)?;
+        assert!(running.unreached.is_empty() && running.silent_shards.is_empty(), "{running:?}");
+        assert!(running.operations.len() <= 1, "one scan was listed as several: {running:?}");
+        match running.operations.first() {
+            Some(op) if op.nodes.len() == 3 => break op.clone(),
+            _ => assert!(Instant::now() < deadline, "the scan was never listed on three members: {running:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let RunningProgress::Pages { reading: pages, answered, .. } = listed.op.progress else {
+        panic!("a scan has no pages: {listed:?}");
+    };
+    assert!(pages >= 3 && answered == 0, "{listed:?}");
+    let stop = watching.stop(listed.op.id).await.map_err(ok)?;
+    assert!(stop.found && stop.ended >= 3 && stop.unreached.is_empty(), "{stop:?}");
+    // told with every read held still, so it was the stop that ended it
+    let told = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the scan's client was told nothing");
+    let told = told.expect("the scan's task");
+    assert!(matches!(&told, Err(shoal::Errors::Server { code: ErrorCode::Stopped, .. })), "{told:?}");
+    let left = watching.running().await.map_err(ok)?;
+    assert!(left.operations.is_empty(), "{left:?}");
+    // and the client it was scans on
+    for node in 0..3 {
+        cluster.node_mut(node).command("HOLD_WALK_READS Note scan off")?;
+    }
+    let (notes, _, stats) = scan_notes(scanning.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), keys.len(), "{stats:?}");
+    Ok(())
+}
+
+/// A cluster is asked nothing about what it runs before the wire version that answers it is activated,
+/// since a member built before would end the connection ([F192](../../docs/src/features/running-operations.md))
+///
+/// One node, activated to the version below: a list and a stop are refused `WireVersion` by name and the
+/// same client goes on reading. Once it is activated both are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_runs_is_listed_only_once_its_wire_version_is_activated() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::running::RunningId;
+    use shoal::shared::protocol::RUNNING_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    write_note(&addr, 1, "kept").await.map_err(ok)?;
+    let below = RUNNING_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let nothing = RunningId::Scan(uuid::Uuid::now_v7());
+    let refused = [client.running().await.map(|_| ()), client.stop(nothing).await.map(|_| ())];
+    for refused in refused {
+        assert!(matches!(&refused, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })), "{refused:?}");
+    }
+    // the client goes on
+    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), 1);
+    activate_newest(&mut cluster)?;
+    assert!(client.running().await.map_err(ok)?.operations.is_empty());
+    assert!(!client.stop(nothing).await.map_err(ok)?.found);
+    Ok(())
+}
+
+/// A cluster's largest and busiest partitions are said once however many members hold them, and a member that is
+/// gone is named ([F193](../../docs/src/features/hot-partitions.md))
+///
+/// Three nodes at a factor of three. One note is ten times the size of the rest and is as large as one copy of it,
+/// not as three. Its queries are every member's together: sixty reads through clients pinned to each member, and
+/// writes through a member that does not lead it, each counted once. Then a member is killed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clusters_partitions_are_put_together() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::partitions::{PartitionWeight, PartitionsAsk, PartitionsBy};
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addrs = [0, 1, 2].map(|at| cluster.node(at).endpoints.client.to_string());
+    let keys: Vec<u64> = (0..100).collect();
+    write_notes_batch(&addrs[0], &keys, &"n".repeat(500)).await?;
+    write_note(&addrs[0], 42, &"n".repeat(5000)).await.map_err(ok)?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let client = std::sync::Arc::new(routed(&addrs[1]).await?);
+    let ask = |by| PartitionsAsk { table: shoal::shared::identity::TableId::of("Note"), by, limit: 5 };
+    let sized = client.partitions(ask(PartitionsBy::Bytes { within_ms: 10_000 })).await.map_err(ok)?;
+    assert!(sized.unreached.is_empty() && sized.silent_shards.is_empty() && sized.tablets_left.is_empty(), "{sized:?}");
+    assert_eq!(sized.rows[0].key.as_deref(), Some(&["42".to_owned()][..]), "{sized:?}");
+    let (largest, next) = (sized.rows[0].weight.rank(), sized.rows[1].weight.rank());
+    // one copy of it, where three would be fifteen thousand
+    assert!((5000..10_000).contains(&largest) && largest > 4 * next, "{sized:?}");
+    let counting = {
+        let client = client.clone();
+        tokio::spawn(async move { client.partitions(ask(PartitionsBy::Queries { window_ms: 5000 })).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for addr in &addrs {
+        let pinned = pinned(addr).await.map_err(ok)?;
+        for _ in 0..20 {
+            pinned.send_one(NoteGet::new(vec![7])).await.map_err(ok)?;
+        }
+        // two members of the three do not lead the note's group, and send these on to the one that does
+        for _ in 0..5 {
+            pinned.send_one(Note { key: 7, text: "again".to_owned() }).await.map_err(ok)?;
+        }
+    }
+    let busy = counting.await.expect("the count's task").map_err(ok)?;
+    assert_eq!(busy.rows[0].key.as_deref(), Some(&["7".to_owned()][..]), "{busy:?}");
+    assert_eq!(busy.rows[0].weight, PartitionWeight::Queries { reads: 60, writes: 15 }, "{busy:?}");
+    // a member that is gone is named, and the others' copies answer for its
+    cluster.kill(2)?;
+    let left = client.partitions(ask(PartitionsBy::Bytes { within_ms: 5000 })).await.map_err(ok)?;
+    assert_eq!((left.unreached.len(), left.rows[0].weight.rank()), (1, largest), "{left:?}");
+    Ok(())
+}
+
+/// A cluster is not asked for a table's partitions before the wire version that answers it is activated, since a
+/// member built before would end the connection ([F193](../../docs/src/features/hot-partitions.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tables_partitions_are_said_only_once_their_wire_version_is_activated() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::partitions::{PartitionsAsk, PartitionsBy};
+    use shoal::shared::protocol::PARTITIONS_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    write_note(&addr, 1, "kept").await.map_err(ok)?;
+    let below = PARTITIONS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let ask = PartitionsAsk {
+        table: shoal::shared::identity::TableId::of("Note"),
+        by: PartitionsBy::Bytes { within_ms: 5000 },
+        limit: 5,
+    };
+    let refused = client.partitions(ask).await;
+    assert!(matches!(&refused, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })), "{refused:?}");
+    // the client goes on
+    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), 1);
+    activate_newest(&mut cluster)?;
+    assert_eq!(client.partitions(ask).await.map_err(ok)?.rows.len(), 1);
+    Ok(())
+}
+
 /// A cluster answers no aggregate before its aggregates' wire version is activated, though it answers
 /// scans of rows, and answers one once it is (F156)
 ///
@@ -36993,6 +37198,177 @@ async fn grouped_aggregate_refused_below_wire_33() -> Result<(), FixtureError> {
     for text in 0..4 {
         let group = groups.get(&GroupKey::Text(format!("note-{text}"))).expect("the text's notes");
         assert_eq!(group.rows, 5);
+    }
+    Ok(())
+}
+
+/// A cluster answers no aggregate grouped by several fields before its wire version is activated, though it answers
+/// one by a single field, and answers it once it is
+///
+/// One node at a factor of one, twenty notes of four texts written, the version below 36 activated: a count by text is
+/// answered, and one by text and key is refused `WireVersion` naming the version it needs. Once 36 is activated the
+/// same client's count has every pair ([F194](../../docs/src/features/group-by-several-fields.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn group_by_several_refused_below_wire_36() -> Result<(), FixtureError> {
+    use cluster::schema::{NoteAggregate, NoteGroup, NoteScan};
+    use shoal::groups::{GroupKey, Grouped};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::GROUP_FIELDS_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..20u64 {
+        write_note(&addr, key, &format!("note-{}", key % 4)).await.map_err(ok)?;
+    }
+    // the version below, which answers a count by one field
+    let below = GROUP_FIELDS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let by_text = || Grouped::<NoteAggregate, NoteGroup>::new().by(NoteGroup::Text);
+    let mut one = client.aggregate_groups(NoteScan::new(), by_text()).start().await.map_err(ok)?;
+    assert_eq!(one.total().await.map_err(ok)?.len(), 4);
+    let refused = match client.aggregate_groups(NoteScan::new(), by_text().by(NoteGroup::Key)).start().await {
+        Ok(mut scan) => scan.total().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+        panic!("a count by two fields below its wire version was answered {refused:?}");
+    };
+    assert!(msg.contains(&GROUP_FIELDS_WIRE_VERSION.to_string()), "{msg}");
+    // past it the same client's count has every pair
+    activate_newest(&mut cluster)?;
+    let mut scan = client.aggregate_groups(NoteScan::new(), by_text().by(NoteGroup::Key)).start().await.map_err(ok)?;
+    let groups = scan.total().await.map_err(ok)?;
+    assert_eq!((groups.len(), groups.rows()), (20, 20));
+    for key in 0..20u64 {
+        let pair = GroupKey::Several(vec![GroupKey::Text(format!("note-{}", key % 4)), GroupKey::Int(key.into())]);
+        assert_eq!(groups.get(&pair).map(|group| group.rows), Some(1), "{pair}");
+    }
+    Ok(())
+}
+
+/// A cluster answers no total of a partition before its wire version is activated, asked by a client that checks or by one
+/// that does not, and answers it once it is, by the node that holds the partition and through one that does not
+///
+/// Two nodes at a factor of one, forty notes written, the version below 37 activated: the client refuses a total itself,
+/// and a query for one sent past it is refused `WireVersion` by the node it reaches, on a connection that goes on serving.
+/// Once 37 is activated the same clients' totals are of every note, each client pinned to one node of the two
+/// ([F195](../../docs/src/features/partition-totals.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn partition_totals_refused_below_wire_37() -> Result<(), FixtureError> {
+    use cluster::schema::NoteAggregate;
+    use shoal::aggregates::{Aggregates, Number};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::TOTALS_WIRE_VERSION;
+    use shoal::traits::QuerySupport;
+    let mut cluster = Cluster::builder().cluster(2, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 2)?;
+    let addrs = [0, 1].map(|node| cluster.node(node).endpoints.client.to_string());
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..40u64 {
+        write_note(&addrs[0], key, &format!("note-{}", key % 4)).await.map_err(ok)?;
+    }
+    let below = TOTALS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in [0, 1] {
+        wait_activated(&mut cluster, node, below, Duration::from_secs(30))?;
+    }
+    let clients = [pinned(&addrs[0]).await?, pinned(&addrs[1]).await?];
+    let every = || NoteGet::new((0..40).collect());
+    let asked = || Aggregates::new().sum(NoteAggregate::Key);
+    for client in &clients {
+        let refused = client.total(every(), asked()).await;
+        let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+            panic!("a total below its wire version was answered {refused:?}");
+        };
+        assert!(msg.contains(&TOTALS_WIRE_VERSION.to_string()), "{msg}");
+        // a client that checked nothing is refused by the node, before any member is asked for a share
+        let query = TestDbClient::into_total(every().into(), asked().terms()).expect("a total");
+        let mut answers = client.send(client.query().add(query)).await.map_err(ok)?;
+        let answer = answers.next().await.map_err(ok)?.expect("an answer");
+        let code = answer.error().map(|error| error.code.to_native());
+        assert_eq!(code, Some(ErrorCode::WireVersion as u16));
+        // and its connection goes on serving
+        assert_eq!(client.send_one(NoteGet::new(vec![3])).await.map_err(ok)?.kind(), shoal::shared::responses::ResponseActionNames::Get);
+    }
+    // past it the clients that were refused are answered, a node's own shares and the other's in one total
+    activate_newest(&mut cluster)?;
+    for client in &clients {
+        let total = client.total(every(), asked()).await.map_err(ok)?;
+        assert_eq!((total.rows, total.sum(NoteAggregate::Key)), (40, Some(Number::Int((0..40).sum()))));
+        // a partition is held by one node of the two, so one of the clients is answered through a forward
+        for key in 0..40 {
+            assert_eq!(client.total(NoteGet::new(vec![key]), asked()).await.map_err(ok)?.rows, 1, "{key}");
+        }
+    }
+    Ok(())
+}
+
+/// A cluster answers no scan that asks whether a field has a value before its wire version is activated, in rows, counted
+/// or by group, though it answers the same scans without one, and answers each once it is
+///
+/// Two nodes at a factor of one, forty sightings written of which ten have no place, the version below 38 activated: a scan
+/// with a null test is refused `WireVersion` naming the version it needs, on a connection that goes on answering. Once 38
+/// is activated the same client's answers have exactly their rows ([F196](../../docs/src/features/null-tests.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn null_tests_refused_below_wire_38() -> Result<(), FixtureError> {
+    use cluster::schema::{NullDbClient, Sighting, SightingGroup, SightingScan};
+    use shoal::aggregates::Aggregates;
+    use shoal::groups::Grouped;
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::NULL_TESTS_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(2, CoreClaim::Count(1)).schema("nulls").start().await?;
+    cluster.wait_voters(0, 2)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let below = NULL_TESTS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in [0, 1] {
+        wait_activated(&mut cluster, node, below, Duration::from_secs(30))?;
+    }
+    let client = routed_to::<NullDbClient>(&cluster.node(0).endpoints.client.to_string()).await?;
+    for key in 0..40u64 {
+        let place = (key % 4 != 0).then(|| format!("place {}", key % 3));
+        client.send_one(Sighting { key, place }).await.map_err(ok)?;
+    }
+    let count = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        Ok(client.aggregate(scan, Aggregates::new()).start().await?.total().await?.rows)
+    };
+    let groups = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        let by_place = Grouped::new().by(SightingGroup::Place);
+        Ok(client.aggregate_groups(scan, by_place).start().await?.total().await?.rows())
+    };
+    let rows = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        let mut scan = client.scan(scan).start().await?;
+        let mut rows = 0;
+        while let Some(row) = scan.next().await {
+            row?;
+            rows += 1;
+        }
+        Ok(rows)
+    };
+    let known = || SightingScan::new().is_not_null(SightingGroup::Place);
+    let unknown = || SightingScan::new().is_null(SightingGroup::Place);
+    for refused in [rows(known()).await, count(unknown()).await, groups(known()).await] {
+        let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+            panic!("a null test below its wire version was answered {refused:?}");
+        };
+        assert!(msg.contains(&NULL_TESTS_WIRE_VERSION.to_string()), "{msg}");
+        // and its connection goes on answering the scans that ask none
+        assert_eq!(rows(SightingScan::new()).await.map_err(ok)?, 40);
+        assert_eq!(count(SightingScan::new()).await.map_err(ok)?, 40);
+        assert_eq!(groups(SightingScan::new()).await.map_err(ok)?, 40);
+    }
+    // past it the same client's answers are of their rows and no other
+    activate_newest(&mut cluster)?;
+    for (scan, expected) in [(known as fn() -> SightingScan, 30), (unknown, 10)] {
+        assert_eq!(rows(scan()).await.map_err(ok)?, expected);
+        assert_eq!(count(scan()).await.map_err(ok)?, expected);
+        assert_eq!(groups(scan()).await.map_err(ok)?, expected);
     }
     Ok(())
 }

@@ -808,7 +808,7 @@ the only file that names a key.
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), `running` where it lists [what the cluster is running](#what-the-cluster-is-running) and `stop_preview` while a stop is previewed there, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -880,6 +880,7 @@ Outside the query box:
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
+| `Space o` | `Space O` | Go to [what the cluster is running](#what-the-cluster-is-running), opening its tab if there is none. In plain, `Space o` selects a column |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
 | `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
@@ -908,6 +909,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
 | `D` | `Space =` | [Mark what differs](#results-side-by-side) from the pane left last, or stop |
 | `T` | `Space T` | [Scroll together](#results-side-by-side) with the pane left last, or stop |
+| `}` / `{` | `F7` / `Shift-F7` | Go to [the next difference](#results-side-by-side), or the one before |
 | `W` | `Space W` | [Run these rows' query again every 2s](#watching-a-query), or stop |
 | `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
@@ -937,8 +939,8 @@ And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of
 
 | Vim | Plain | Action |
 | --- | --- | --- |
-| `f f` | `Space f f` | Scan for the rows with this value of a filter field |
-| `f c` | `Space f c` | Count the rows with this value of a filter field |
+| `f f` | `Space f f` | Scan for the rows with this value of a filter field, or with none of any field where the cell is empty |
+| `f c` | `Space f c` | Count the rows with this value of a filter field, those with none where the cell is empty, or those of this partition |
 | `f h` | `Space f h` | Count the table's rows by this field's values, as [a histogram](#a-columns-histogram) |
 | `f p` | `Space f p` | Read the partition with this key |
 | `f n` | `Space f n` | Read the partition's rows after this one |
@@ -1283,6 +1285,41 @@ called what the inventory called it, or by its id where there is none.
 
 So `-` closes no tab here, as it does elsewhere in vim: `Space p` does.
 
+## What the cluster is running
+
+Since 2026-12-25, `Space o` (plain `Space O`) opens a tab that lists what every member is running for its clients
+([F192](../features/running-operations.md)): the scans, listings, ordered scans and aggregates, and the reads split over several
+shards that still wait for a share. The longest running is first. There is one such tab, and it has no query box.
+
+```text
+┌Running (2)──────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│kind  on     for    running  now              progress                read                          members      │
+│scan  Movie  alice   1m 30s  reading 3 pages  1,376 of 4,096 tablets  4 pages, 4,000 rows, 2.0 MiB  titan, europa│
+│read  Movie  bob       2.1s  waiting          1 of 3 shares                                         hyperion     │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **now** says how many pages a scan is having read, or how long it has waited for its reader. shoalctl's own scans wait so between
+  [pages](#paging-a-scan), and are listed for a minute after the last.
+- **progress** is the tablets a scan has finished of those it has asked for, or the shares a read has of those it is owed.
+- **An admin sees everyone's**, and any other user their own. Where nobody logs in, everyone sees everything, for `anyone`.
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `j` / `k`, arrows | arrows | Move over the list. The cursor stays on its operation as the rows move |
+| `Ctrl-f` / `Ctrl-b`, `PageDown` / `PageUp` | `PageDown` / `PageUp` | Move by a page |
+| `g g` / `G` | `Ctrl-Home` / `Ctrl-End` | Go to the first or the last |
+| `d` | `Delete` | Preview stopping the operation under the cursor |
+| `Enter` / `Esc` | `Enter` / `Esc` | Stop the one previewed, or forget it |
+
+**A stop is previewed first**, as every write is, and [a session that may not write](#a-session-that-may-not-write) previews none. What
+is stopped is what was previewed, whatever the list says by then. Its client is told: a scan's or a read's tab shows `Stopped`, and who
+stopped it. A scan cannot be gone on with for ten minutes, by its checkpoint either. A write is not listed and cannot be stopped.
+
+**It is read only while it is shown**, every two seconds, from every member wherever `SET NODE` pins the queries. What a list is missing is
+said under it: a member that did not answer, a shard that did not, and how many operations were left out. A stop that did not reach
+a member says which, since the scan may go on there. A cluster below wire 34 is not asked, and the tab says what to activate.
+
 ## Autocompletion
 
 The query box completes table names, projection names, field names, keywords, and boolean and null
@@ -1298,7 +1335,7 @@ when there is no room. Matching is fuzzy and smart-cased, so `mov` finds `Movie`
 suggestion is also shown dimmed after the cursor.
 
 Unlike helix there is no trigger length: the menu opens wherever the grammar knows what could
-come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE` under it.
+come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `SHOW`, `INSERT`, `UPDATE` and `DELETE` under it.
 That works because every position that allows something *unbounded* — the count after `LIMIT`,
 the value of a numeric field, the body of a string — offers nothing, so an empty list ~~is the
 only gate the menu needs~~ keeps it shut.
@@ -1312,7 +1349,7 @@ What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `SCAN`, `LIST`, `SHOW`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -1331,13 +1368,16 @@ What is offered depends on where the cursor sits in the grammar:
 | After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
 | Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
 | Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
+| Inside a `SELECT`'s aggregate | `*` for `COUNT(`, and the aggregate fields for the rest; then a `WHERE` as any `SELECT`'s, and no `LIMIT` |
+| After a `SCAN`'s `WHERE` | The filter fields and every optional field; then `=` and `IN` for a filter field, and `IS NULL` and `IS NOT NULL` for an optional one |
 | After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
 | After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
 | In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
-| After `GROUP BY` | The fields that can be a key |
+| After `GROUP BY` | The fields that can be a key; after one, `,` and another not yet named, up to six |
 | After `UNDER` | The table's placement fields not yet named, then `FROM`, `TO`, `ROWS` and `LIMIT` |
 | After `FROM` and `TO` of an ordered scan | Its order fields not yet named |
 | After `LIST` | The schema's buckets and no table, then `LIMIT` |
+| After `SHOW` | `LARGEST` and `BUSIEST`, then `PARTITIONS`, `OF` and every table; after the table `LIMIT`, and `OVER` for the busiest |
 
 Which fields can be a key, and which tables an aggregate fits, is asked of the binder with a short statement of its own, so the menu cannot drift from it. What
 follows `EXPLAIN`, `WATCH` or `SOURCE` is not completed.
@@ -1363,7 +1403,7 @@ is why what is needed comes first.
 | Statement | What it needs | The fields named |
 | --- | --- | --- |
 | `SELECT` | Every partition field, and the rest of a composite sort key once part of it is named | Partition, sort and filter fields |
-| `SCAN` | Nothing | Filter fields, and aggregate fields where it asks for aggregates |
+| `SCAN` | Nothing | Filter fields, aggregate fields where it asks for aggregates, and after `is` the other fields that may be [tested for a value](../features/null-tests.md) |
 | `SCAN .. UNDER` | Every placement field, and the rest of the order's once a bound names part of them | Placement and order fields |
 | `INSERT` | Every column that is not optional | Every column, those it cannot do without first |
 | `UPDATE` | A field to `SET`, and the whole key | The key's, those `SET` may set, then the others its `IF` may name, after `if` |
@@ -1372,7 +1412,7 @@ is why what is needed comes first.
 - **A field is needed until it has a value**, not only a name. A partition key given a range is still needed, since a partition is found by its exact key.
 - **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
 - Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
-- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SHOW`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
 - `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
 
 ### The query in colour
@@ -1559,14 +1599,19 @@ previews the `INSERT`, and a second `Enter` sends it:
 
 ```text
 2 rows are deleted, each on its own: some may land where others are refused
-refused if a field its IF names has changed; a row changed in any other since it was shown is deleted
+refused if any field of its row has changed since it was shown
 
-DELETE FROM Film WHERE id = 1 IF title = 'Heat'
+DELETE FROM Film WHERE id = 1 IF title = 'Heat' AND overview = 'overview 1' AND score = 7 AND tagline = null
 
-DELETE FROM Film WHERE id = 2 IF title = 'Ronin'
+DELETE FROM Film WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND score = 7 AND tagline = null
 ```
 
-- **A delete is held to the row that was shown** as an update is, by an `IF` of each filter field the answer has.
+- **A delete is held to the whole row that was shown**, by an `IF` of ~~each filter field~~ every field the answer has that is not of
+  the key, since 2026-12-25. A row changed in any of them since is refused `RowMismatch` and stays, so **no change is deleted
+  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it.
+  A key or filter field that cannot be read still refuses the row.
+- **A cluster takes these from wire 32**, as it does an edit. One below it refuses the delete by that number and the row stays:
+  activate the wire, or type a `DELETE` that names filter fields alone.
 - **A deleted row stays where it was, struck through**, until the next query. It cannot be edited, its staged edits go with
   it, and it can be copied, which is how it is put back.
 - **One that is not deleted turns red**, with the reason on the line under the rows while the cursor is on it.
@@ -1649,7 +1694,7 @@ key, so it will tell you which fields can be paged.
 | --- | --- |
 | `Expected SELECT <projection> FROM <table>` | The query does not begin `SELECT <projection> FROM <identifier>`. The word it stopped at is underlined: a misspelt keyword, or the comma of a list of columns |
 | `A WHERE clause is required, and it must constrain a partition key` | No `WHERE` clause at all |
-| `Expected an operator after field 'x'` | Something other than `=`, `IN`, `<`, `<=`, `>`, or `>=` was used — `!=`, `LIKE`, and `BETWEEN` all land here |
+| `Expected an operator after field 'x'` | Something other than `=`, `IN`, `IS NULL`, `IS NOT NULL`, `<`, `<=`, `>`, or `>=` was used — `!=`, `LIKE`, and `BETWEEN` all land here |
 | `'x' is constrained twice by AND` | One field was given two values with `AND`; the message names the `IN` list to write instead |
 | `'x' is given two lower bounds by AND` | One field was bounded twice at the same end; write the tighter of the two |
 | `'x' is constrained by both a value and a range` | A field was both matched and bounded, which are two different questions |
@@ -1823,7 +1868,7 @@ alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026
 
 ### The grid
 
-An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a limited `LIST`'s, are cells under a
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's, a `SHOW`'s or a limited `LIST`'s, are cells under a
 cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
 answer with no rows in it, is still scrolled by its lines.
 
@@ -1846,7 +1891,7 @@ answer with no rows in it, is still scrolled by its lines.
 - **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
   value is still held, ~~and nothing shows it yet~~ and [a key shows the row whole](#a-row-shown-whole) since 2026-12-23.
 - **A row knows its key**: the values of its partition and sort fields, or an object's path. A
-  projection that leaves one out has no key, and neither has an aggregate.
+  projection that leaves one out has no key, and neither has an aggregate or a [`SHOW`](#a-tables-largest-and-busiest-partitions).
 - **An edit is drawn over its cell**, yellow while it is staged and red once refused, and the line under the rows counts them
   beside the rows ([Editing a cell](#editing-a-cell)). The values the rows arrived as are kept under them.
 - **A row that was deleted is struck through**, and one whose delete was refused is red ([Inserting and deleting
@@ -2071,6 +2116,11 @@ it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs:
   have the row, so it is `?` until the scan ends.
 - **Values are compared as they arrived**, by the names of their columns. An edit staged is no difference until it is sent and read again. A column only one of
   them has is named under the rows.
+- **`}` goes to the next difference and `{` to the one before** (plain `F7` and `Shift-F7`), since 2026-12-25
+  ([`Grid::go_to_difference`](code:shoalctl/src/components/tab/grid.rs::Grid::go_to_difference)): a line a press, marked `+` or `≠` in either pane, and never
+  a `?`. The cursor stays in its column if that value differs, and else goes to the first that does. **A row only the other pane has is gone to as the empty
+  line it is here**, which is said under the rows, and the other pane's cursor is on the row. A move up or down from there is to the row over or under it.
+  Past the last one the cursor stays, that is said, and both scans are asked for their next page.
 - **Two results with no key in common are not compared**, and it is said why: rows of two tables, or a projection without its whole key. `T` goes line by line
   with those.
 - **A move near the end asks both scans for their next page**, and a page's arrival asks for none, as [ever](#paging-a-scan).
@@ -2081,7 +2131,7 @@ Matching 10,000 rows with 10,000, which each page of a scan compared does again,
 
 ### Watching a query
 
-`WATCH 5s <SELECT, SCAN or LIST>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
+`WATCH 5s <SELECT, SCAN, LIST or SHOW>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
 ([`Watch`](code:shoalctl/src/components/tab/watching.rs::Watch)). It is shoalctl's own statement and never reaches a node. The interval is written as a
 deadline is, `500ms`, `5s` or `2m`, is 2s if left out, and is 100ms at least. **`W` (plain `Space W`) watches the query the rows shown answer, every 2s**, and
 stops a watch:
@@ -2171,6 +2221,7 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 ```
 
 - **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
+  `f c` on a partition key writes a `SELECT`, whose total is one answer and is drawn once.
 - **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
   `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
 - **The line below is [a scan's](#paging-a-scan)**~~, with how long pages have been read for as well~~, whose time every scan has since 2026-12-24. Its rows are those counted, so with a
@@ -2210,10 +2261,42 @@ distinct counts. The figures measure nothing.
 - **The cursor stays on its row's number**, not on its group: a group may move up as its count grows.
 - **The rows of no value are a group too**, drawn `NULL` as a null is. A text that reads `NULL` is drawn as text.
 - **`Ctrl-c` keeps the groups drawn last**, said to be partial, and so does a page that is refused.
+- **By several fields** ([F194](../features/group-by-several-fields.md)) a row has a column for each, in the order the statement names
+  them, and a group is told from another by them all, in [results side by side](#results-side-by-side) and a watch.
 - **`COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`** with no `GROUP BY` draw one row, as a total does. An estimate is
   drawn `~1234`.
-- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. No key writes a
-  `GROUP BY` yet ([todos](../appendix/todos.md#a-shoalctl-key-that-groups-by-a-column)).
+- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. ~~No key writes a
+  `GROUP BY` yet.~~ [`f h`](#from-a-value-to-a-query) writes one.
+
+### A table's largest and busiest partitions
+
+Since 2026-12-25 two statements say which partitions make a node fuller or busier than the rest ([F193](../features/hot-partitions.md)):
+
+```text
+┌ Query ───────────────────────────────────────────────────────┐
+│SHOW BUSIEST PARTITIONS OF MovieRelease OVER 5s LIMIT 3       │
+└──────────────────────────────────────────────────────────────┘
+┌Results───────────────────────────────────────────────────────┐
+│# │ year │ month │  id │ queries │ reads │ writes │ per_second│
+│1 │ 2007 │     6 │  77 │     462 │   356 │    106 │       92.4│
+│2 │ 2000 │    11 │  70 │       4 │     4 │      0 │        0.8│
+│3 │ 2003 │     2 │ 193 │       4 │     4 │      0 │        0.8│
+│3 rows, its LIMIT was reached                                 │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- **`SHOW LARGEST PARTITIONS OF <table>`** ranks them by the bytes of one copy. No row is read but those that name the partitions shown.
+- **`SHOW BUSIEST PARTITIONS OF <table> OVER 10s`** counts the queries that name each from when it is run, so it answers once that time is up. Nothing
+  from before is known, and scans are not counted.
+- 20 are shown unless a `LIMIT` says otherwise, 1,000 at most.
+- **`f p` opens the partition under the cursor** as [its `SELECT`](#from-a-value-to-a-query). The rows are sorted, copied and exported as any others are, and
+  written by [a script](#running-a-script). They are no rows of the table, so none can be edited or deleted here.
+- **What is missing is said under the rows**, and on stderr by a script: a member or a shard that did not answer, tablets there was no time for, how many more
+  queries a partition may have had, and the partitions whose key is `NULL` as they hold no row, by their identities.
+- A pass over the partitions has 60 seconds, or the session's [deadline](#how-a-session-reads).
+- **It asks every member**, so a session pinned to one by `SET NODE` is refused. It needs `scan` on the table, and a cluster at wire 35.
+- [Watched](#watching-a-query), its rows are matched whole, since their figures are no key: one whose figures moved is a new row.
+- `Ctrl-c` stops waiting. The nodes go on until the time is up, and count for four at once at most.
 
 ### A selected column's summary
 
@@ -2328,7 +2411,8 @@ Since 2026-12-23 `H` (`Space h`) draws how often each value of the cursor's colu
 - **It is of the rows loaded, and says so** as [a summary](#a-selected-columns-summary) does: every row held, or those of a selection of
   more than the cell under the cursor. An edit counts once it is applied, and a deleted row no longer does.
 - **A whole table's is that of its groups.** `f h` runs `SCAN COUNT(*) FROM t GROUP BY f` and draws it so, and `H` draws any
-  [count by group](#a-count-by-group), whichever column the cursor is in. Each group weighs what its `COUNT(*)` says, and a statement
+  [count by group](#a-count-by-group), whichever column the cursor is in. A count by several fields is drawn by the one the
+  cursor is in, its rows summed over the others, or by the first from a figure's column. Each group weighs what its `COUNT(*)` says, and a statement
   without one is asked to name it. While it runs the smallest groups past 1,000 are counted together as not drawn yet.
 - **A frame costs nothing for it** while the rows, the selection and the column are as they were
   ([`Grid::histogram`](code:shoalctl/src/components/tab/grid.rs::Grid::histogram)). Folding a column of 10,000 rows took
@@ -2414,7 +2498,11 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | --- | --- | --- |
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
 | `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
+| `f f` | an empty cell of any optional field | `SCAN Credit WHERE character IS NULL` |
+| `f c` | an empty cell of any optional field | `SCAN COUNT(*) FROM Credit WHERE character IS NULL` |
+| `f c` | the partition key | `SELECT COUNT(*) FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f h` | any field that [can be grouped by](../features/grouped-aggregates.md) | `SCAN COUNT(*) FROM Credit GROUP BY job` |
+| `f h` | several columns selected | `SCAN COUNT(*) FROM Credit GROUP BY title, job` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
 | `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
@@ -2425,9 +2513,15 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
   edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
   [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
   [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
+- **An empty cell asks for no value** ([F196](../features/null-tests.md)), `IS NULL`, and its field need be no filter. `NOT` typed into the statement asks for the rows
+  with one.
+- **`f c` on a partition field counts its partition** ([F195](../features/partition-totals.md)), every field of its key named as `f p` names them, on the
+  shard that holds it. It does so where the field is a filter too.
 - **`f h` names no value**, so it is asked of a field whatever its role and whatever the cell holds. Its tab opens with
   [the histogram](#a-columns-histogram) up beside the groups, over the whole table: a `WHERE` of the statement the row came from
   is not carried over. A list, a map or an enum of the schema's own is refused by name.
+- **`f h` over a selection of several columns groups by them all**, left to right, up to six. A selection of whole rows picks no column, so
+  it groups by the cursor's.
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
 - **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
@@ -2759,9 +2853,9 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
+~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2803,7 +2897,7 @@ rows.
   edited in place~~ and a cell is [edited in place](#editing-a-cell) since 2026-12-23, as rows are [inserted from a form and
   deleted from the grid](#inserting-and-deleting-rows).
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
-  name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
+  name a partition key; `SCAN <table> [WHERE <filter fields and null tests>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. ~~An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)).~~ An aggregate's `SCAN` draws [its total as it runs](#an-aggregates-running-total) since
@@ -2820,8 +2914,9 @@ rows.
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
 - ~~[Panes](#results-side-by-side) are not kept once the UI is closed~~ [Panes](#results-side-by-side) are kept with [their session](#resuming-a-session)
-  since 2026-12-24, and no key goes to the next difference. The cursor's own keys go over the rows of the
-  pane they are in, so a run of rows only the other has is gone past by a page, the wheel, or from the other pane. Two stacked panes of unequal height
+  since 2026-12-24~~, and no key goes to the next difference~~, and [a key goes to the next difference](#results-side-by-side) since 2026-12-25. The
+  cursor's own keys go over the rows of the pane they are in, so a run of rows only the other has is gone past by a page, the wheel, those keys, or from the
+  other pane. A page that comes in while the cursor is on an empty line puts it back on the row over that. Two stacked panes of unequal height
   may be some lines apart, so that the cursor's line is on the screen in both.
 - [A session](#resuming-a-session) keeps no rows, no staged edit and nothing a `SET` changed. Its tabs are not resumed one at a time. What exiting
   prints names `shoalctl`, also from a program that has the UI as a command of its own.

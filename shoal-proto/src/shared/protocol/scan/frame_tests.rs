@@ -1123,7 +1123,7 @@ fn a_frames_spec_is_a_slice_of_its_body() {
 /// of its spec
 fn grouped_page() -> ScanPage {
     let ask = GroupAsk {
-        by: Some(3),
+        by: vec![3],
         columns: vec![
             GroupColumn { op: GroupOp::Counted, field: 5 },
             GroupColumn { op: GroupOp::Distinct, field: 6 },
@@ -1160,7 +1160,7 @@ fn a_grouped_page_and_answer_are_pinned_by_their_bytes() {
     let read = read_page(&frame).unwrap();
     assert_eq!(read, asked);
     assert_eq!(read.refusal(), None);
-    assert_eq!(read.group_ask().unwrap().unwrap().by, Some(3));
+    assert_eq!(read.group_ask().unwrap().unwrap().by, [3]);
     assert!(asked.body_bound() > 0);
 
     // its answer: groups in a body, and no value in its frame

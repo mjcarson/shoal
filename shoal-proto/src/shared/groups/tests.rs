@@ -40,21 +40,24 @@ const FIELDS: [GroupFieldInfo; 3] = [
     GroupFieldInfo {
         name: "name",
         kind: Some(GroupKind::Text),
+        optional: true,
     },
     GroupFieldInfo {
         name: "units",
         kind: Some(GroupKind::Int(0, u32::MAX as i128)),
+        optional: true,
     },
     GroupFieldInfo {
         name: "value",
         kind: Some(GroupKind::Text),
+        optional: false,
     },
 ];
 
 /// Groups by name, a sum of units, and each kind of column
 fn ask() -> (GroupAsk, Vec<AggregateTerm>) {
     let ask = GroupAsk {
-        by: Some(0),
+        by: vec![0],
         columns: vec![
             GroupColumn { op: GroupOp::Counted, field: 1 },
             GroupColumn { op: GroupOp::Distinct, field: 2 },
@@ -189,7 +192,7 @@ fn an_ask_is_pinned_by_its_bytes() {
     assert_eq!(raw.len() % 16, 0);
     assert_eq!(&raw[..28], &[1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 2, 0]);
     assert_eq!(GroupAsk::read(&raw), Ok(ask.clone()));
-    let ungrouped = GroupAsk { by: None, columns: Vec::new() };
+    let ungrouped = GroupAsk { by: Vec::new(), columns: Vec::new() };
     assert_eq!(GroupAsk::read(&ungrouped.encode()), Ok(ungrouped));
     // cut short, and every byte that could name something this build does not read
     assert!(GroupAsk::read(&raw[..GROUP_ASK_BYTES - 1]).is_err());
@@ -220,24 +223,162 @@ fn an_ask_of_a_field_that_is_no_key_is_refused_by_name() {
     // a field that is no key can still be counted
     ask.columns = vec![GroupColumn { op: GroupOp::Counted, field: 2 }];
     assert!(ask.refusal(&fields).is_none());
-    ask.by = Some(9);
+    ask.by = vec![0, 9];
     assert!(ask.refusal(&fields).is_some_and(|why| why.contains("position 9")));
 }
 
 /// What a page counts its groups as holding is never past what its rows can add, which its walks are sized by
 #[test]
 fn a_row_adds_no_more_than_it_is_allowed() {
-    let (ask, terms) = ask();
-    let mut groups = Groups::empty(&ask, &terms);
-    for n in 0..20_000u32 {
-        let row = Row { name: Some("a"), units: Some(n), value: format!("{n}") };
-        let before = groups.bytes();
-        groups.add_row(&row).expect("the row folds");
-        let grew = groups.bytes() - before;
-        // its strings at most twice: once as a key and once as a distinct value
-        let strings = 2 * (1 + row.value.len() as u64);
-        assert!(grew <= ask.most_a_row(terms.len()) + strings, "row {n} added {grew}");
+    // by one field, and by every one of them together
+    for by in [vec![0], vec![0, 1, 2]] {
+        let (mut ask, terms) = ask();
+        ask.by = by;
+        let mut groups = Groups::empty(&ask, &terms);
+        for n in 0..20_000u32 {
+            let row = Row { name: Some("a"), units: Some(n), value: format!("{n}") };
+            let before = groups.bytes();
+            groups.add_row(&row).expect("the row folds");
+            let grew = groups.bytes() - before;
+            // its strings at most twice: once as a key and once as a distinct value
+            let strings = 2 * (1 + row.value.len() as u64);
+            assert!(grew <= ask.most_a_row(terms.len()) + strings, "row {n} added {grew}");
+        }
     }
+}
+
+/// Rows grouped by name and by units together, a string counted distinct too
+///
+/// # Arguments
+///
+/// * `rows` - The rows
+fn paired(rows: &[Row]) -> Groups {
+    let (mut ask, terms) = ask();
+    ask.by = vec![0, 1];
+    let mut groups = Groups::empty(&ask, &terms);
+    for row in rows {
+        groups.add_row(row).expect("the row folds");
+    }
+    groups
+}
+
+/// A group of two fields is each pair of values met, a missing value of either one of its own, and is found by an
+/// owned key of the same values
+#[test]
+fn a_group_of_two_fields_is_a_pair_of_values() {
+    let named = |name, units| Row { name, units, value: String::new() };
+    let rows = [
+        named(Some("a"), Some(1)),
+        named(Some("a"), Some(2)),
+        named(None, Some(1)),
+        named(Some("a"), None),
+        named(None, None),
+        named(Some("a"), Some(1)),
+    ];
+    let groups = paired(&rows);
+    assert_eq!((groups.len(), groups.rows()), (5, 6));
+    let pair = |name: Option<&str>, units: Option<i128>| {
+        let name = name.map_or(GroupKey::Null, |name| GroupKey::Text(name.to_owned()));
+        GroupKey::Several(vec![name, units.map_or(GroupKey::Null, GroupKey::Int)])
+    };
+    assert_eq!(groups.get(&pair(Some("a"), Some(1))).map(|group| group.rows), Some(2));
+    assert_eq!(groups.get(&pair(None, None)).map(|group| group.rows), Some(1));
+    assert!(groups.get(&pair(None, Some(2))).is_none());
+    // in the first field's order and then the second's, once their sizes are alike
+    let names: Vec<String> = groups.largest(None).iter().map(|(key, _)| key.to_string()).collect();
+    assert_eq!(names, ["a, 1", "NULL, NULL", "NULL, 1", "a, NULL", "a, 2"]);
+    // and a key of several is never no value, but gives each of its own
+    assert!(!pair(None, None).is_null());
+    assert_eq!(pair(None, Some(2)).fields(), [GroupKey::Null, GroupKey::Int(2)]);
+    assert_eq!(GroupKey::Int(2).fields(), [GroupKey::Int(2)]);
+}
+
+/// A page's groups of two fields come back the same, folded or not, and a key that is no pair of its fields' values
+/// is refused
+#[test]
+fn a_pair_that_could_not_be_is_refused() {
+    let (_, terms) = ask();
+    let groups = paired(&rows(0, 30));
+    let entries = || -> Vec<GroupEntry> { groups.clone().into_entries().collect() };
+    let read = |entries| Groups::from_answer(30, groups.ask(), &terms, entries, &FIELDS, kind_of);
+    let back = read(entries()).expect("the page's own groups");
+    assert!(groups.iter().all(|(key, group)| back.get(key) == Some(group)));
+    let text = || GroupKey::Text("a".to_owned());
+    for key in [
+        GroupKey::Null,
+        text(),
+        GroupKey::Several(vec![text()]),
+        GroupKey::Several(vec![text(), GroupKey::Int(1), GroupKey::Int(1)]),
+        GroupKey::Several(vec![GroupKey::Int(1), text()]),
+        GroupKey::Several(vec![text(), GroupKey::Several(vec![GroupKey::Int(1)])]),
+    ] {
+        let mut entries = entries();
+        entries[0].key = key.clone();
+        assert!(read(entries).is_err(), "{key:?} was taken");
+    }
+    // nor is a pair the key of a page by one field, or by none
+    for by in [vec![0], Vec::new()] {
+        let (mut ask, terms) = ask();
+        ask.by = by;
+        assert!(Groups::from_answer(30, &ask, &terms, entries(), &FIELDS, kind_of).is_err());
+    }
+}
+
+/// An ask by several fields reads back as it was written, its bytes pinned, and one that cannot be right is refused
+#[test]
+fn an_ask_by_several_fields_is_pinned_by_its_bytes() {
+    let ask = GroupAsk { by: vec![3, 0x102], columns: vec![GroupColumn { op: GroupOp::Counted, field: 1 }] };
+    let raw = ask.encode();
+    assert_eq!(&raw[..20], &[2, 1, 1, 2, 3, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]);
+    assert_eq!(GroupAsk::read(&raw), Ok(ask));
+    // as many as there is room for, and one more is refused as it is read
+    let most = GroupAsk { by: (0..6).collect(), columns: Vec::new() };
+    assert_eq!(GroupAsk::read(&most.encode()), Ok(most));
+    assert!(GroupAsk::read(&GroupAsk { by: (0..7).collect(), columns: Vec::new() }.encode()).is_err());
+    // the first version of two fields, none grouped by, a count of one, of more than there are and of seven, and a
+    // field twice
+    for (at, value) in [(0, 1), (1, 0), (3, 0), (3, 1), (3, 3), (3, 7), (8, 1), (15, 1)] {
+        let mut bad = raw;
+        bad[at] = value;
+        let read = GroupAsk::read(&bad);
+        if (at, value) == (3, 3) || at == 8 {
+            // a third field at position 0 is one, and a byte past the count is not
+            assert_eq!(read.is_ok(), at == 3, "byte {at} as {value}");
+        } else {
+            assert!(read.is_err(), "byte {at} as {value} was taken");
+        }
+    }
+    let mut twice = raw;
+    twice[6..8].copy_from_slice(&[3, 0]);
+    assert!(GroupAsk::read(&twice).is_err());
+}
+
+/// A field to group by is asked once however often it is named, and more than a page has room for is refused
+#[test]
+fn a_typed_ask_groups_by_each_field_once() {
+    /// Seven fields to group by, by position
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Field(u16);
+    impl GroupFields for Field {
+        /// The position it holds
+        fn position(self) -> u16 {
+            self.0
+        }
+        /// No name
+        fn name(self) -> &'static str {
+            ""
+        }
+        /// No field has a name
+        fn from_name(_name: &str) -> Option<Self> {
+            None
+        }
+    }
+    let asked = Grouped::<crate::shared::aggregates::NoAggregates, Field>::new();
+    let two = asked.clone().by(Field(4)).by(Field(2)).by(Field(4));
+    assert_eq!(two.ask().by, [4, 2]);
+    assert!(two.check().is_ok());
+    let seven = (0..7).fold(asked, |asked, at| asked.by(Field(at)));
+    assert!(seven.check().is_err());
 }
 
 /// A sketch's estimate is within four of its standard errors at sizes kept by name, near the change, and dense,

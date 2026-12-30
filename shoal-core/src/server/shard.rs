@@ -13,11 +13,13 @@ pub mod meter;
 pub mod migrate;
 mod objects;
 mod outbox;
+pub mod partitions;
 mod placement;
 pub use placement::{LedStripes, ReclaimTarget, RecoveryWork, ScrubGroup};
 mod reads;
 pub mod repair;
 pub mod restore;
+pub mod running;
 mod snapshots;
 pub mod scan;
 pub mod walk;
@@ -104,7 +106,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION, TOTALS_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -2279,11 +2281,13 @@ async fn write_replies<S: ShoalDatabase>(
                 continue;
             }
             // an answer of an arrival its client cancelled is never written; one atomic load
-            // while nothing is cancelled (F75)
+            // while nothing is cancelled (F75). one someone else stopped is written, since its client
+            // still waits and has to be told (F192)
             if matches!(
                 reply.kind,
                 ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan { .. }
             ) && cancels.covers(client, reply.id, reply.attempt)
+                && !cancels.was_stopped(client, reply.id)
             {
                 let size = reply.size();
                 abandon(&reply, size, false, client, meter);
@@ -3907,6 +3911,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// one bundle - the same key the tables use for their own partial results. Every one
     /// expires at its bundle's deadline ([F41](../../../docs/src/features/read-consistency.md)).
     gathering: gather::Gathers<D::TableNames, <D::ClientType as QuerySupport>::ResponseKinds>,
+    /// What this shard counts or sizes for those who asked after its partitions, nothing unless somebody did
+    /// ([F193](../../../docs/src/features/hot-partitions.md))
+    partitions: partitions::PartitionsAsked<D::TableNames>,
     /// The attempt the next bundle this shard coordinates is minted with
     ///
     /// Per shard rather than per node: a bundle's attempt only has to be unique among the
@@ -4347,6 +4354,7 @@ where
             grants_compiled: Rc::new(Cell::new(0)),
             uncommitted,
             gathering: gather::Gathers::default(),
+            partitions: partitions::PartitionsAsked::default(),
             next_attempt: 1,
             read_stats: crate::server::replication::ReadStats::default(),
             hops: crate::shared::protocol::stats::HopCounters::default(),
@@ -4636,6 +4644,20 @@ where
             crate::shared::protocol::admin::AdminKind::ResolveStripe { .. }
         ) {
             self.admin_resolve(tx, id, principal, &request);
+            return;
+        }
+        // and what is running by the shards themselves, a standalone node's too (F192)
+        if matches!(
+            request.kind,
+            crate::shared::protocol::admin::AdminKind::Running
+                | crate::shared::protocol::admin::AdminKind::Stop { .. }
+        ) {
+            self.admin_running(tx, id, principal, &request);
+            return;
+        }
+        // and a table's largest and busiest partitions, by the shards that hold them (F193)
+        if let crate::shared::protocol::admin::AdminKind::Partitions(ask) = request.kind {
+            self.admin_partitions(tx, client, id, ask);
             return;
         }
         let Some(control) = self.control.clone() else {
@@ -5646,6 +5668,24 @@ where
                 refused_reads.push((table, index, end, query_span, stamps, error));
                 continue;
             }
+            // a total is refused by name until the cluster has activated the wire version every member reads
+            // one at: a build before it ends the connection of a forward it cannot read
+            // ([F195](../../../docs/src/features/partition-totals.md))
+            let action = <<D::ClientType as QuerySupport>::QueryKinds as ArchivedShardRouting>::archived_action(kind);
+            let activated = self.map.get().activated_wire;
+            if action == ResponseActionNames::Total && self.local.is_some() && activated < TOTALS_WIRE_VERSION {
+                let error = crate::shared::responses::ResponseError::new(
+                    ErrorCode::WireVersion,
+                    format!(
+                        "a partition's totals need wire version {TOTALS_WIRE_VERSION} activated, and this cluster has \
+                         activated {activated}"
+                    ),
+                );
+                refused_reads.push((table, index, end, query_span, stamps, error));
+                // nothing of it is sent
+                found.clear();
+                continue;
+            }
             // a query answered by one shard alone is replied to directly, so only a
             // query we actually split needs its shares collected back here
             let gather = if found.len() > 1 {
@@ -5660,6 +5700,7 @@ where
                     end,
                     attempt,
                     deadline,
+                    began: base,
                     limit: <<D::ClientType as QuerySupport>::QueryKinds as ArchivedShardRouting>::archived_limit(kind),
                     // remember the order this query named its partitions in, since the
                     // narrowed queries only carry each shards own share of them
@@ -6953,6 +6994,11 @@ where
         // this is the per query half of what `decoded` used to hold whole, and unlike
         // `decoded` it is paid on the shard that reads the row rather than on the coordinator
         meta.stamps.mark_query_decoded();
+        // count it for whoever asked which partitions are busiest, here alone: a query parked or held for a
+        // barrier runs again past this ([F193](../../../docs/src/features/hot-partitions.md))
+        if self.partitions.is_counting() {
+            self.count_partitions(&query);
+        }
         // execute it now that it is a query rather than bytes
         self.execute_query(meta, query, span, gathered_meta).await
     }
@@ -8947,6 +8993,8 @@ where
                     self.walks.forget_served(client);
                     // and the cancels it sent, which can stop nothing more (F75)
                     self.comms.cancels().forget_client(client);
+                    // and its scans, listed no longer than their pages take to stop (F192)
+                    self.comms.running().forget_client(client);
                 }
                 // a client cancelled a bundle, or a peer cancelled shares it forwarded here
                 ServerMsg::Cancel {
@@ -9005,6 +9053,10 @@ where
                     self.handle_scan_frame(client, span, *page, arrived).await;
                 }
                 ServerMsg::ScanServed(served) => self.handle_scan_served(&served),
+                // the shard an admin request reached asks what this one's split reads are, or stops one (F192)
+                ServerMsg::Running(call) => self.handle_running(*call).await?,
+                // or for a table's largest or busiest partitions, as does this shard's own work for one (F193)
+                ServerMsg::Partitions(call) => self.handle_partitions(*call)?,
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

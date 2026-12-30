@@ -6,7 +6,7 @@
 use shoal::client::{ShqlFix, ShqlParseError};
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::queries::parser::{self, ParsedWrite};
-use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan};
+use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan, ShqlShow, ShqlTotal};
 use shoal::traits::QuerySupport;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,8 +27,13 @@ pub enum Statement<S: QuerySupport> {
     Ordered(ShqlOrdered),
     /// A `SCAN`, of rows or an aggregate ([F146](../../../../docs/src/features/shql-scan.md))
     Scan(ShqlScan),
-    /// A `SELECT`
+    /// A `SHOW` of a table's largest or busiest partitions ([F193](../../../../docs/src/features/hot-partitions.md))
+    Show(ShqlShow),
+    /// A `SELECT` of rows
     Get(S::QueryKinds),
+    /// A `SELECT` of aggregates, answered with a total of the rows it would find
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    Total(ShqlTotal<S::QueryKinds>),
     /// A `SOURCE` of a file of statements, which is shoalctl's own and no node's
     Source(PathBuf),
     /// An `IMPORT` of a file's rows, which is shoalctl's own too
@@ -234,6 +239,9 @@ impl<S: QuerySupport> Statement<S> {
         if parser::is_list(query) {
             return ShqlList::parse::<S>(query).map(Statement::List);
         }
+        if parser::is_show(query) {
+            return ShqlShow::parse::<S>(query).map(Statement::Show);
+        }
         if parser::is_ordered_scan(query) {
             return S::parse_ordered(query).map(Statement::Ordered);
         }
@@ -248,6 +256,9 @@ impl<S: QuerySupport> Statement<S> {
         }
         if let Some(set) = Set::parse(query) {
             return set.map(Statement::Set);
+        }
+        if parser::is_total(query) {
+            return S::parse_total(query).map(Statement::Total);
         }
         S::parse(query).map(Statement::Get)
     }
@@ -278,9 +289,12 @@ impl<S: QuerySupport> Statement<S> {
         let parsed = Self::parse(of).map_err(|error| within(ShqlParseError { fix: error.fix.filter(taken), ..error }, before, query))?;
         match parsed {
             Statement::Get(bound) | Statement::Write(_, bound) => Ok(Statement::Explain { statement: named.to_owned(), query: bound }),
+            // it is sent where the rows it is of are read
+            Statement::Total(total) => Ok(Statement::Explain { statement: named.to_owned(), query: total.query }),
             Statement::Scan(_) | Statement::List(_) | Statement::Ordered(_) => {
                 refused("EXPLAIN takes a SELECT or a write: a scan reads tablets of every member, which its rows' route pane lists")
             }
+            Statement::Show(_) => refused("EXPLAIN takes a SELECT or a write: a SHOW is asked of every member"),
             _ => refused("EXPLAIN takes a SELECT or a write, and this is sent to no node"),
         }
     }
@@ -311,7 +325,7 @@ impl<S: QuerySupport> Statement<S> {
         };
         let named = of.trim().trim_end_matches(';').trim_end();
         if named.is_empty() {
-            let why = "WATCH takes a SELECT, a SCAN or a LIST, such as WATCH 5s SCAN COUNT(*) FROM Movie";
+            let why = "WATCH takes a SELECT, a SCAN, a LIST or a SHOW, such as WATCH 5s SCAN COUNT(*) FROM Movie";
             return refused(why.to_owned(), query.trim());
         }
         let of = of.trim_start();
@@ -319,11 +333,13 @@ impl<S: QuerySupport> Statement<S> {
         let parsed = Self::parse(of).map_err(|error| within(error, before, query))?;
         let endless = match parsed {
             // a select is answered whole, and an aggregate reads to its end for one total
-            Statement::Get(_) => false,
+            Statement::Get(_) | Statement::Total(_) => false,
+            // it is never of more than its limit, named or not
+            Statement::Show(_) => false,
             Statement::Scan(scan) => scan.limit.is_none() && scan.aggregate.is_none(),
             Statement::List(list) => list.limit.is_none(),
             Statement::Ordered(ordered) => ordered.limit.is_none(),
-            _ => return refused("WATCH takes a SELECT, a SCAN or a LIST: nothing else reads rows, and nothing else is run again".to_owned(), named),
+            _ => return refused("WATCH takes a SELECT, a SCAN, a LIST or a SHOW: nothing else reads rows, and nothing else is run again".to_owned(), named),
         };
         // the limit goes in the statement itself, so whatever runs it later reads what was watched
         let statement = if endless { format!("{named} LIMIT {WATCH_ROWS}") } else { named.to_owned() };

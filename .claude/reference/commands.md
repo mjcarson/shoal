@@ -2314,6 +2314,42 @@ cargo test -p shoal-core --lib a_grouped_walk_is_sized_by_what_its_rows_could_ad
 cargo test -p shoal --test scan_groups
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 grouped_aggregate_refused_below_wire_33
 cargo test -p shoalctl --test scan_pages --test grid -- group
+# a group by several fields (F194): the pair's fold and the ask's second version; each pair's rows; wire 36's gate; shoalctl's keys
+cargo test -p shoal-proto --lib -- groups
+cargo test -p shoal --test scan_groups a_count_by_two_fields_is_each_pairs_rows
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 group_by_several_refused_below_wire_36
+cargo test -p shoalctl --test drill several_columns_are_counted_by_together
+# a partition's totals (F195): the terms and the answer; each total held to a fold of its get's rows; wire 37's gate; shoalctl's f c
+cargo test -p shoal-proto --lib -- totals
+cargo test -p shoal --test partition_totals
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 partition_totals_refused_below_wire_37
+cargo test -p shoalctl --test drill a_partition_is_counted
+cargo test -p tmdb-dataset --test shoalctl_partitions --test shoalctl_scripts --test shoalctl_exports
+# a scan's null tests (F196): the trailer's bytes, the statement and its completion; rows, counts, sums and groups held to the test's
+# own arithmetic; an older build's check refusing one; wire 38's gate; shoalctl's f f and f c on an empty cell
+cargo test -p shoal-proto --lib -- nulls null_test
+cargo test -p shoal --test scan_nulls
+cargo test -p shoal-client-check --test client_half a_scans_null_tests_are_refused_by_a_build_that_knows_none
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 null_tests_refused_below_wire_38
+cargo test -p shoalctl --test drill an_empty_cell_is_tested_for_no_value
+cargo test -p shoalctl --test completion_statements a_scan_offers_null_tests_of_optional_fields
+# what a cluster is running, listed and stopped (F192): the board of scans and the bundle a stop takes in shoal-core; a standalone
+# node's scans and split reads stopped from another client; a scan of three members stopped on all, and wire 34's gate; shoalctl's
+# tab over a stub node, and one shoalctl's scan stopped from another's. a dropped client's scan connection closes (Resolved #565)
+cargo test -p shoal-core --lib -- server::running a_stop_is_told_from_a_cancel a_bundle_is_taken_whole_and_once
+cargo test -p shoal --test running
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 from_another_client its_wire_version_is_activated
+cargo test -p shoalctl --test running
+cargo test -p tmdb-dataset --test shoalctl_running
+cargo test -p shoal --test scans a_dropped_client_closes_its_scans_connections
+# a table's largest and busiest partitions (F193): the sketch and the folds; a standalone node's, in memory, archived and restarted;
+# three members' put together, and wire 35's gate; the statement in shoalctl's menu, and its rows over a real node
+cargo test -p shoal-core --lib -- server::partitions server::shard::partitions
+cargo test -p shoal-client --lib partitions
+cargo test -p shoal --test partitions
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 clusters_partitions_are_put_together tables_partitions_are_said
+cargo test -p shoalctl --test completion_statements a_show_offers
+cargo test -p tmdb-dataset --test shoalctl_partitions
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
 # until it is written (Resolved #430)

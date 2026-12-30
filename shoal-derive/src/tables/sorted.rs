@@ -179,6 +179,11 @@ fn single_sort_select(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenStre
                     )
                 ))
             }
+            // whether a sort field has a value is a scan's to ask, and is refused before a query is bound (F196)
+            ::shoal::shared::queries::parser::WhereConstraint::Null { .. } => {
+                ::shoal::shared::queries::NullTests::refuse(::core::slice::from_ref(sort_condition), query)
+                    .map(|()| ::shoal::shared::queries::SortSelect::All)
+            }
         }
     }
 }

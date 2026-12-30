@@ -55,6 +55,40 @@ fn when_taken(insert: &ParsedInsert) -> String {
     }
 }
 
+/// Say what becomes of a row that has changed since it was shown and is about to be deleted
+///
+/// # Arguments
+///
+/// * `writes` - The deletes, each of one row of the same table
+fn when_changed<S: QuerySupport>(writes: &[ParsedWrite]) -> String {
+    let deletes = || {
+        writes.iter().filter_map(|write| match write {
+            ParsedWrite::Delete(delete) => Some(delete),
+            ParsedWrite::Insert(_) | ParsedWrite::Update(_) => None,
+        })
+    };
+    let columns = deletes().next().and_then(|delete| S::table_columns(&delete.table.name)).unwrap_or_default();
+    // each field that some delete neither names its row by nor is held to
+    let unheld: Vec<&str> = columns
+        .iter()
+        .map(|info| info.name)
+        .filter(|name| deletes().any(|delete| delete.key.iter().chain(&delete.condition).all(|field| field.name != *name)))
+        .collect();
+    // whether any is held to something
+    let held = deletes().any(|delete| !delete.condition.is_empty());
+    match (unheld.is_empty(), held) {
+        (true, true) => "refused if any field of its row has changed since it was shown".to_owned(),
+        (true, false) => "a row of this table is its key alone, so there is nothing else to hold its delete to".to_owned(),
+        (false, true) => format!(
+            "a change to {} since is lost, as it is not shown or could not be read; refused if a field its IF names has changed",
+            unheld.join(" and ")
+        ),
+        (false, false) => {
+            format!("a change to {} since is lost, as it is not shown or could not be read", unheld.join(" and "))
+        }
+    }
+}
+
 /// The content area component
 ///
 /// Displays content based on the currently selected tab.
@@ -142,6 +176,11 @@ impl TabContent {
                 stats.draw(frame, area, self.border, theme);
                 return;
             }
+            // nor one of what the cluster is running (F192)
+            if let Some(operations) = &mut tab.operations {
+                operations.draw(frame, area, self.border, theme);
+                return;
+            }
             // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
             if let Some(write) = &tab.preview {
                 self.render_preview(frame, area, write, theme);
@@ -154,7 +193,7 @@ impl TabContent {
             }
             // and the writes of its rows
             if let Some(writes) = &tab.rows_preview {
-                tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll, theme);
+                tab.preview_scroll = self.render_writes::<S>(frame, area, writes, tab.preview_scroll, theme);
                 return;
             }
             // a row being filled in is over the rows it will take the place of
@@ -228,7 +267,14 @@ impl TabContent {
     /// * `writes` - The writes, one a row and all of one kind
     /// * `scroll` - How far down to scroll them, held to their last line
     /// * `theme` - What it is drawn in
-    fn render_writes(&self, frame: &mut Frame, area: Rect, writes: &[ParsedWrite], scroll: usize, theme: &Theme) -> usize {
+    fn render_writes<S: QuerySupport>(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        writes: &[ParsedWrite],
+        scroll: usize,
+        theme: &Theme,
+    ) -> usize {
         let done = match writes.first() {
             Some(ParsedWrite::Insert(_)) => "inserted",
             Some(ParsedWrite::Delete(_)) => "deleted",
@@ -250,19 +296,9 @@ impl TabContent {
                 }
             }
         }
-        // whether each delete is held to anything, and what it is never held to
-        let held = writes.iter().all(|write| match write {
-            ParsedWrite::Insert(_) | ParsedWrite::Update(_) => true,
-            ParsedWrite::Delete(delete) => !delete.condition.is_empty(),
-        });
-        let said = match (writes.first(), held) {
-            (Some(ParsedWrite::Insert(insert)), _) => when_taken(insert),
-            (Some(ParsedWrite::Delete(_)), true) => {
-                "refused if a field its IF names has changed; a row changed in any other since it was shown is deleted".to_owned()
-            }
-            (Some(ParsedWrite::Delete(_)), false) => {
-                "no filter field is shown to hold a row to, so one changed since it was shown is deleted".to_owned()
-            }
+        let said = match writes.first() {
+            Some(ParsedWrite::Insert(insert)) => when_taken(insert),
+            Some(ParsedWrite::Delete(_)) => when_changed::<S>(writes),
             _ if unheld.is_empty() => {
                 "refused if a field its IF names has changed; any other field is left as it is".to_owned()
             }

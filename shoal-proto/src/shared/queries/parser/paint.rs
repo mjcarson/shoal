@@ -8,16 +8,18 @@
 
 use std::ops::Range;
 
-use super::complete::{is_keyword, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, Token, Walk};
+use super::complete::{
+    is_keyword, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, Token, Walk,
+};
 use super::hint::{schema_hint, SchemaHint};
 use super::{AggregateFunction, ColumnInfo, ColumnRole};
 use crate::shared::traits::QuerySupport;
 
 /// Every word of SHQL that is no name
-pub const KEYWORDS: [&str; 37] = [
+pub const KEYWORDS: [&str; 44] = [
     "SELECT", "FROM", "WHERE", "AND", "OR", "IN", "LIMIT", "SCAN", "UNDER", "TO", "ROWS", "GROUP", "BY", "COUNT", "SUM", "MIN", "MAX",
     "AVG", "APPROX_COUNT_DISTINCT", "DISTINCT", "INSERT", "INTO", "VALUES", "IF", "NOT", "EXISTS", "UPDATE", "SET", "DELETE", "LIST",
-    "TRUE", "FALSE", "NULL", "AT", "CRITICAL", "STANDARD", "BULK",
+    "SHOW", "LARGEST", "BUSIEST", "PARTITIONS", "OF", "OVER", "IS", "TRUE", "FALSE", "NULL", "AT", "CRITICAL", "STANDARD", "BULK",
 ];
 
 /// What a part of a statement is
@@ -60,6 +62,10 @@ enum Place {
     Function,
     /// Where a keyword or a literal is
     Word,
+    /// Where only a keyword is, though its word may be a literal's elsewhere
+    Keyword,
+    /// Where the unit of a time is, right after its number
+    Unit,
     /// Past a mistake or the end, where the grammar says nothing
     Lost,
 }
@@ -85,10 +91,16 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
             Place::Word
         }
         Expecting::Scan(Scan::Argument { .. }) => Place::Field,
-        // a scan's first name is an aggregate's if a paren follows it, and its table's if not
-        Expecting::Scan(Scan::Source) if next == Some(&Token::OpenParen) => Place::Function,
+        // a statement's first name is an aggregate's if a paren follows it, and a table's or a projection's if not
+        Expecting::Star | Expecting::Scan(Scan::Source) if next == Some(&Token::OpenParen) => Place::Function,
         Expecting::Scan(Scan::Aggregate) => Place::Function,
-        Expecting::Star | Expecting::Table | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket) => Place::Name,
+        Expecting::Star
+        | Expecting::Table
+        | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket)
+        | Expecting::Show(ExpectingShow::Table) => Place::Name,
+        // the NULL of a null test is no value
+        Expecting::Scan(Scan::Null | Scan::NotNull) => Place::Keyword,
+        Expecting::Show(ExpectingShow::WindowUnit) => Place::Unit,
         Expecting::Nothing => Place::Lost,
         _ => Place::Word,
     }
@@ -164,13 +176,17 @@ fn paint_word(place: Place, word: &str, next: Option<&Token>, typing: bool, fiel
             _ => Paint::Name,
         },
         Place::Name => Paint::Name,
+        // a time is one value, though its number and its unit are two tokens
+        Place::Unit => Paint::Value,
+        Place::Keyword if is_known(word) => Paint::Keyword,
+        Place::Keyword => Paint::Name,
         Place::Function if AggregateFunction::from_name(word).is_some() => Paint::Keyword,
         Place::Function => Paint::Name,
         Place::Word | Place::Lost => {
             // past a mistake, a word with an operator after it is a field even if it is spelled as a keyword is
             let compared = match next {
                 Some(Token::Equals | Token::RangeOperator) => true,
-                Some(Token::Ident(next)) => is_keyword(next, "IN"),
+                Some(Token::Ident(next)) => is_keyword(next, "IN") || is_keyword(next, "IS"),
                 _ => false,
             };
             match field {

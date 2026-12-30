@@ -246,7 +246,7 @@ fn page_line(page: &PageLine, node: &str, width: usize, theme: &Theme) -> Line<'
 ///
 /// * `line` - The line
 /// * `width` - The width, of one column at least
-fn folded(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(super) fn folded(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     if line.width() <= width {
         return vec![line.clone()];
     }

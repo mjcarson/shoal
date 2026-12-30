@@ -793,7 +793,7 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
         .await;
         // whatever happened, this id is done; its channel pair goes back to the queue unless the
         // attempt stalled, whose answer may still arrive on it and must reach no later operation
-        client.channel_map.pin().remove(&id);
+        super::forget_slot(&client.channel_map, &id);
         if !gave_up {
             let _ = client.channel_queue_tx.send((tx, rx)).await;
         }

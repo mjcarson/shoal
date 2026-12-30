@@ -48,7 +48,8 @@ binds to `if_matches`, so it works on a cluster at wire 7. Any other binds to `i
 
 **shoalctl.** An edited cell's `UPDATE` is held to the value the cell was shown holding, beside its row's filter fields.
 The second of two people to edit one cell is refused `RowMismatch`, and their edit stays staged. On a cluster below wire
-32 the edit is refused by that number and stays staged too.
+32 the edit is refused by that number and stays staged too. A `DELETE` of a row [from the grid](../operations/shoalctl.md#inserting-and-deleting-rows)
+is held to every field shown that is not of its key, since 2026-12-25.
 
 ## Design choices
 
@@ -80,9 +81,10 @@ The second of two people to edit one cell is refused `RowMismatch`, and their ed
 - **A `NaN` never equals itself**, so a write held to one is always refused.
 - **An `Update` changes no field it is not given**, so a change somebody made to another field is neither refused nor
   written over. Name the field to hold it too.
-- **shoalctl's deletes are held to filter fields alone.** A row changed in any other field since it was shown is deleted,
-  which its preview says.
-- **shoalctl holds nothing to a value it cannot read back**, such as a struct's. The preview names the field.
+- ~~**shoalctl's deletes are held to filter fields alone.** A row changed in any other field since it was shown is deleted,
+  which its preview says.~~ They are held to every field shown since 2026-12-25.
+- **shoalctl holds nothing to a value it cannot read back**, such as a struct's, nor a delete to a field its answer does not
+  show. The preview names the field.
 
 ## Invariants to uphold
 
@@ -112,6 +114,9 @@ A `Holds` costs the read of the fields it names.
 | `the_second_edit_of_one_cell_is_refused` (`examples/tmdb_dataset/tests/shoalctl_edits.rs`) | The last of two edits of a cell writes over the first unseen. With the edit's hold taken out it answers `updated 1 row` |
 | `an_edit_below_wire_28_is_refused_and_kept` (same) | An edit below the wire is lost, or sent held to less |
 | `a_value_that_cannot_be_read_is_named_as_written_over` (`shoalctl/tests/edits.rs`) | The preview promises a hold the update does not have |
+| `a_delete_of_a_row_changed_since_is_refused` (`examples/tmdb_dataset/tests/shoalctl_edits.rs`) | A row another client changed since it was shown is deleted from the grid. Before the fix it answered `deleted 1 row` |
+| `a_selection_of_rows_is_a_delete_a_row` (`shoalctl/tests/rows.rs`) | A delete from the grid is held to less than what is shown |
+| `a_delete_names_the_fields_it_is_not_held_to` (same) | The preview promises a hold the delete does not have |
 
 ## Related
 

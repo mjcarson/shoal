@@ -14,7 +14,8 @@
 //! condition  := comparison { ws "OR" ws1 comparison }
 //! comparison := identifier ws ( "=" ws value
 //!                             | "IN" ws "(" ws value { ws "," ws value } ws ")"
-//!                             | range_op ws value )
+//!                             | range_op ws value
+//!                             | "IS" ws1 [ "NOT" ws1 ] "NULL" )
 //! range_op   := ">=" | "<=" | ">" | "<"
 //! limit      := "LIMIT" ws1 digits
 //! value      := string | float | integer | boolean | null
@@ -26,6 +27,10 @@
 //! null       := "null"
 //! identifier := xid_start { xid_continue }
 //! ```
+//!
+//! `IS NULL` and `IS NOT NULL` ask whether a row has a value for a field, whichever it is. Only a `SCAN` and its
+//! aggregates take one, of any optional field
+//! ([F196](../../../../docs/src/features/null-tests.md)), and binding refuses a `SELECT`'s by name.
 //!
 //! Keywords and the `true`/`false`/`null` literals are case-insensitive. Identifiers are not —
 //! the name after `FROM` is matched against the table's Rust struct name.
@@ -174,7 +179,7 @@
 //!   of one range. Two values for one field are a union, not an intersection, so that has to be
 //!   written with `IN` to say what it means.
 //! - No `ORDER BY` or `JOIN`, and no aggregates in a `SELECT`: a [`ParsedScan`] takes them, with a
-//!   `GROUP BY` of one field.
+//!   `GROUP BY` of up to six fields.
 //! - A write names one row: [`ParsedWrite`]'s `UPDATE` and `DELETE` take a whole key and no other
 //!   condition, and an `INSERT` takes one row.
 //! - A `WHERE` clause is mandatory, and it must constrain a partition key.
@@ -190,6 +195,7 @@ use winnow::token::{take_till, take_while};
 
 use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::levels::LatencyLevel;
+use crate::shared::groups::MAX_GROUP_FIELDS;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
@@ -198,13 +204,15 @@ mod fix;
 mod hint;
 #[cfg(feature = "shql-complete")]
 mod paint;
+mod show;
 mod write;
 
 #[cfg(test)]
 mod tests;
 
-pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
+pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, OrderClause};
 pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
+pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
     check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,
@@ -265,6 +273,12 @@ pub enum WhereConstraint {
     Values(Vec<WhereValue>),
     /// A range of values, from `<`, `<=`, `>`, or `>=`
     Range(WhereRange),
+    /// Whether the field has a value at all, from `IS NULL` or `IS NOT NULL`
+    /// ([F196](../../../../docs/src/features/null-tests.md))
+    Null {
+        /// Whether it was written with a `NOT`, so that the field has to have a value
+        negated: bool,
+    },
 }
 
 /// A field constrained by a where clause, and what it is constrained to
@@ -301,6 +315,8 @@ impl WhereClause {
             WhereConstraint::Range(range) => {
                 Either::Bounds(range.lower.iter().chain(range.upper.iter()))
             }
+            // a null test names no literal
+            WhereConstraint::Null { .. } => Either::Values([].iter()),
         }
     }
 
@@ -309,7 +325,7 @@ impl WhereClause {
         // only a set of values has a set of values to hand back
         match &self.constraint {
             WhereConstraint::Values(values) => Some(values),
-            WhereConstraint::Range(_) => None,
+            WhereConstraint::Range(_) | WhereConstraint::Null { .. } => None,
         }
     }
 
@@ -318,19 +334,29 @@ impl WhereClause {
         // only a range has bounds to hand back
         match &self.constraint {
             WhereConstraint::Range(range) => Some(range),
-            WhereConstraint::Values(_) => None,
+            WhereConstraint::Values(_) | WhereConstraint::Null { .. } => None,
         }
+    }
+
+    /// Whether this clause asks if its field has a value, rather than what the value is
+    #[must_use]
+    pub fn is_null_test(&self) -> bool {
+        matches!(self.constraint, WhereConstraint::Null { .. })
     }
 
     /// The first value this clause named
     ///
-    /// A comparison cannot parse without a value, so every clause holds at least one and this
-    /// never panics. It is for the callers that only ever expect one value.
+    /// It is for the callers that only ever expect one value. A comparison cannot parse without one, so every
+    /// clause but a null test holds at least one.
+    ///
+    /// # Panics
+    ///
+    /// For a null test, which names no value.
     pub fn first(&self) -> &Value {
         &self
             .values()
             .next()
-            .expect("a where clause always names a value")
+            .expect("a where clause that is no null test names a value")
             .value
     }
 }
@@ -1293,6 +1319,62 @@ fn starts_with_in(input: &str) -> bool {
     }
 }
 
+/// The word some input begins with, which is empty where it begins with none
+///
+/// # Arguments
+///
+/// * `input` - The remaining input
+fn leading_word(input: &str) -> &str {
+    let end = input.find(|letter: char| !is_ident_continue(letter)).unwrap_or(input.len());
+    &input[..end]
+}
+
+/// Parse an `IS NULL` or an `IS NOT NULL`, if that is what follows a field
+/// ([F196](../../../../docs/src/features/null-tests.md))
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+/// * `original` - The original complete query string (used to calculate positions)
+/// * `field` - The field it is asked of, named in any error
+///
+/// # Returns
+///
+/// The test, or none where no `IS` follows the field, which consumes nothing
+///
+/// # Errors
+///
+/// An `IS` with anything but `NULL` or `NOT NULL` after it.
+fn null_test(input: &mut &str, original: &str, field: &str) -> Result<Option<WhereConstraint>, ShqlParseError> {
+    // take the next word if it is this keyword, in any case
+    let take = |input: &mut &str, keyword: &str| {
+        let found = leading_word(input).eq_ignore_ascii_case(keyword);
+        if found {
+            *input = input[keyword.len()..].trim_start();
+        }
+        found
+    };
+    if !take(input, "IS") {
+        return Ok(None);
+    }
+    let negated = take(input, "NOT");
+    // the last word leaves what follows it, since a connective needs the whitespace before it
+    if !leading_word(input).eq_ignore_ascii_case("NULL") {
+        return Err(ShqlParseError::at_position(
+            format!(
+                "Expected NULL{} after '{field} IS{}'. A field is tested for a value with IS NULL or IS NOT NULL, and \
+                 compared with one by =",
+                if negated { "" } else { " or NOT NULL" },
+                if negated { " NOT" } else { "" },
+            ),
+            original.len() - input.len(),
+            original,
+        ));
+    }
+    *input = &input["NULL".len()..];
+    Ok(Some(WhereConstraint::Null { negated }))
+}
+
 /// Parse a single literal and record the span it occupied
 ///
 /// # Arguments
@@ -1485,7 +1567,8 @@ fn range_operator(input: &mut &str) -> Option<RangeOp> {
 /// Three spellings produce a set of values - `<field> = <value>`, `<field> IN (<values>)`, and
 /// the `OR` of two comparisons the caller folds together - since a field allowed to take
 /// several values is the same query however it was written. A fourth,
-/// `<field> <operator> <value>`, bounds one end of a range instead.
+/// `<field> <operator> <value>`, bounds one end of a range instead, and a fifth, `<field> IS [NOT] NULL`, names no
+/// value.
 ///
 /// # Arguments
 ///
@@ -1519,14 +1602,17 @@ fn comparison<'a>(input: &mut &'a str, original: &'a str) -> Result<WhereClause,
         // this operator bounds one end of a range rather than naming a value
         let _ = ws.parse_next(input);
         WhereConstraint::Range(operator.into_range(where_value(input, original, &field)?))
+    } else if let Some(test) = null_test(input, original, &field)? {
+        // whether the field has a value, whichever it is
+        test
     } else {
         // the only operator left that we support is equality
         let equals: winnow::Result<&str> = "=".parse_next(input);
         equals.map_err(|_| {
             ShqlParseError::at_position(
                 format!(
-                    "Expected an operator after field '{}'. SHQL supports =, IN, and the range \
-                     operators <, <=, >, and >= on a sort key",
+                    "Expected an operator after field '{}'. SHQL supports =, IN, IS NULL, IS NOT NULL \
+                     and the range operators <, <=, >, and >= on a sort key",
                     field
                 ),
                 original.len() - input.len(),
@@ -1700,6 +1786,10 @@ fn merge_field_clauses(
                 )
                 .with_fix(Some(fix)));
             }
+            // whether a field has a value is asked once, and is said already by a value it has to have
+            (WhereConstraint::Null { .. }, _) | (_, WhereConstraint::Null { .. }) => {
+                return Err(null_test_joined(&field, "AND", field_start, field_end, original));
+            }
             // a value and a range are two different questions about one field
             _ => {
                 return Err(ShqlParseError::new(
@@ -1716,6 +1806,27 @@ fn merge_field_clauses(
         }
     }
     Ok(merged)
+}
+
+/// Build the error for a null test joined to another condition on the same field
+///
+/// # Arguments
+///
+/// * `field` - The name of the field
+/// * `joined` - The keyword that joined the two
+/// * `field_start` - The start position of the second one's field name in the original query string
+/// * `field_end` - The end position of that field name in the original query string
+/// * `original` - The original complete query string (used to render the error)
+fn null_test_joined(field: &str, joined: &str, field_start: usize, field_end: usize, original: &str) -> ShqlParseError {
+    ShqlParseError::new(
+        format!(
+            "'{field}' is tested for a value and constrained again by {joined}. IS NULL and IS NOT NULL are each a \
+             field's only condition: a field held to a value has one"
+        ),
+        field_start,
+        field_end,
+        original,
+    )
 }
 
 /// Fold one end of a range into the range a field already had
@@ -1861,6 +1972,10 @@ fn where_conditions<'a>(
                         original,
                     ));
                 }
+                // and a null test is its field's only condition
+                if previous.is_null_test() || next.is_null_test() {
+                    return Err(null_test_joined(&next.field, "OR", next.field_start, next.field_end, original));
+                }
                 // OR chooses between values, and two ranges are a union with no access path
                 let (WhereConstraint::Values(kept), WhereConstraint::Values(added)) =
                     (&mut previous.constraint, next.constraint)
@@ -1934,6 +2049,9 @@ pub struct ParsedSelect {
     pub table_span: Span,
     /// The projection this query asked for, or None if it wrote a star
     pub projection: Option<ParsedProjection>,
+    /// The aggregates it asks of its partitions, in the order written, or none for one of rows
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    pub aggregates: Vec<ParsedAggregate>,
     /// The uncategorized conditions in this query
     pub conditions: Vec<WhereClause>,
     /// Where the whole `WHERE` clause was written, for the error the binder raises when it names no partition key
@@ -1947,6 +2065,9 @@ impl ParsedSelect {
     ///
     /// Parses a full SHQL SELECT query including the SELECT clause, optional WHERE clause,
     /// optional LIMIT clause, and optional semicolon terminator.
+    ///
+    /// `SELECT <aggregate>, ... FROM <table> WHERE ...` asks for the totals of the rows its keys and filters keep
+    /// instead of the rows ([F195](../../../../docs/src/features/partition-totals.md)), and takes no `LIMIT`.
     ///
     /// # Arguments
     ///
@@ -1966,8 +2087,18 @@ impl ParsedSelect {
         // the clause is parsed as a whole, so the offset of what it named is worked out from
         // what it consumed rather than being handed back by it
         let select_start = query.len() - parsable.len();
-        // parse the SELECT <projection> FROM <table> clause
-        let (projected, table_name) = select_from.parse_next(&mut parsable).map_err(|e| {
+        // a paren after the first name is an aggregate's, which a projection's name never has
+        let mut aggregates = Vec::new();
+        let clause = if is_total(query) {
+            parsable = &parsable["SELECT".len()..];
+            // the aggregates, through their FROM, and then the table they are of
+            aggregates = aggregate_list(&mut parsable, query)?;
+            let _ = ws.parse_next(&mut parsable);
+            identifier.parse_next(&mut parsable).map(|table| (None, table))
+        } else {
+            select_from.parse_next(&mut parsable)
+        };
+        let (projected, table_name) = clause.map_err(|e| {
             // what is left begins with the word the clause could not take, so that word alone is blamed
             let start = query.len() - parsable.len();
             ShqlParseError::new(
@@ -2010,6 +2141,18 @@ impl ParsedSelect {
         // parse any whitespace after the WHERE clause
         ws.parse_next(&mut parsable)
             .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
+        // a total is one answer of every row its conditions keep, so neither clause that would cut or split it is taken
+        if !aggregates.is_empty() {
+            for (keyword, why) in [
+                ("LIMIT", "A SELECT of aggregates takes no LIMIT: it answers one total of every row it keeps"),
+                ("GROUP", "A SELECT of aggregates takes no GROUP BY: only a SCAN's are grouped"),
+            ] {
+                if starts_with_keyword(parsable, keyword) {
+                    let start = query.len() - parsable.len();
+                    return Err(ShqlParseError::new(why, start, start + keyword.len(), query));
+                }
+            }
+        }
         // parse a LIMIT clause if one is present, reporting a malformed one rather than letting
         // it fall through and get reported as trailing input
         let limit = if starts_with_keyword(parsable, "LIMIT") {
@@ -2046,6 +2189,7 @@ impl ParsedSelect {
             table_name,
             table_span,
             projection,
+            aggregates,
             conditions,
             where_span: (where_start, where_end),
             limit,
@@ -2067,7 +2211,8 @@ impl ParsedSelect {
 /// `COUNT(<field>, ..)` counts the rows with a value for each field, `COUNT(DISTINCT <field>)` a field's
 /// distinct values and `APPROX_COUNT_DISTINCT(<field>)` an estimate of them, and `GROUP BY <field>` after the
 /// `WHERE` answers every aggregate for each value of a field
-/// ([F191](../../../../docs/src/features/grouped-aggregates.md)).
+/// ([F191](../../../../docs/src/features/grouped-aggregates.md)), or for each values met together of several
+/// ([F194](../../../../docs/src/features/group-by-several-fields.md)).
 #[derive(Debug, Clone)]
 pub struct ParsedScan {
     /// The name of the table this scan reads
@@ -2080,8 +2225,8 @@ pub struct ParsedScan {
     pub limit: Option<usize>,
     /// The aggregates it asks, in the order written, or none for a scan of rows
     pub aggregates: Vec<ParsedAggregate>,
-    /// The field its aggregates are grouped by, none for one total
-    pub group_by: Option<ParsedGroupBy>,
+    /// The fields its aggregates are grouped by together, each once and in the order written, none for one total
+    pub group_by: Vec<ParsedGroupBy>,
     /// For `SCAN <table> UNDER ..`, a declared order's placement value and bounds, none for a scan of the
     /// whole table ([F169](../../../../docs/src/features/shql-ordered-scan.md))
     pub ordered: Option<ParsedOrdered>,
@@ -2222,7 +2367,7 @@ fn ordered_clause<'a>(
     }
 }
 
-/// The field a SCAN statement's aggregates are grouped by ([F191](../../../../docs/src/features/grouped-aggregates.md))
+/// A field a SCAN statement's aggregates are grouped by ([F191](../../../../docs/src/features/grouped-aggregates.md))
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedGroupBy {
     /// The field, as written
@@ -2233,7 +2378,8 @@ pub struct ParsedGroupBy {
     pub end: usize,
 }
 
-/// Parse a SCAN statement's `GROUP BY <field>`, from its keyword on
+/// Parse a SCAN statement's `GROUP BY <field>[, ..]`, from its keyword on
+/// ([F194](../../../../docs/src/features/group-by-several-fields.md))
 ///
 /// # Arguments
 ///
@@ -2242,30 +2388,43 @@ pub struct ParsedGroupBy {
 ///
 /// # Errors
 ///
-/// No `BY`, no field, or a second one, each pointing at where it went wrong.
-fn group_by(input: &mut &str, query: &str) -> Result<ParsedGroupBy, ShqlParseError> {
+/// No `BY`, no field, one named twice, or more than a page groups by, each pointing at where it went wrong.
+fn group_by(input: &mut &str, query: &str) -> Result<Vec<ParsedGroupBy>, ShqlParseError> {
     *input = &input["GROUP".len()..];
     let _ = ws.parse_next(input);
     if !starts_with_keyword(input, "BY") {
         return Err(ShqlParseError::at_position("Expected GROUP BY <field>", query.len() - input.len(), query));
     }
     *input = &input["BY".len()..];
-    let _ = ws.parse_next(input);
-    let start = query.len() - input.len();
-    let field = identifier
-        .parse_next(input)
-        .map_err(|_| ShqlParseError::at_position("Expected GROUP BY <field>", start, query))?;
-    let end = query.len() - input.len();
-    // a second field is refused as what it is, rather than as trailing input
-    let _ = ws.parse_next(input);
-    if input.starts_with(',') {
-        return Err(ShqlParseError::at_position(
-            "GROUP BY takes one field: grouping by several together is not supported",
-            query.len() - input.len(),
-            query,
-        ));
+    let mut fields: Vec<ParsedGroupBy> = Vec::new();
+    loop {
+        let _ = ws.parse_next(input);
+        let start = query.len() - input.len();
+        let field = identifier
+            .parse_next(input)
+            .map_err(|_| ShqlParseError::at_position("Expected GROUP BY <field>", start, query))?;
+        let end = query.len() - input.len();
+        // a field twice would name every group by one value written twice
+        if fields.iter().any(|named| named.field == field) {
+            return Err(ShqlParseError::new(format!("GROUP BY names '{field}' twice"), start, end, query));
+        }
+        // and a page has room to name so many
+        if fields.len() == MAX_GROUP_FIELDS {
+            return Err(ShqlParseError::new(
+                format!("GROUP BY takes at most {MAX_GROUP_FIELDS} fields"),
+                start,
+                end,
+                query,
+            ));
+        }
+        fields.push(ParsedGroupBy { field, start, end });
+        // another field after a comma, or the end of the clause
+        let _ = ws.parse_next(input);
+        match input.strip_prefix(',') {
+            Some(rest) => *input = rest,
+            None => return Ok(fields),
+        }
     }
-    Ok(ParsedGroupBy { field, start, end })
 }
 
 /// What one aggregate of a SCAN statement computes
@@ -2361,7 +2520,7 @@ impl ParsedAggregate {
 /// rather than read without end
 const MAX_PARSED_AGGREGATES: usize = 64;
 
-/// Parse the aggregates a SCAN statement asks, up to and through its `FROM`
+/// Parse the aggregates a SCAN or a SELECT statement asks, up to and through its `FROM`
 ///
 /// # Arguments
 ///
@@ -2466,7 +2625,7 @@ fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>,
         }));
         if aggregates.len() > MAX_PARSED_AGGREGATES {
             return Err(ShqlParseError::at_position(
-                format!("A scan names at most {MAX_PARSED_AGGREGATES} aggregates"),
+                format!("A statement names at most {MAX_PARSED_AGGREGATES} aggregates"),
                 start,
                 query,
             ));
@@ -2565,6 +2724,23 @@ pub fn within(mut error: ShqlParseError, query: &str, rest: &str) -> ShqlParseEr
     error.end += offset;
     error.input = query.to_string();
     error
+}
+
+/// Whether a statement is a SELECT of aggregates, which is answered with a total and not with rows
+/// ([F195](../../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `query` - The statement
+#[must_use]
+pub fn is_total(query: &str) -> bool {
+    let query = query.trim_start();
+    if !starts_with_keyword(query, "SELECT") {
+        return false;
+    }
+    // a call where a projection's name would be
+    let mut rest = query["SELECT".len()..].trim_start();
+    identifier.parse_next(&mut rest).is_ok() && rest.trim_start().starts_with('(')
 }
 
 /// Whether a statement is a SCAN, by its first keyword
@@ -2692,7 +2868,7 @@ impl ParsedScan {
             Vec::new()
         };
         let _ = ws.parse_next(&mut parsable);
-        // the field its aggregates are grouped by, which a scan of rows has none to group (F191)
+        // the fields its aggregates are grouped by, which a scan of rows has none to group (F191)
         let group_by = if starts_with_keyword(parsable, "GROUP") {
             if aggregates.is_empty() {
                 return Err(ShqlParseError::at_position(
@@ -2701,9 +2877,9 @@ impl ParsedScan {
                     query,
                 ));
             }
-            Some(group_by(&mut parsable, query)?)
+            group_by(&mut parsable, query)?
         } else {
-            None
+            Vec::new()
         };
         let _ = ws.parse_next(&mut parsable);
         // parse a LIMIT clause if one is present, reporting a malformed one rather than letting

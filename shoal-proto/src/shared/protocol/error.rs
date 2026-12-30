@@ -124,6 +124,13 @@ pub enum ErrorCode {
     /// cancelled arrivals produce on that connection; a client reads it as an acknowledgement
     /// and never hands it to a caller ([F75](../../../../docs/src/features/client-cancel.md)).
     Cancelled = 33,
+    /// Someone other than its client stopped this scan or read, by name
+    ///
+    /// Never [`ErrorCode::Cancelled`], which a client reads under a page's or a bundle's id as the
+    /// acknowledgement of a cancel of its own and drops: a client told that would wait on. A scan
+    /// stopped so is answered this for every later page, a resumed one's too, for a while
+    /// ([F192](../../../../docs/src/features/running-operations.md)).
+    Stopped = 34,
     /// The connection this query was sent on ended before it was answered
     ConnectionLost = 40,
     /// The server is draining this connection - reserved for `GoAway`
@@ -279,6 +286,7 @@ impl ErrorCode {
             31 => ErrorCode::Timeout,
             32 => ErrorCode::OutcomeUnknown,
             33 => ErrorCode::Cancelled,
+            34 => ErrorCode::Stopped,
             40 => ErrorCode::ConnectionLost,
             41 => ErrorCode::GoingAway,
             50 => ErrorCode::Unavailable,
@@ -328,6 +336,7 @@ impl ErrorCode {
             ErrorCode::Timeout => "Timeout",
             ErrorCode::OutcomeUnknown => "OutcomeUnknown",
             ErrorCode::Cancelled => "Cancelled",
+            ErrorCode::Stopped => "Stopped",
             ErrorCode::ConnectionLost => "ConnectionLost",
             ErrorCode::GoingAway => "GoingAway",
             ErrorCode::Unavailable => "Unavailable",

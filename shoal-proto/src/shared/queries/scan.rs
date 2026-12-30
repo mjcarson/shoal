@@ -37,9 +37,10 @@ use crate::shared::groups::{
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
 use crate::shared::queries::parser::{
-    aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedScan,
+    aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedGroupBy,
 };
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
+use crate::shared::queries::NullTests;
 use crate::shared::responses::ArchivedGetRows;
 use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
 
@@ -135,6 +136,9 @@ pub struct TableScan<R: ShoalTableSupport, P: ShoalProjection<Row = R>> {
     pub limit: Option<u64>,
     /// Whether the scan asks to be answered in its table's partitions as they lie
     pub partitions: bool,
+    /// The fields each row it keeps has a value for, or has none for
+    /// ([F196](../../../../docs/src/features/null-tests.md))
+    pub nulls: NullTests,
     /// What its rows come back as
     row: PhantomData<fn() -> P>,
 }
@@ -146,6 +150,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> Clone for TableScan<R, P
             filters: self.filters.clone(),
             limit: self.limit,
             partitions: self.partitions,
+            nulls: self.nulls.clone(),
             row: PhantomData,
         }
     }
@@ -164,6 +169,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> std::fmt::Debug for Tabl
             .field("projection", &P::PROJECTION)
             .field("limit", &self.limit)
             .field("partitions", &self.partitions)
+            .field("nulls", &self.nulls)
             .finish()
     }
 }
@@ -176,6 +182,7 @@ impl<R: ShoalTableSupport + ShoalProjection<Row = R>> TableScan<R, R> {
             filters: None,
             limit: None,
             partitions: false,
+            nulls: NullTests::default(),
             row: PhantomData,
         }
     }
@@ -200,6 +207,34 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
         self
     }
 
+    /// Keep only the rows with no value for a field, tested where the rows are
+    /// ([F196](../../../../docs/src/features/null-tests.md))
+    ///
+    /// Any optional field may be tested, a filter field or not. Every test and the filter have to hold of a row. A
+    /// field that is not optional always has a value, so a scan that tests one is refused at its start by name.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    #[must_use]
+    pub fn is_null(mut self, field: R::Groups) -> Self {
+        self.nulls.add(field.position(), true);
+        self
+    }
+
+    /// Keep only the rows with a value for a field, whichever it is, tested where the rows are (F196)
+    ///
+    /// What [`TableScan::is_null`] says of a field holds here too.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    #[must_use]
+    pub fn is_not_null(mut self, field: R::Groups) -> Self {
+        self.nulls.add(field.position(), false);
+        self
+    }
+
     /// Stop once this many rows have been handed out
     ///
     /// # Arguments
@@ -220,6 +255,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
             filters: self.filters,
             limit: self.limit,
             partitions: self.partitions,
+            nulls: self.nulls,
             row: PhantomData,
         }
     }
@@ -246,13 +282,37 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
         R::name()
     }
 
-    /// What the scan asks of each row
+    /// What the scan asks of each row, but for its null tests, which [`TableScan::spec_bytes`] adds
     #[must_use]
     pub fn spec(&self) -> ScanSpec<R> {
         ScanSpec {
             filters: self.filters.clone(),
             projection: P::PROJECTION,
         }
+    }
+
+    /// Whether the scan keeps every row and every field: the only scan answered in partitions
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.nulls.is_empty() && self.spec().is_plain()
+    }
+
+    /// What the scan asks of each row as its pages carry it: its spec archived, then its null tests
+    ///
+    /// # Errors
+    ///
+    /// Why no node would answer it: a null test of a field that always has a value or of one tested twice, or a filter
+    /// that could not be archived.
+    pub fn spec_bytes(&self) -> Result<Vec<u8>, String>
+    where
+        ScanSpec<R>: RkyvSupport,
+    {
+        if let Some(why) = self.nulls.refusal(R::group_fields()) {
+            return Err(why);
+        }
+        let archive = RkyvSupport::serialize(&self.spec())
+            .map_err(|error| format!("a scan's filter could not be archived: {error}"))?;
+        Ok(self.nulls.follow(&archive))
     }
 }
 
@@ -270,7 +330,7 @@ pub struct ShqlScan {
     pub table_name: &'static str,
     /// The name of each column a row's values come under
     pub headers: Vec<&'static str>,
-    /// Its spec, archived: the table's `ScanSpec`
+    /// Its spec, archived: the table's `ScanSpec`, then its null tests if it has any (F196)
     pub spec: Vec<u8>,
     /// The most rows it hands out, none for every row
     pub limit: Option<u64>,
@@ -282,6 +342,20 @@ pub struct ShqlScan {
     pub aggregate: Option<ShqlAggregate>,
 }
 
+/// A `SELECT` of aggregates bound to its table: the query that asks for the total, and what reads it
+/// ([F195](../../../../docs/src/features/partition-totals.md))
+///
+/// `QuerySupport::parse_total` builds one from `SELECT <aggregates> FROM <table> WHERE <keys> [AND <filters>]`.
+#[derive(Debug, Clone)]
+pub struct ShqlTotal<Q> {
+    /// The query for the total
+    pub query: Q,
+    /// The table's name
+    pub table_name: &'static str,
+    /// What it asks, and what each column the statement named reads of the total
+    pub aggregate: ShqlAggregate,
+}
+
 /// What a column of an aggregate's total reads of it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateColumn {
@@ -291,8 +365,9 @@ pub enum AggregateColumn {
     Term(usize),
     /// `AVG(field)`: the sum at this index over the rows that had a value
     Average(usize),
-    /// The value a group is named by, a grouped statement's first column (F191)
-    Group,
+    /// The value of the field at this index among those grouped by, which name a group: a grouped statement's first
+    /// columns (F191, [F194](../../../../docs/src/features/group-by-several-fields.md))
+    Group(usize),
     /// `COUNT(field)`: the rows with a value, by the group column at this index
     Counted(usize),
     /// The rows with no value for the field the group column at this index counts
@@ -324,30 +399,71 @@ pub struct ShqlAggregate {
 }
 
 impl ShqlAggregate {
+    /// Bind the aggregates of a `SELECT`, which are answered as one total of the partitions it names
+    /// ([F195](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `aggregates` - The aggregates
+    /// * `query` - The statement's text, for pointing at what cannot be bound
+    ///
+    /// # Errors
+    ///
+    /// What [`bind`](Self::bind) refuses, and a count of a field or of its distinct values, which only a scan answers.
+    pub fn bind_total<R: ShoalTableSupport>(
+        aggregates: &[ParsedAggregate],
+        query: &str,
+    ) -> Result<Self, ShqlParseError> {
+        // what a group's columns count has no place in a total
+        let counted = aggregates.iter().find(|aggregate| {
+            matches!(
+                aggregate.function,
+                AggregateFunction::CountOf | AggregateFunction::CountDistinct | AggregateFunction::ApproxCountDistinct
+            )
+        });
+        if let Some(aggregate) = counted {
+            return Err(ShqlParseError::new(
+                format!(
+                    "{} is asked of a SCAN alone: a SELECT takes COUNT(*), SUM, MIN, MAX and AVG",
+                    aggregate.heading()
+                ),
+                aggregate.start,
+                aggregate.end,
+                query,
+            ));
+        }
+        Self::bind::<R>(aggregates, &[], query)
+    }
+
     /// Bind a statement's aggregates to a table's fields
     ///
     /// # Arguments
     ///
-    /// * `parsed` - The statement
+    /// * `aggregates` - The aggregates
+    /// * `group_by` - The fields they are grouped by, none for one total
     /// * `query` - The statement's text, for pointing at what cannot be bound
     ///
     /// # Errors
     ///
     /// A field the table does not aggregate, does not have or cannot group by, or more terms or columns than a
     /// page carries, each pointing at what named it.
-    pub fn bind<R: ShoalTableSupport>(parsed: &ParsedScan, query: &str) -> Result<Self, ShqlParseError> {
+    pub fn bind<R: ShoalTableSupport>(
+        aggregates: &[ParsedAggregate],
+        group_by: &[ParsedGroupBy],
+        query: &str,
+    ) -> Result<Self, ShqlParseError> {
         let mut terms: Vec<AggregateTerm> = Vec::new();
-        let mut columns = Vec::with_capacity(parsed.aggregates.len());
-        let mut headings = Vec::with_capacity(parsed.aggregates.len());
+        let mut columns = Vec::with_capacity(aggregates.len());
+        let mut headings = Vec::with_capacity(aggregates.len());
         let mut ask = GroupAsk::default();
-        // the group's own value first, headed by its field (F191)
-        if let Some(by) = &parsed.group_by {
+        // the group's own values first, each headed by its field (F191, F194)
+        for (index, by) in group_by.iter().enumerate() {
             let span = (by.start, by.end);
-            ask.by = Some(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
-            columns.push(AggregateColumn::Group);
+            ask.by.push(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
+            columns.push(AggregateColumn::Group(index));
             headings.push(by.field.clone());
         }
-        for aggregate in &parsed.aggregates {
+        for aggregate in aggregates {
             headings.push(aggregate.heading());
             // a count is the page's own rows, a count of a field a group's column (F191), and every other names a
             // field the table aggregates
@@ -402,7 +518,7 @@ impl ShqlAggregate {
                 None => {
                     if terms.len() == MAX_AGGREGATE_TERMS {
                         return Err(ShqlParseError::new(
-                            format!("A scan's aggregate asks at most {MAX_AGGREGATE_TERMS} sums, leasts and greatests"),
+                            format!("A statement asks at most {MAX_AGGREGATE_TERMS} sums, leasts and greatests"),
                             aggregate.start,
                             aggregate.end,
                             query,
@@ -547,7 +663,7 @@ impl ShqlAggregate {
         self.rows_keyed(total, most, GroupKey::to_string)
     }
 
-    /// A total by group as [`rows`](Self::rows) draws it, each group's value written by the caller
+    /// A total by group as [`rows`](Self::rows) draws it, each group's value of each field written by the caller
     ///
     /// A string reading `NULL` and the group of no value are drawn alike by [`rows`](Self::rows), which a caller
     /// that has to tell them apart writes itself.
@@ -556,7 +672,7 @@ impl ShqlAggregate {
     ///
     /// * `total` - The total
     /// * `most` - The most groups to draw, none for every one
-    /// * `written` - A group's value as its cell
+    /// * `written` - A group's value of one field as its cell
     #[must_use]
     pub fn rows_keyed(
         &self,
@@ -568,13 +684,14 @@ impl ShqlAggregate {
             self.columns
                 .iter()
                 .map(|column| match column {
-                    AggregateColumn::Group => written(key),
+                    // the key's value of this field, a cell of its own
+                    AggregateColumn::Group(index) => key.fields().get(*index).map_or_else(String::new, &written),
                     column => Self::cell(*column, group.rows, &group.values, Some(group)),
                 })
                 .collect()
         };
         // one total of no row is still a total
-        if total.is_empty() && total.ask().by.is_none() {
+        if total.is_empty() && total.ask().by.is_empty() {
             return vec![draw(&GroupKey::Null, &Group::empty(total.ask(), total.terms()))];
         }
         total.largest(most).into_iter().map(|(key, group)| draw(key, group)).collect()
@@ -610,8 +727,8 @@ impl ShqlAggregate {
                     .map_or_else(null, |sum| (sum.as_f64() / value.counted as f64).to_string()),
                 _ => null(),
             },
-            // a group's value is written from its key, and a total of no groups has none
-            AggregateColumn::Group => null(),
+            // a group's values are written from its key, and a total of no groups has none
+            AggregateColumn::Group(_) => null(),
             AggregateColumn::Counted(index) | AggregateColumn::Distinct(index) => {
                 counted(index).map_or_else(null, |count| count.to_string())
             }
