@@ -28,6 +28,7 @@ pub struct Moving {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Mark {
     /// For each volume, the label from which the position may lack its writes
+    #[serde(with = "crate::volume::pairs")]
     pub since: BTreeMap<VolumeIx, Label>,
     /// Whether every mark merged into this one was of a write-back position's restart, which a
     /// recovery of every position may lift ([W17](../../../docs/src/future-work/volumes/writer-lane.md#durability))
@@ -44,6 +45,7 @@ pub struct PgState {
     /// The move in flight, if any
     pub moving: Option<Moving>,
     /// The positions marked missed
+    #[serde(with = "crate::volume::pairs")]
     pub marks: BTreeMap<Pos, Mark>,
     /// Each position's mark version, moved by every mark that changes it; a rebuild's commit is
     /// conditioned on it ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position))
@@ -126,9 +128,13 @@ impl PgState {
 /// A tablet group of the stripe table: the placement groups it keeps, and every volume's bar
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GroupState {
+    /// How many changes the group has committed, so a reader keeps the newer of two states
+    pub version: u32,
     /// The placement groups it keeps
+    #[serde(with = "crate::volume::pairs")]
     pub pgs: BTreeMap<PgIx, PgState>,
     /// Each volume's bar: a lane command of a writer below it is refused
+    #[serde(with = "crate::volume::pairs")]
     pub bars: BTreeMap<VolumeIx, WriterNo>,
 }
 
@@ -256,6 +262,7 @@ impl TabletGroup {
             .collect();
         Self {
             history: vec![GroupState {
+                version: 0,
                 pgs,
                 bars: BTreeMap::new(),
             }],
@@ -429,6 +436,8 @@ impl TabletGroup {
         };
         // a change is committed as a new state; a refusal and an answer again change nothing
         if holds && changes {
+            // every change moves the version
+            next.version = latest.version + 1;
             self.history.push(next.clone());
             (true, next)
         } else {
