@@ -1,0 +1,547 @@
+//! The stripe table's tablet groups: placement groups' state, their marks, and every volume's bar
+//!
+//! A placement group's state is its tablet group's: its epoch, its positions, a move in flight
+//! ([F88](../../../docs/src/features/recovery-and-moves.md)), and for the lane the positions marked
+//! missed, each mark a group's and not a stripe's
+//! ([W17](../../../docs/src/future-work/volumes/writer-lane.md#a-position-that-does-not-answer)).
+//! Every tablet group of the stripe table also keeps a bar for each volume ever taken over by force,
+//! below which it commits no lane command
+//! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)). Like the
+//! volume row's, each group is an atomic object read strongly and not modelled again.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::volume::ids::{Epoch, Label, PgIx, Pos, SliceId, VolumeIx, WriterNo};
+
+/// A move of one position in flight: the old slice and the arrival both hold the position
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Moving {
+    /// The position that moves
+    pub pos: Pos,
+    /// The slice it moves to
+    pub to: SliceId,
+}
+
+/// A position marked missed
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Mark {
+    /// For each volume, the label from which the position may lack its writes
+    pub since: BTreeMap<VolumeIx, Label>,
+    /// Whether every mark merged into this one was of a write-back position's restart, which a
+    /// recovery of every position may lift ([W17](../../../docs/src/future-work/volumes/writer-lane.md#durability))
+    pub restarted: bool,
+}
+
+/// A placement group's state, as its tablet group holds it
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PgState {
+    /// The epoch, moved by every move's begin, switch and abort
+    pub epoch: Epoch,
+    /// The slice each position is on
+    pub positions: Vec<SliceId>,
+    /// The move in flight, if any
+    pub moving: Option<Moving>,
+    /// The positions marked missed
+    pub marks: BTreeMap<Pos, Mark>,
+    /// Each position's mark version, moved by every mark that changes it; a rebuild's commit is
+    /// conditioned on it ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position))
+    pub versions: Vec<u32>,
+}
+
+impl PgState {
+    /// A placement group on its first positions, at epoch zero, nothing marked
+    ///
+    /// # Arguments
+    ///
+    /// * `positions` - The slice of each position
+    pub fn new(positions: Vec<SliceId>) -> Self {
+        let width = positions.len();
+        Self {
+            epoch: Epoch(0),
+            positions,
+            moving: None,
+            marks: BTreeMap::new(),
+            versions: vec![0; width],
+        }
+    }
+
+    /// Every position, in order
+    pub fn pos_ids(&self) -> Vec<Pos> {
+        (0..self.positions.len()).map(|pos| Pos(pos as u8)).collect()
+    }
+
+    /// Whether a position is current: not marked missed
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - The position
+    pub fn current(&self, pos: Pos) -> bool {
+        !self.marks.contains_key(&pos)
+    }
+
+    /// The slices that hold a position: its slice, and its arrival while it moves
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - The position
+    pub fn slices(&self, pos: Pos) -> Vec<SliceId> {
+        let mut slices = vec![self.positions[usize::from(pos.0)]];
+        // a moving position is held by both its slices until the switch
+        if let Some(moving) = self.moving {
+            if moving.pos == pos {
+                slices.push(moving.to);
+            }
+        }
+        slices
+    }
+
+    /// Every slice a write to the group goes to
+    pub fn all_slices(&self) -> Vec<SliceId> {
+        self.pos_ids().into_iter().flat_map(|pos| self.slices(pos)).collect()
+    }
+
+    /// The position a slice holds in this group, as its slice or as an arrival
+    ///
+    /// # Arguments
+    ///
+    /// * `slice` - The slice
+    pub fn pos_of(&self, slice: SliceId) -> Option<Pos> {
+        self.pos_ids()
+            .into_iter()
+            .find(|pos| self.slices(*pos).contains(&slice))
+    }
+
+    /// Whether a slice is told marked by this state: it holds a marked position
+    ///
+    /// # Arguments
+    ///
+    /// * `slice` - The slice
+    pub fn marks_slice(&self, slice: SliceId) -> bool {
+        self.pos_of(slice).is_some_and(|pos| !self.current(pos))
+    }
+}
+
+/// A tablet group of the stripe table: the placement groups it keeps, and every volume's bar
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GroupState {
+    /// The placement groups it keeps
+    pub pgs: BTreeMap<PgIx, PgState>,
+    /// Each volume's bar: a lane command of a writer below it is refused
+    pub bars: BTreeMap<VolumeIx, WriterNo>,
+}
+
+impl GroupState {
+    /// A volume's bar, zero for a volume never barred
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    pub fn bar(&self, volume: VolumeIx) -> WriterNo {
+        self.bars.get(&volume).copied().unwrap_or_default()
+    }
+
+    /// A placement group's state
+    ///
+    /// # Arguments
+    ///
+    /// * `pg` - The placement group, which this tablet group must keep
+    pub fn pg(&self, pg: PgIx) -> &PgState {
+        &self.pgs[&pg]
+    }
+}
+
+/// What a tablet group of the stripe table is asked to commit
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupCommand {
+    /// Bar a volume below a writer number: a forced takeover's, in every group before anything else
+    Bar {
+        /// The volume
+        volume: VolumeIx,
+        /// The new writer's number; every writer below it is refused
+        below: WriterNo,
+    },
+    /// Mark a position missed, a lane command conditioned on the bar and the epoch
+    Mark {
+        /// The volume whose writer asks
+        volume: VolumeIx,
+        /// The writer number of the writer asking
+        writer: WriterNo,
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The label from which it may lack the volume's writes
+        since: Label,
+        /// The epoch the writer last read
+        epoch: Epoch,
+        /// Whether it is a write-back position's restart
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restarted: bool,
+    },
+    /// A rebuild commits a marked position current, conditioned on the mark's version and epoch
+    RebuildCommit {
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The mark version the rebuild read
+        version: u32,
+        /// The epoch the rebuild read
+        epoch: Epoch,
+    },
+    /// Every position restarted under write-back: lift the marks of those that are back
+    RecoverAll {
+        /// The placement group
+        pg: PgIx,
+        /// Each position recovered, with the mark version the recovery read
+        positions: Vec<(Pos, u32)>,
+        /// The epoch the recovery read
+        epoch: Epoch,
+    },
+    /// Begin a move of a position to another slice
+    MoveBegin {
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The arrival
+        to: SliceId,
+        /// The epoch the mover read
+        epoch: Epoch,
+    },
+    /// Switch a move: the arrival holds the position from here on
+    MoveSwitch {
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The arrival
+        to: SliceId,
+        /// The epoch the move began at
+        epoch: Epoch,
+    },
+    /// Abort a move: the old slice keeps the position
+    MoveAbort {
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The arrival
+        to: SliceId,
+        /// The epoch the move began at
+        epoch: Epoch,
+    },
+}
+
+/// A tablet group of the stripe table: every state it has committed, in order
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletGroup {
+    /// Each committed state, the first the pool as bootstrapped
+    pub history: Vec<GroupState>,
+}
+
+impl TabletGroup {
+    /// A group keeping some placement groups at their first positions
+    ///
+    /// # Arguments
+    ///
+    /// * `pgs` - Each placement group it keeps, with its first positions
+    pub fn new(pgs: Vec<(PgIx, Vec<SliceId>)>) -> Self {
+        let pgs = pgs
+            .into_iter()
+            .map(|(pg, positions)| (pg, PgState::new(positions)))
+            .collect();
+        Self {
+            history: vec![GroupState {
+                pgs,
+                bars: BTreeMap::new(),
+            }],
+        }
+    }
+
+    /// The latest committed state, which a strong read answers with
+    pub fn latest(&self) -> &GroupState {
+        self.history.last().expect("a group always has its first state")
+    }
+
+    /// Decide a command against the latest state, committing it if its condition holds
+    ///
+    /// A command whose effect the group already has is committed again without a change, so a
+    /// proposal delivered twice is answered alike both times.
+    ///
+    /// # Arguments
+    ///
+    /// * `cmd` - The command
+    pub fn propose(&mut self, cmd: &GroupCommand) -> (bool, GroupState) {
+        let latest = self.latest().clone();
+        let mut next = latest.clone();
+        // whether the command's condition holds, and whether it changes anything
+        let (holds, changes) = match cmd {
+            GroupCommand::Bar { volume, below } => {
+                // a bar only rises
+                let raise = *below > latest.bar(*volume);
+                if raise {
+                    next.bars.insert(*volume, *below);
+                }
+                (true, raise)
+            }
+            GroupCommand::Mark {
+                volume,
+                writer,
+                pg,
+                pos,
+                since,
+                epoch,
+                restarted,
+            } => match next.pgs.get_mut(pg) {
+                // no lane command of a writer below the bar commits, nor one at another epoch
+                Some(state)
+                    if *writer >= latest.bar(*volume)
+                        && *epoch == state.epoch
+                        && usize::from(pos.0) < state.positions.len() =>
+                {
+                    let changes = match state.marks.get_mut(pos) {
+                        Some(mark) => {
+                            // a mark already there keeps the earliest label of each volume
+                            let earlier = mark.since.get(volume).is_none_or(|old| *since < *old);
+                            if earlier {
+                                mark.since.insert(*volume, *since);
+                            }
+                            let cleared = mark.restarted && !*restarted;
+                            if cleared {
+                                mark.restarted = false;
+                            }
+                            earlier || cleared
+                        }
+                        None => {
+                            state.marks.insert(
+                                *pos,
+                                Mark {
+                                    since: BTreeMap::from([(*volume, *since)]),
+                                    restarted: *restarted,
+                                },
+                            );
+                            true
+                        }
+                    };
+                    // every mark that changes the position moves its version
+                    if changes {
+                        state.versions[usize::from(pos.0)] += 1;
+                    }
+                    (true, changes)
+                }
+                _ => (false, false),
+            },
+            GroupCommand::RebuildCommit {
+                pg,
+                pos,
+                version,
+                epoch,
+            } => match next.pgs.get_mut(pg) {
+                Some(state)
+                    if *epoch == state.epoch
+                        && state.versions.get(usize::from(pos.0)) == Some(version) =>
+                {
+                    // committed current; a position no longer marked at the same version is this
+                    // commit answered again
+                    let changes = state.marks.remove(pos).is_some();
+                    (true, changes)
+                }
+                _ => (false, false),
+            },
+            GroupCommand::RecoverAll {
+                pg,
+                positions,
+                epoch,
+            } => match next.pgs.get_mut(pg) {
+                Some(state)
+                    if *epoch == state.epoch
+                        && positions.iter().all(|(pos, version)| {
+                            state.versions.get(usize::from(pos.0)) == Some(version)
+                                && state.marks.get(pos).is_none_or(|mark| mark.restarted)
+                        }) =>
+                {
+                    let mut changes = false;
+                    // lift every recovered position's restart mark
+                    for (pos, _) in positions {
+                        changes |= state.marks.remove(pos).is_some();
+                    }
+                    (true, changes)
+                }
+                _ => (false, false),
+            },
+            GroupCommand::MoveBegin { pg, pos, to, epoch } => match next.pgs.get_mut(pg) {
+                Some(state) if state.moving == Some(Moving { pos: *pos, to: *to }) && state.epoch == epoch.next() => {
+                    // begun already by this proposal
+                    (true, false)
+                }
+                Some(state)
+                    if *epoch == state.epoch
+                        && state.moving.is_none()
+                        && !state.positions.contains(to)
+                        && usize::from(pos.0) < state.positions.len() =>
+                {
+                    state.moving = Some(Moving { pos: *pos, to: *to });
+                    state.epoch = state.epoch.next();
+                    (true, true)
+                }
+                _ => (false, false),
+            },
+            GroupCommand::MoveSwitch { pg, pos, to, epoch } => match next.pgs.get_mut(pg) {
+                Some(state)
+                    if state.moving.is_none()
+                        && state.positions.get(usize::from(pos.0)) == Some(to)
+                        && state.epoch == epoch.next() =>
+                {
+                    (true, false)
+                }
+                Some(state)
+                    if *epoch == state.epoch && state.moving == Some(Moving { pos: *pos, to: *to }) =>
+                {
+                    // the arrival holds the position, with whatever mark the position had
+                    state.positions[usize::from(pos.0)] = *to;
+                    state.moving = None;
+                    state.epoch = state.epoch.next();
+                    (true, true)
+                }
+                _ => (false, false),
+            },
+            GroupCommand::MoveAbort { pg, pos, to, epoch } => match next.pgs.get_mut(pg) {
+                Some(state)
+                    if state.moving.is_none()
+                        && state.positions.get(usize::from(pos.0)) != Some(to)
+                        && state.epoch == epoch.next() =>
+                {
+                    (true, false)
+                }
+                Some(state)
+                    if *epoch == state.epoch && state.moving == Some(Moving { pos: *pos, to: *to }) =>
+                {
+                    state.moving = None;
+                    state.epoch = state.epoch.next();
+                    (true, true)
+                }
+                _ => (false, false),
+            },
+        };
+        // a change is committed as a new state; a refusal and an answer again change nothing
+        if holds && changes {
+            self.history.push(next.clone());
+            (true, next)
+        } else {
+            (holds, latest)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::ids::PgIx;
+
+    /// A group keeping one placement group on slices 0 to 2
+    fn group() -> TabletGroup {
+        TabletGroup::new(vec![(PgIx(0), vec![SliceId(0), SliceId(1), SliceId(2)])])
+    }
+
+    /// A mark of position 2 by a writer, at an epoch
+    fn mark(writer: u32, epoch: u32) -> GroupCommand {
+        GroupCommand::Mark {
+            volume: VolumeIx(0),
+            writer: WriterNo(writer),
+            pg: PgIx(0),
+            pos: Pos(2),
+            since: Label::new(writer, 5),
+            epoch: Epoch(epoch),
+            restarted: false,
+        }
+    }
+
+    /// A group refuses a mark below its bar for the volume, and one at another epoch
+    #[test]
+    fn a_group_refuses_a_mark_below_its_bar_or_at_another_epoch() {
+        let mut group = group();
+        // the bar rises to 8, and a lower bar never lowers it
+        assert!(group.propose(&GroupCommand::Bar { volume: VolumeIx(0), below: WriterNo(8) }).0);
+        assert!(group.propose(&GroupCommand::Bar { volume: VolumeIx(0), below: WriterNo(3) }).0);
+        assert_eq!(group.latest().bar(VolumeIx(0)), WriterNo(8));
+        // writer 7's mark is refused, writer 8's at another epoch too, and at the epoch it commits
+        assert!(!group.propose(&mark(7, 0)).0);
+        assert!(!group.propose(&mark(8, 1)).0);
+        let (ok, state) = group.propose(&mark(8, 0));
+        assert!(ok);
+        assert!(!state.pg(PgIx(0)).current(Pos(2)));
+        // a bar is per volume: another volume's writer 1 may still mark
+        let other = GroupCommand::Mark {
+            volume: VolumeIx(1),
+            writer: WriterNo(1),
+            pg: PgIx(0),
+            pos: Pos(1),
+            since: Label::new(1, 1),
+            epoch: Epoch(0),
+            restarted: false,
+        };
+        assert!(group.propose(&other).0);
+    }
+
+    /// A rebuild's commit is refused once a newer mark moved the position's version
+    #[test]
+    fn a_rebuild_commit_is_refused_on_a_newer_mark_version() {
+        let mut group = group();
+        assert!(group.propose(&mark(1, 0)).0);
+        let read = group.latest().pg(PgIx(0)).versions[2];
+        // a second outage's mark of another volume lands between the copy and the commit
+        let later = GroupCommand::Mark {
+            volume: VolumeIx(1),
+            writer: WriterNo(1),
+            pg: PgIx(0),
+            pos: Pos(2),
+            since: Label::new(1, 9),
+            epoch: Epoch(0),
+            restarted: false,
+        };
+        assert!(group.propose(&later).0);
+        let commit = |version| GroupCommand::RebuildCommit {
+            pg: PgIx(0),
+            pos: Pos(2),
+            version,
+            epoch: Epoch(0),
+        };
+        assert!(!group.propose(&commit(read)).0);
+        // at the version now it commits, and once more is answered alike
+        let now = group.latest().pg(PgIx(0)).versions[2];
+        assert!(group.propose(&commit(now)).0);
+        assert!(group.propose(&commit(now)).0);
+        assert!(group.latest().pg(PgIx(0)).current(Pos(2)));
+        // the same mark again changes nothing, so it moves no version
+        let before = group.history.len();
+        assert!(group.propose(&mark(1, 0)).0);
+        assert!(group.propose(&mark(1, 0)).0);
+        assert_eq!(group.history.len(), before + 1);
+    }
+
+    /// A move begins, switches and moves the epoch at each, and an abort leaves the old slice
+    #[test]
+    fn a_move_moves_the_epoch_at_its_begin_and_its_switch() {
+        let mut group = group();
+        let begin = GroupCommand::MoveBegin { pg: PgIx(0), pos: Pos(0), to: SliceId(5), epoch: Epoch(0) };
+        assert!(group.propose(&begin).0);
+        assert!(group.propose(&begin).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert_eq!(state.epoch, Epoch(1));
+        assert_eq!(state.slices(Pos(0)), vec![SliceId(0), SliceId(5)]);
+        assert_eq!(state.pos_of(SliceId(5)), Some(Pos(0)));
+        let switch = GroupCommand::MoveSwitch { pg: PgIx(0), pos: Pos(0), to: SliceId(5), epoch: Epoch(1) };
+        assert!(group.propose(&switch).0);
+        assert!(group.propose(&switch).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert_eq!(state.epoch, Epoch(2));
+        assert_eq!(state.positions[0], SliceId(5));
+        // an abort of the finished move is refused
+        let abort = GroupCommand::MoveAbort { pg: PgIx(0), pos: Pos(1), to: SliceId(4), epoch: Epoch(2) };
+        assert!(!group.propose(&abort).0);
+    }
+}

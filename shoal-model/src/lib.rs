@@ -54,6 +54,7 @@ pub mod scan;
 pub mod schedule;
 pub mod storage;
 pub mod stripe;
+pub mod volume;
 pub mod world;
 
 pub use bytes::ByteLedger;
