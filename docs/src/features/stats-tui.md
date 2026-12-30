@@ -107,6 +107,7 @@ europa up   hyperion up   titan up
 - **The foot** lists the open plans, as the `--basic` output does, and the keys.
 - **`p`** freezes the picture. The figures keep being read underneath, so the lines that
   arrived meanwhile are there when it is unfrozen.
+- **Since 2026-12-24 `shoalctl` draws the same view in [a tab](../operations/shoalctl.md#the-stats-tab)**, over its own connection.
 - **`?`** opens the help page. It explains how to read the view, then every metric with its
   unit, every other word the figures and the `--basic` tables use, each field of a plan's line,
   and the keys. `q` leaves.
@@ -188,7 +189,7 @@ sends them to the leader. The view keeps what it read for half an hour and forge
 - **Hostnames show only once the nodes run F64.** Until then every member is named by the
   record, or by its id where there is no record.
 - **The cluster tab has no record fallback.** A member without a hostname is named by its id in
-  `shoalctl`.
+  `shoalctl`. Its [stats tab](../operations/shoalctl.md#the-stats-tab) has one, where an inventory opened it.
 - **The history is the view's own.** It starts empty and is lost when the view exits. Nothing
   here is a metrics store; the missing metrics endpoint in
   [Observability](../operations/observability.md#what-is-missing) is still open.
@@ -216,6 +217,8 @@ run of a routing client leaves at zero.
 - **Every column `--basic` prints is named by a metric or a term.** The header arrays
   (`MEMBER_COLUMNS` and the rest) are what the tables print and what the help test reads, so a
   column cannot be added to one and not the other.
+- **What a key does is a [`Command`](code:shoaladm/src/cluster/stats/screen.rs::Command)**, which `shoaladm stats`' keys and `shoalctl`'s keymap both give
+  to `Screen::apply`. A new key gets one, or the tab lacks it. The keys the view names are `Screen::keys`, never written into the view.
 - **The keys move by the grid the last frame drew.** `Screen::columns` and `first_row` are the
   view's to write; a key handled before the first frame moves by one column.
 - **A read in flight is never dropped by a key.** The loop keeps the read's future across its
@@ -253,6 +256,8 @@ nothing that `--basic --watch` did not.
 | `a_frozen_picture_keeps_sampling` | `shoaladm/src/cluster/stats/screen.rs` | Freezing stops the sampling or lets the picture move, or a failed read clears the answer |
 | `the_view_draws_a_tab_of_charts` | `shoaladm/src/cluster/stats/view.rs` | A tab does not draw every metric of its group, a summary loses its figures or gains state or age, the header loses a member's state or a stale member's age, space shows no shortcut, space f does not draw one chart alone, the plan or the keys go, or the help page omits a metric or term, scrolls past its end or overflows its width |
 | `the_grid_fits_its_area` | `shoaladm/src/cluster/stats/view.rs` | The columns stop fitting the width or the square, the rows shown stop fitting the height, or the scroll loses the selected row |
+| `commands_do_what_their_keys_do` | `shoaladm/src/cluster/stats/screen.rs` | A command does something other than its key does, or closing with nothing open quits |
+| `the_view_is_drawn_where_it_is_told` | `shoaladm/src/cluster/stats/view.rs` | The view draws outside the area it is given, or names keys other than `Screen::keys` |
 | `spans_and_wrapping` | `shoaladm/src/cluster/stats/view.rs` | The axis labels or the help page's wrapping change |
 | `stats_takes_basic` | `shoaladm/src/cli.rs` | `--basic` is not taken, or a bare `--watch` stops meaning two seconds |
 | `every_metric_reaches_the_view` and `bench-dataset`'s `stats::every_metric_that_should_move_does` ([F67](bench-run-wizard.md)) | `shoaladm/src/cluster/stats/view.rs`, `examples/bench_dataset/tests/stats.rs` | A metric of the catalog no longer reaches its reader, history line or tab from a fixture with every figure set, or one marked `Moves` reads zero throughout a real run on a cluster of one node |

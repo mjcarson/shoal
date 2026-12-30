@@ -33,7 +33,7 @@ use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
 use crate::session::Session;
 use crate::tasks;
-use crate::transfers::{Progress, Started, Stop, Transfers, Way};
+use crate::transfers::{Origin, Progress, Started, Stop, Transfers, Way};
 
 /// What rows are written as
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub struct Field {
 
 /// A value of a row, read out of the text it arrived as
 #[derive(Debug, PartialEq, Eq)]
-enum Cell {
+pub(crate) enum Cell {
     /// No value
     Null,
     /// Text
@@ -121,7 +121,7 @@ impl Field {
     /// # Arguments
     ///
     /// * `shown` - The text
-    fn read(&self, shown: &str) -> Cell {
+    pub(crate) fn read(&self, shown: &str) -> Cell {
         match self.written {
             Written::Text => Cell::Text(shown.to_owned()),
             Written::Number if shown == "NULL" => Cell::Null,
@@ -158,6 +158,20 @@ impl Field {
                 }
             }
         }
+    }
+
+    /// The value of a table's field to write it again with, or none where its text is no value its type takes
+    ///
+    /// # Arguments
+    ///
+    /// * `shown` - The text it arrived as
+    pub(crate) fn value(&self, shown: &str) -> Option<Value> {
+        let value = match read_debug(shown)? {
+            // an empty set and an empty map are written alike, so which it is goes by the field's type
+            Value::Object(map) if map.is_empty() && self.is_a_list() => Value::Array(Vec::new()),
+            value => value,
+        };
+        self.validator.is_none_or(|judge| judge(&value).is_ok()).then_some(value)
     }
 
     /// Whether this column's type takes a list and no map
@@ -339,7 +353,7 @@ impl<S: QuerySupport> Source<S> {
     /// When it no longer parses, or is a write or a script.
     pub fn again(statement: &str) -> Result<Self, String> {
         match Statement::parse(statement) {
-            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. }) => {
+            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. }) => {
                 Err("a write or a script is never run again to export what it answered".to_owned())
             }
             Ok(statement) => Ok(Source::Again(statement)),
@@ -493,8 +507,9 @@ impl Transfers {
     ///
     /// * `session` - What to read through, and how
     /// * `app_tx` - Where its end goes
+    /// * `from` - The tab it is started from
     /// * `export` - What to export, and where to
-    pub fn export<S>(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, export: Export<S>)
+    pub fn export<S>(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, from: Origin, export: Export<S>)
     where
         S: QuerySupport + Send + Sync + 'static,
         S::TableNames: Send,
@@ -524,7 +539,7 @@ impl Transfers {
         let running = run(session.clone(), export, progress.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket: None, target, progress, stop: Stop::Drop(task) });
+        self.begin(Started { id, from, bucket: None, target, progress, stop: Stop::Drop(task) });
     }
 
     /// Whether any export is running, or has ended and was not cleared away

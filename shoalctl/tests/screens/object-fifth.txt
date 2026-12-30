@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌[Magenta BOLD]e.png[Magenta]─┐
+[Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]││[Cyan]size [White]# B (# bytes)[] [Magenta]│
+[Magenta]│[Cyan BOLD]name ▲ [] [Cyan BOLD] objects[] [Cyan BOLD] size[] [Cyan BOLD]modified (UTC) [Magenta]││[Cyan]created [White]# # UTC[] [Magenta]│
+[Magenta]│[Blue BOLD]f/ [White] # # B # #[Magenta]││[Cyan]modified [White]# # UTC[] [Magenta]│
+[Magenta]│[White]a.json # B # #[Magenta]││[Cyan]crc#/nvme [White]#[] [Magenta]│
+[Magenta]│[White]b.txt # B # #[Magenta]││[Cyan]etag [White]#[] [Magenta]│
+[Magenta]│[White]c.bin # B # #[Magenta]││[Cyan]content type [White]image/png[] [Magenta]│
+[Magenta]│[White]d # B # #[Magenta]││[Cyan]encoding [DarkGray](none)[] [Magenta]│
+[Magenta]│[Black on Cyan]e.png # B # #[Magenta]││[Cyan]cache control [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan]metadata [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan]tag [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # #e # #d #a #a #a #e #f # # #f #e # [Green] .PNG....not one[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]e.png[] [Magenta]││[Yellow]this PNG could not be drawn: unexpected end of file; hex, all of it[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

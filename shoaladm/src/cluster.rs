@@ -152,7 +152,18 @@ where
     Ok(model)
 }
 
-/// Read a followed operation's record once
+/// What a followed operation's record said when it was read
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowedRecord {
+    /// The lines it is drawn as
+    pub lines: Vec<String>,
+    /// Whether nothing more will happen
+    pub done: bool,
+    /// What it says went wrong, if anything did
+    pub trouble: Option<String>,
+}
+
+/// Read a followed operation's record once, as its lines and whether it is done
 ///
 /// # Arguments
 ///
@@ -167,9 +178,27 @@ pub async fn follow_once<S>(
 where
     S: QuerySupport + Send + Sync + 'static,
 {
+    follow_record(shoal, op, follow).await.map(|record| (record.lines, record.done))
+}
+
+/// Read a followed operation's record once, with what it says went wrong
+///
+/// # Arguments
+///
+/// * `shoal` - The client to read through
+/// * `op` - The operation
+/// * `follow` - How its record is read
+pub async fn follow_record<S>(
+    shoal: &Arc<Shoal<S>>,
+    op: Uuid,
+    follow: Follow,
+) -> Result<FollowedRecord, String>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
     use shoal::shared::protocol::admin::{AdminOutcome, AdminRequest};
     let Some(kind) = follow.status(op) else {
-        return Ok((Vec::new(), true));
+        return Ok(FollowedRecord { done: true, ..FollowedRecord::default() });
     };
     let response = shoal
         .admin(&AdminRequest {
@@ -180,7 +209,11 @@ where
         .await
         .map_err(|error| format!("{error:?}"))?;
     match response.outcome {
-        Ok(AdminOutcome::Read(record)) => Ok((follow.render(op, &record), follow.is_done(&record))),
+        Ok(AdminOutcome::Read(record)) => Ok(FollowedRecord {
+            lines: follow.render(op, &record),
+            done: follow.is_done(&record),
+            trouble: follow.trouble(&record),
+        }),
         Ok(other) => Err(format!("the record read answered {other:?}")),
         Err(error) => Err(format!("{} ({:?})", error.msg, error.code())),
     }

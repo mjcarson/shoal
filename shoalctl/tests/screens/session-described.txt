@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[Cyan]┌[Cyan BOLD] Query [Cyan]─┐
+[Cyan]│[DarkGray]SELECT[White] [Cyan]│
+[Cyan]└─┘
+[Cyan]┌ Sessions (# found) ─┐
+[Cyan]│[DarkGray]what it is for: [] [Cyan]│
+[Cyan]│[]SCAN Film WHERE title = 'Heat' · # tab: Film [DarkGray] just now[Cyan]│
+[Cyan]│[White on #5A5A78]SCAN Film LIMIT # · # tab: Film just now[Cyan]│
+[Cyan]│[DarkGray]# tab: Film, created just now, id #[] [Cyan]│
+[Cyan]│[DarkGray]enter keeps it, or what its tabs tell if it is empty, esc leaves it[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

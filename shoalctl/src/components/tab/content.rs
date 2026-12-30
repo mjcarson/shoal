@@ -6,7 +6,6 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
 };
@@ -17,6 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{ExportPrompt, Sourced, Tab, count, grouped};
 use crate::guard::WriteKind;
 use crate::imports::Checked;
+use crate::theme::{Role, Theme};
 
 /// Fold a line to a width, after a space where there is one to fold after
 ///
@@ -60,8 +60,10 @@ fn when_taken(insert: &ParsedInsert) -> String {
 /// Displays content based on the currently selected tab.
 #[derive(Debug, Clone)]
 pub struct TabContent {
-    /// The colour of the pane's border
-    border: Color,
+    /// What the pane's border is drawn as
+    border: Role,
+    /// Whether a pane says whose it is, as it does where there are several
+    named: bool,
 }
 
 impl TabContent {
@@ -72,19 +74,39 @@ impl TabContent {
     /// A new TabContent instance
     pub fn new() -> Self {
         Self {
-            border: Color::Cyan,
+            border: Role::Focus,
+            named: false,
         }
     }
 
-    /// Give the pane's border a colour of its own, as a session that can write does
+    /// Draw the pane's border as something else, as a session that can write does
     ///
     /// # Arguments
     ///
-    /// * `border` - The colour
+    /// * `border` - What it is drawn as
     #[must_use]
-    pub fn bordered(mut self, border: Color) -> Self {
+    pub fn bordered(mut self, border: Role) -> Self {
         self.border = border;
         self
+    }
+
+    /// Draw the next pane as one of several, whose title starts with its tab's label, or as the only one
+    ///
+    /// # Arguments
+    ///
+    /// * `several` - Whether there are others
+    pub fn among(&mut self, several: bool) {
+        self.named = several;
+    }
+
+    /// A tab's title, after its label where the panes say whose they are
+    ///
+    /// # Arguments
+    ///
+    /// * `tab` - The tab
+    /// * `title` - Its title
+    fn title_of<S: QuerySupport + Send + Sync>(&self, tab: &Tab<S>, title: String) -> String {
+        if self.named { format!("{} · {title}", tab.label) } else { title }
     }
 
     /// Render the content area to the frame
@@ -101,62 +123,69 @@ impl TabContent {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the content in
     /// * `selected` - The currently selected tab, or None if no tabs exist
+    /// * `theme` - What it is drawn in
     pub fn render<S: QuerySupport + Send + Sync>(
         &self,
         frame: &mut Frame,
         area: Rect,
         selected: Option<&mut Tab<S>>,
+        theme: &Theme,
     ) {
         if let Some(tab) = selected {
             // a log tab shows neither rows nor text of its own
             if let Some(log) = &tab.log {
-                log.draw(frame, area, self.border, tab.scroll_x);
+                log.draw(frame, area, self.border, tab.scroll_x, theme);
+                return;
+            }
+            // nor does a stats tab
+            if let Some(stats) = &mut tab.stats {
+                stats.draw(frame, area, self.border, theme);
                 return;
             }
             // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
             if let Some(write) = &tab.preview {
-                self.render_preview(frame, area, write);
+                self.render_preview(frame, area, write, theme);
                 return;
             }
             // and so is a script that writes
             if let Some(sourced) = &tab.script_preview {
-                tab.preview_scroll = self.render_script(frame, area, sourced, tab.preview_scroll);
+                tab.preview_scroll = self.render_script(frame, area, sourced, tab.preview_scroll, theme);
                 return;
             }
             // and the writes of its rows
             if let Some(writes) = &tab.rows_preview {
-                tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll);
+                tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll, theme);
                 return;
             }
             // a row being filled in is over the rows it will take the place of
             if let Some(form) = &tab.form {
-                form.draw(frame, area, self.border);
+                form.draw(frame, area, self.border, theme);
                 return;
             }
             // the title says whose the rows are, and what the tab is waiting for
-            let (title, paging) = (tab.title(), tab.paging());
+            let (title, paging) = (self.title_of(tab, tab.title()), tab.paging());
             // where its rows are exported to is typed under them
             let mut area = area;
             if let Some(prompt) = &tab.export_prompt {
                 let heights = [Constraint::Fill(1), Constraint::Length(ExportPrompt::HEIGHT)];
                 let [rows, under] = Layout::vertical(heights).areas(area);
-                prompt.draw(frame, under);
+                prompt.draw(frame, under, theme);
                 area = rows;
             }
             // an answer's rows are drawn as a grid of cells
             if let Some(grid) = &mut tab.grid {
-                grid.draw(frame, area, &title, &paging, &tab.scan.progress, self.border);
+                grid.draw(frame, area, &title, &paging, &tab.scan.progress, self.border, theme);
                 return;
             }
             // and a bucket's objects as a directory of its tree
             if let Some(browser) = &mut tab.browser {
-                browser.draw(frame, area, &title, &tab.scan.progress, self.border);
+                browser.draw(frame, area, &title, &tab.scan.progress, self.border, theme);
                 return;
             }
-            self.render_text(frame, area, Some(tab));
+            self.render_text(frame, area, Some(tab), theme);
             return;
         }
-        self.render_text::<S>(frame, area, None);
+        self.render_text::<S>(frame, area, None, theme);
     }
 
     /// Draw a write about to be sent, as the statement it parsed to
@@ -166,7 +195,8 @@ impl TabContent {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the content in
     /// * `write` - The write
-    fn render_preview(&self, frame: &mut Frame, area: Rect, write: &ParsedWrite) {
+    /// * `theme` - What it is drawn in
+    fn render_preview(&self, frame: &mut Frame, area: Rect, write: &ParsedWrite, theme: &Theme) {
         // the keys go first, so a long statement never pushes them out of the pane
         let mut lines = vec![Line::from("--- preview: Enter submits, Esc forgets ---"), Line::default()];
         // say what becomes of a row an insert finds already there
@@ -181,9 +211,9 @@ impl TabContent {
                 Block::default()
                     .borders(Borders::ALL)
                     .title("Preview")
-                    .border_style(Style::default().fg(self.border)),
+                    .border_style(theme.fg(self.border)),
             )
-            .style(Style::default().fg(Color::White))
+            .style(theme.fg(Role::Text))
             .wrap(Wrap { trim: false });
         // render the content widget
         frame.render_widget(content, area);
@@ -197,7 +227,8 @@ impl TabContent {
     /// * `area` - The area to render the content in
     /// * `writes` - The writes, one a row and all of one kind
     /// * `scroll` - How far down to scroll them, held to their last line
-    fn render_writes(&self, frame: &mut Frame, area: Rect, writes: &[ParsedWrite], scroll: usize) -> usize {
+    /// * `theme` - What it is drawn in
+    fn render_writes(&self, frame: &mut Frame, area: Rect, writes: &[ParsedWrite], scroll: usize, theme: &Theme) -> usize {
         let done = match writes.first() {
             Some(ParsedWrite::Insert(_)) => "inserted",
             Some(ParsedWrite::Delete(_)) => "deleted",
@@ -248,7 +279,7 @@ impl TabContent {
             // a string in a statement may hold lines of its own
             lines.extend(write.to_string().lines().map(str::to_owned));
         }
-        self.render_folded(frame, area, &lines, scroll)
+        self.render_folded(frame, area, &lines, scroll, theme)
     }
 
     /// Draw a script about to be sent, returning how far down it is scrolled
@@ -259,7 +290,8 @@ impl TabContent {
     /// * `area` - The area to render the content in
     /// * `sourced` - The script
     /// * `scroll` - How far down to scroll it, held to its last line
-    fn render_script(&self, frame: &mut Frame, area: Rect, sourced: &Sourced, scroll: usize) -> usize {
+    /// * `theme` - What it is drawn in
+    fn render_script(&self, frame: &mut Frame, area: Rect, sourced: &Sourced, scroll: usize, theme: &Theme) -> usize {
         let pieces = sourced.script.pieces();
         let (all, writes) = (count(pieces.len() as u64, "statement"), sourced.script.writes());
         let s = if writes == 1 { "s" } else { "" };
@@ -268,7 +300,7 @@ impl TabContent {
         if sourced.script.kind() == WriteKind::Import {
             let mut lines = vec![ASKS.to_owned(), String::new()];
             lines.extend(sourced.script.import(0).map(Checked::lines).unwrap_or_default());
-            return self.render_folded(frame, area, &lines, scroll);
+            return self.render_folded(frame, area, &lines, scroll, theme);
         }
         let mut lines = vec![
             ASKS.to_owned(),
@@ -284,7 +316,7 @@ impl TabContent {
             let import = sourced.script.import(at).map(Checked::lines).unwrap_or_default();
             lines.extend(import.into_iter().map(|line| format!("  {line}")));
         }
-        self.render_folded(frame, area, &lines, scroll)
+        self.render_folded(frame, area, &lines, scroll, theme)
     }
 
     /// Draw the lines of a preview folded to the pane, returning how far down they are scrolled
@@ -295,7 +327,8 @@ impl TabContent {
     /// * `area` - The area to render the content in
     /// * `lines` - The lines
     /// * `scroll` - How far down to scroll them, held to their last line
-    fn render_folded(&self, frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) -> usize {
+    /// * `theme` - What it is drawn in
+    fn render_folded(&self, frame: &mut Frame, area: Rect, lines: &[String], scroll: usize, theme: &Theme) -> usize {
         // fold each to the pane here, so how many lines that makes is known
         let (width, height) = (area.width.saturating_sub(2).max(1), area.height.saturating_sub(2));
         let mut lines: Vec<Line> = lines.iter().flat_map(|line| fold(line, usize::from(width))).collect();
@@ -308,8 +341,8 @@ impl TabContent {
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Preview")
-            .border_style(Style::default().fg(self.border));
-        let content = Paragraph::new(lines).style(Style::default().fg(Color::White)).block(block);
+            .border_style(theme.fg(self.border));
+        let content = Paragraph::new(lines).style(theme.fg(Role::Text)).block(block);
         frame.render_widget(content, area);
         scroll
     }
@@ -321,7 +354,8 @@ impl TabContent {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the content in
     /// * `selected` - The currently selected tab, or None if no tabs exist
-    fn render_text<S: QuerySupport + Send + Sync>(&self, frame: &mut Frame, area: Rect, selected: Option<&Tab<S>>) {
+    /// * `theme` - What it is drawn in
+    fn render_text<S: QuerySupport + Send + Sync>(&self, frame: &mut Frame, area: Rect, selected: Option<&Tab<S>>, theme: &Theme) {
         // get the content and scroll offsets
         let (text, scroll_y, scroll_x) = match selected {
             Some(tab) if !tab.content.is_empty() => {
@@ -335,6 +369,10 @@ impl TabContent {
             Some(tab) if !tab.content.is_empty() => tab.title(),
             _ => "Results".to_owned(),
         };
+        let title = match selected {
+            Some(tab) => self.title_of(tab, title),
+            None => title,
+        };
         // only the lines the pane shows, inside its border: so a line past any count is reached, and no line
         // past those is laid out each frame (item 480)
         let shown = usize::from(area.height.saturating_sub(2));
@@ -345,9 +383,9 @@ impl TabContent {
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
-                    .border_style(Style::default().fg(self.border)),
+                    .border_style(theme.fg(self.border)),
             )
-            .style(Style::default().fg(Color::White))
+            .style(theme.fg(Role::Text))
             .scroll((0, scroll_x));
         // render the content widget
         frame.render_widget(content, area);

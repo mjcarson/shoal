@@ -19,6 +19,8 @@ shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
 shoalctl --addr 10.0.0.1:12000 --user admin --ca ca.pem   # logged in to over TLS, its password asked for
 shoalctl --read-only    # any of them, with every write refused
+shoalctl --theme nord   # any of them, in one of its themes
+shoalctl resume         # the tabs an earlier session had, picked from a list, with none of them run
 shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
 shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
 ```
@@ -112,6 +114,7 @@ generate | shoalctl --format ndjson -f - | jq .title
 - **A write is sent with no preview**, since naming it is what a second `Enter` is. A [read-only session](#a-session-that-may-not-write)
   refuses a script that holds any write, before any of it is sent.
 - **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
+- **A [`WATCH`](#watching-a-query) is refused**, since a script runs each statement once.
 
 - **A [`SET`](#how-a-session-reads) holds for what is after it.** The config's settings hold from the start.
 - **An [`IMPORT`](#importing-rows) is a statement here too.** Its file is read with the script, so one that cannot be imported refuses the
@@ -226,7 +229,7 @@ The cluster tab below is still here, and is the same model those commands wait o
                     ┌────────────┬───┴────────┬────────────────┐
                     ▼            ▼            ▼                ▼
                 tab bar      query bar    error box    ratatui-hypertile panes
-                          └── completion                ├── TabState per pane
+                          └── completion                ├── a tab per pane
                                  menu                       │      └── content
                                                             └── the schema's sidebar
 ```
@@ -251,13 +254,16 @@ pub enum AppEvent<S: QuerySupport> {
     Gathered { tab_id: Uuid, sent: Uuid, outcome: Result<uploads::Gathered, String> },
     Transferred { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
-    Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
+    Stats { tab_id: Uuid, answer: Result<StatsModel, String> },
+    Followed { tab_id: Uuid, op: Uuid, record: Result<FollowedRecord, String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
     InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
     DeleteOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: Result<(), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
     ScriptRead { tab_id: Uuid, alive: Arc<AtomicBool>, read: Result<Sourced, String> },
     ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
+    SessionsRead { sent: Uuid, read: Result<resume::Read, String> },
+    SessionClaimed { claimed: Result<resume::Claimed, String> },
 }
 ```
 
@@ -267,11 +273,12 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
-Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
-query tabs.
+Panes are managed by `ratatui-hypertile`, ~~giving a tiling layout with multiple independent
+query tabs~~. There was one content pane until 2026-12-24, and there are [any number](#results-side-by-side) since. The layout is the window's
+and not a tab's: each content pane shows one tab, a tab is in one pane at most, and the active tab is the focused pane's.
 
 ## Settings
 
@@ -297,7 +304,9 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
-      history: 0                   # none of the queries run kept on disk
+      history: 0                   # none of the queries run kept on disk, and no session
+  theme: gruvbox-dark              # what every cluster is drawn in, one of those built in or of your own
+  sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
 ```
 
 | Setting | What it is |
@@ -305,9 +314,12 @@ shoalctl:
 | `keys.preset` | The [keys](#keys) to start from, `vim` if absent |
 | `keys.bindings` | A context, an action in it, and the keys that action has there |
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
-| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
+| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. The [theme](#themes)'s own if absent, magenta in `dark`, and drawn nowhere in a read-only session |
+| `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent: one that is built in, or [one of your own](#a-theme-of-your-own). `--theme` is over it |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
-| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
+| `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
+| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
+| `sessions.keep`, `sessions.max_age` | How many [sessions](#resuming-a-session) are kept, 100 if absent and none for `0`, and for how long after one changed last: `36h`, `30d`, or as long as there is room if absent. An entry of `inventories` may give either alone |
 | `level`, `page`, `copies`, `deadline`, `node` | [How a session reads](#how-a-session-reads) until a `SET` says otherwise, each with the values its `SET` takes; but for `page`, `default` lifts the section's for one cluster. A `node` that is no member stops shoalctl, naming those that are |
 | `inventories` | Any of the settings above, for one cluster |
 
@@ -333,19 +345,106 @@ Caused by:
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
 no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
-with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
-[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`, with
+with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened, the
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) and the
+[`Sessions`](code:shoalctl/src/resume.rs::Sessions) [before it](#resuming-a-session) to `shoalctl::run_with`, with
 the [`Session`](code:shoalctl/src/session.rs::Session) that [`Session::open`](code:shoalctl/src/session.rs::Session::open) made of its client.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
-since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries).
+since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries), and since 2026-12-24
+[the sessions](#resuming-a-session).
+
+## Themes
+
+Since 2026-12-24 the UI is drawn in one of ten themes ([`Builtin`](code:shoalctl/src/theme/builtin.rs::Builtin)), or in [one of your own](#a-theme-of-your-own):
+
+| Theme | What it is |
+| --- | --- |
+| `dark` | The default, and the colours the UI always had: the terminal's own sixteen and a few greys, on the terminal's own background |
+| `light` | Dark on white |
+| `high-contrast` | White on black, every colour of text at 7 to 1 or more |
+| `catppuccin-mocha`, `catppuccin-latte` | [Catppuccin](https://github.com/catppuccin/palette)'s, dark and light |
+| `gruvbox-dark`, `gruvbox-light` | [Gruvbox](https://github.com/morhetz/gruvbox)'s |
+| `nord`, `dracula`, `one-dark` | [Nord](https://github.com/nordtheme/nord)'s, [Dracula](https://github.com/dracula/dracula-theme)'s and Atom's One Dark |
+
+- **Three ways to choose one, the later over the earlier**: `theme` in the [settings](#settings), for every cluster or for one;
+  `--theme <NAME>`; and `Space a`. A name that is no theme's stops shoalctl before it connects, naming ~~the ten~~ those there are, your own among them.
+- **`Space a` lists them, and each is drawn as the cursor comes to it**, over every pane. Typing searches the list. `Enter` keeps the theme for
+  this session, and anything else that closes the list puts back the one there was. Nothing is written to the config.
+- **Every theme but `dark` paints its own background**, so a light one is light on a dark terminal. [The stats tab](#the-stats-tab), which
+  `shoaladm` draws in the terminal's sixteen, is drawn in the theme's own sixteen.
+- **A palette's colour too faint to read on its background is moved towards the text until it can be.** Text is at 4.5 to 1 on what is behind
+  it and everything else at 3 to 1, held by a test. `dark` is held to its text alone, since its colours are the terminal's.
+- **[`accent`](#settings) is over every theme**, so a cluster marked in red is red in all of them.
+
+**A theme is drawn in as many colours as the terminal has** ([`Depth`](code:shoalctl/src/theme/depth.rs::Depth)), told by the environment:
+
+| The environment | Drawn in |
+| --- | --- |
+| `NO_COLOR` set to anything but nothing | No colour. The cursor, a chosen entry and a badge are bold and reversed, a selection is reversed, and the border with the keys is bold |
+| `COLORTERM` with `truecolor` or `24bit`, or a `TERM` that ends in `-direct` | The theme's own |
+| `256color` in either | The nearest of the 240 a user does not redefine |
+| anything else | The nearest of the sixteen, but that text is never one colour with what is behind it, nor a chosen entry red |
+
+With sixteen colours most palettes come near one another, and `dark` is the one made for them.
+
+What only a colour tells apart, such as the parts of a JSON object's preview, is not told apart under `NO_COLOR`, and an [image](#images) in half
+blocks is refused, being nothing else.
+
+### A theme of your own
+
+Since 2026-12-24 a file in `~/.config/shoal/themes/` (`$XDG_CONFIG_HOME/shoal/themes/` when that is set) is a theme of its name, chosen as any other is
+([`Themes`](code:shoalctl/src/theme/own.rs::Themes)). It names a built-in theme to start from and the roles it changes, and every other role is as that theme has it.
+`prod.yaml`:
+
+```yaml
+extends: nord            # a built-in theme, dark if absent
+roles:
+  border: "#bf616a"      # "#rrggbb", in quotes
+  header: yellow         # one of the terminal's sixteen, by name
+  bar: 208               # or one of its 256, by index
+```
+
+With `theme: prod` in the entry of `inventories` for a cluster, that cluster alone is drawn in it.
+
+- **A save is drawn within a second**, in every tab, with nothing pressed. The files are looked at twice a second, and read only when one changed.
+- **A mistake costs its own role alone.** A role or a colour that is misspelt leaves that role as the theme extended has it, and the rest of the file is taken.
+- **Every mistake is shown.** A [notice](#notices) says what is wrong with the theme in use, and stays until the file is right or you put it away. `Space j` opens the list,
+  which has a line for each mistake under the theme the cursor is on, up to four. [The log](#the-log) has them all.
+- **A file with nothing to draw is drawn as it was last**, or in `dark` if it was never right: one that is no YAML, extends no built-in theme, is empty or is gone.
+  It stops no start. Only a name with no file does.
+- **A colour that begins with `#` is written in quotes**, since YAML reads the rest of the line after a bare one as a comment.
+- **A built-in theme's name is not yours to take.** `nord.yaml` is listed with that said, and `nord` is the built-in one. A theme extends a built-in one alone, not another file.
+- **Your colours are drawn as you wrote them**, brought to the terminal's depth but not moved to be read, as a built-in palette's are. `accent` is over a `writes` of yours.
+- Files end in `.yaml` or `.yml`. One whose name begins with a dot is left alone.
+
+| Roles | What they colour |
+| --- | --- |
+| `background`, `text`, `muted` | What is behind everything, what is read, and what is said beside it: a hint, a type, a count |
+| `focus`, `border` | The border of what has the keys, and of what has not |
+| `overlay`, `overlay_border` | Behind the keys that could come next and the completions, and the border of those keys and of a menu |
+| `header`, `null` | The name of a column or a field, and a value there is none of |
+| `cursor`, `on_cursor` | Behind the cell, row or entry the cursor is on, and the text there |
+| `selection`, `on_selection` | Behind a selected cell, and a null or a hint on one |
+| `chosen`, `match`, `keys` | Behind the chosen entry of an open list, the letters that matched, and a key that could come next |
+| `error`, `warning`, `success` | What failed, what is to be looked at, and what went as it was to |
+| `typed` | A value being typed, and the border of a box that asks for one |
+| `normal_mode`, `insert_mode`, `on_badge` | Behind each mode's name, and the text of it and of the tab that is shown |
+| `active_tab`, `other_tab`, `new_tab` | Behind the name of the tab that is shown, of each other, and the button that opens one |
+| `setting`, `transfer`, `writes` | What a `SET` left, the transfers that run, and what marks a session that can write |
+| `changed`, `trail`, `differs` | A cell a watched query changed, the bars of what it was, and a cell not in the result compared with |
+| `staged`, `refused` | An edit that has not landed, and one that was refused |
+| `marked`, `directory`, `characters` | A marked object, a directory of a bucket, and the characters beside an object's bytes |
+| `bar` | The bars of a histogram |
+| `json_key`, `json_text`, `json_number`, `json_literal` | The parts of a JSON object's preview |
+| `partition_key`, `sort_key`, `filter` | Nothing yet |
 
 ## What a tab is running
 
 Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
 with a spinner and how long it has waited. Its label in the tab bar has the spinner too, so a tab left running in the
-background is seen:
+background is seen. What ends there [raises a notice](#notices):
 
 ```text
 ┌Results (scanning MovieByKeyword... ⠹ 2.2s)───────────
@@ -367,6 +466,7 @@ runs nothing it cancels the latest [download](#downloading-objects) or [export](
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
   [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
+- **A [watched query](#watching-a-query) is stopped by it too**, between two runs or during one, its rows left up.
 - **An export is cancelled before the scan it is of**, if that scan is only waiting for you. A page being waited for is
   cancelled first.
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
@@ -376,6 +476,41 @@ runs nothing it cancels the latest [download](#downloading-objects) or [export](
   deleted](#inserting-and-deleting-rows), whose form and rows are.
 
 The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
+
+## Notices
+
+Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its label
+([`Notices`](code:shoalctl/src/notices.rs::Notices)):
+
+```text
+┌ 1 · New Tab ─────────────────────────────────────────┐
+│✓ SCAN COUNT(*) FROM Movie                            │
+│  150,000 rows in 192ms                               │
+└──────────────────────────────────────────────────────┘
+┌ 2 · New Tab ─────────────────────────────────────────┐
+│… SCAN Movie                                          │
+│  1,000 rows so far, more to read                     │
+└──────────────────────────────────── space j opens it ┘
+```
+
+| Mark | Colour | What it says |
+| --- | --- | --- |
+| `✓` | Green | It ran to its end |
+| `…` | Yellow | It stopped before its end and waits for you: a `SCAN` or a `LIST` whose first rows are in, with more to read |
+| `✗` | Red | It failed, and the first line of why |
+
+- **`Space j`, or a click on a notice, goes to its tab.** The key goes to the newest, then to the one before it. A cell half typed that
+  cannot be staged keeps the keys, and the notice stays up.
+- **It fades after 8 s, and the tab keeps its mark** and colour in the tab bar until it is shown. `Space j` with no notice up goes to the tab marked last.
+- **Showing the tab by any way puts both away.** A tab shown in any pane raises none, whichever pane has the keys.
+- **Every end counts, however short the work was**: a query, a write, a round of edits or of deletes, a download, an upload, an export, a delete of objects and a
+  cluster operation. An operation that is followed ends once its record is done, and has failed if that says so.
+- **What you stopped raises none**, and neither do the later runs of a [watched query](#watching-a-query): its first answer is its end.
+- **A tab has one notice**, the newest, and the newest three are drawn. A small screen draws none, and the marks still show.
+- **A transfer whose tab was closed raises one too**, with `(closed)` after the tab's name. Opening it only puts it away.
+- **Files gathered for an upload raise none**, since they stop at a preview before anything is sent.
+- **What is wrong with [your theme's file](#a-theme-of-your-own) raises one that does not fade**, and that opens the list of the themes. While it is up, a sixel or iTerm2
+  [image](#images) is not drawn, as under any notice.
 
 ## The log
 
@@ -516,6 +651,80 @@ Since 2026-12-23 a query is saved under a name, to your own list or to the proje
   loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
 - `shoalctl::run`, which reads no config, has no saved queries.
 
+## Resuming a session
+
+Since 2026-12-24 the tabs a session has are kept, and opened again by `shoalctl resume` ([`Sessions`](code:shoalctl/src/resume.rs::Sessions)).
+**None of their queries is run by it.** shoalctl by itself still starts with one empty tab.
+
+```bash
+shoalctl resume               # pick one from a list, the one changed last first
+shoalctl resume 343c2ce3      # that one, by its id or the start of it
+shoalctl -i lab.yml resume    # another cluster's; the flags may follow `resume` too
+```
+
+```text
+┌ Sessions (2 found) ───────────────────────────────────────────────────────────────────────────┐
+│search:                                                                                        │
+│SELECT * FROM Movie WHERE id = 603  · 4 tabs in 2 panes: Movie, MovieByKeyword            5m ago│
+│SCAN COUNT(*) FROM Movie  · the monthly count                                     open     2d ago│
+│4 tabs in 2 panes: Movie, MovieByKeyword, created 3h ago, id 343c2ce3                          │
+│enter resumes it, running nothing, ctrl-e says what it is for, ctrl-d deletes it, esc goes on w…│
+└───────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **A session is named by the query that was open last**, and described by its tabs until you say what it is for with `Ctrl-e`. An
+  empty description goes back to the one its tabs make. The search is over both.
+- **What comes back** is each tab with its label, its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
+  of the tabs, [the panes](#results-side-by-side) and [the sidebar](#the-schemas-sidebar) with their sizes. A tab says it was not run, and
+  `Enter` in its query box runs it. A cluster tab, [the log](#the-log) and [the stats tab](#the-stats-tab) open again and read what they
+  show, as they do when they are opened by hand.
+- **What does not** is every row, a staged edit, [an undo](#editing-a-query), [a watch](#watching-a-query)'s runs, a pairing of two panes,
+  and what a `SET` changed. A held copy comes back as the statement its rows answered.
+- **It is written half a second after it changes, and as shoalctl exits**, on a thread of its own, so one that is killed or loses its
+  terminal is kept too. A session in which nothing was typed is not kept. Exiting prints the command that resumes it.
+- **One shoalctl has a session at a time.** One that is open elsewhere is marked `open`, and resuming it opens a copy, which has an id of its
+  own once it changes. It is neither deleted nor described from elsewhere.
+- **`Space u` lists them in a running UI.** Where nothing was typed yet, the one chosen is gone on with. Anywhere else its tabs are added
+  after those open, whose panes, rows, edits and running queries stay as they are.
+- **The newest 100 are kept for each inventory**, or as [`sessions`](#settings) says, in
+  `~/.local/state/shoal/sessions/clusters/<name>.d/<id>.json`, or under `sessions/addresses/` for a node named by its address. Room is made
+  as a new one is first written, and one that is open is never let go of. The files hold the values your queries held, so you alone may
+  read them, and `history: 0` keeps none.
+- **One that cannot be read is passed over** and said in [the log](#the-log), as is one a later shoalctl wrote.
+- `resume` is refused with `-e` and `-f`, which open no UI, and an id that names no session, or several, is said before anything is
+  connected to. `shoalctl::run`, which reads no config, keeps none.
+
+## The palette
+
+Since 2026-12-24 `Ctrl-k` opens a palette of everything there is to do or to open: every action with its keys, every table and
+bucket, and [the saved queries](#saved-queries). Type some of the letters of one, in order, and `Enter` does or opens what is under
+the cursor. `Space ?` opens it too, outside the query box:
+
+```text
+┌ Actions, tables and saved queries (2 found) ─────────────────────────────────┐
+│find: exprow                                                                  │
+│Export the rows, or the bucket's listing, to a file                E (grid)   │
+│Close the explanation, or the chart on its own                     esc (stats)│
+│enter does it, going to what is shown (`export`)                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **An action is done as its key would do it, where that key works**
+  ([`Reach`](code:shoalctl/src/components/tab/palette.rs::Reach)). One that works where the palette was opened is just done. From the query
+  box, the sidebar or insert mode, one of what is shown under it leaves that first, and one of the query box goes to the box first. The
+  context of its keys is named beside them where it is not where you are, and the last line says where it goes, and the name that a
+  [config](#settings) binds it by.
+- **One that nothing here can be done to is listed last, faint**, and `Enter` leaves it be: the last line names the
+  [contexts](#keys) it is of. While a cell, a row or a path is typed that is most of them, so none that would lose what is typed is done.
+- **A table is scanned and a bucket browsed**, by the statements [the sidebar](#the-schemas-sidebar) opens them with
+  ([`Sidebar::openings`](code:shoalctl/src/components/sidebar.rs::Sidebar::openings)), in the tab that is open if nothing would be lost there
+  and else in a new one.
+- **A saved query is found by its name alone**, since the letters of a long query are in nearly anything. It is run as its own list runs
+  it: one that writes is only previewed, and one that no longer parses is not run. The files are read each time the palette is opened,
+  and queries that come late never move the cursor off what it is on.
+- An action whose every key there is another's, as `i` over rows edits a cell, is listed with the context its keys work in, and can
+  still be done.
+
 ## How a session reads
 
 `SET` chooses how the statements after it are read. It is shoalctl's own and never reaches a node:
@@ -549,7 +758,7 @@ for its cluster or for every one. Any other can write. An entry's `read_only: fa
 but **no argument lifts what the config says**: the file is changed instead.
 
 **A session that can write is marked.** Its mode badge, the rule over the status bar and the border of the results are in
-its accent, magenta unless `accent` names another. A read-only one has the colours the UI always had, and its status bar
+its accent, magenta unless `accent` names another or the [theme](#themes) has one of its own. A read-only one is marked in none, and its status bar
 says `READ-ONLY`.
 
 **A read-only session refuses a write before it is previewed**, with nothing sent, and names the setting to change:
@@ -582,6 +791,10 @@ the only file that names a key.
 - in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while the queries run are searched: `history_search` alone;
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
+- while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
+- while [the themes](#themes) are listed: `themes` alone;
+- while [the palette](#the-palette) is open: `palette` alone;
+- while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, of an [upload](#uploading-objects): `upload`, and of an [export](#exporting-rows): `export`;
@@ -590,7 +803,7 @@ the only file that names a key.
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -612,7 +825,10 @@ Outside the query box:
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc`. ~~Anywhere outside the query box~~ Where no rows are shown: over rows, `i` [edits a cell](#editing-a-cell) |
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
-| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) is beside it |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) or [another pane](#results-side-by-side) is beside it |
+| `Ctrl-w v` / `Ctrl-w s` | `Space \|` / `Space -` | [Hold a copy of these rows](#results-side-by-side) in a pane beside this one, or under it |
+| `Ctrl-w w` / `Ctrl-w W` | `F6` / `Shift-F6` | Go to the next pane, or the previous |
+| `Ctrl-w q` | `Space k` | Close the pane, its tab kept |
 | `Tab` | `Tab` | Go to [the schema's sidebar](#the-schemas-sidebar), showing it if it is hidden |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
@@ -623,7 +839,12 @@ Outside the query box:
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+| `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
+| `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
+| `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
+| `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
+| `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 ~~`Space l`~~ `Space L` moves the level since ShoalCtlImprovements was put onto ScanSupport (2026-12-30), as `Space l` goes
@@ -642,6 +863,12 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
+| `y` | `Space y` | [Copy](#copying-to-the-clipboard) what is selected, or the cell, to the clipboard as TSV |
+| `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
+| `D` | `Space =` | [Mark what differs](#results-side-by-side) from the pane left last, or stop |
+| `T` | `Space T` | [Scroll together](#results-side-by-side) with the pane left last, or stop |
+| `W` | `Space W` | [Run these rows' query again every 2s](#watching-a-query), or stop |
+| `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
@@ -660,9 +887,9 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole), then clear the [exports](#exporting-rows) that ended |
 
-What is selected is [summed](#a-selected-columns-summary) in the status bar.
+What is selected is [summed](#a-selected-columns-summary) in the status bar, and `y` (`Space y`) [copies it](#copying-to-the-clipboard) to the clipboard.
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects), [an export's](#exporting-rows)
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [the stats tab](#the-stats-tab), [a download's path](#downloading-objects), [an export's](#exporting-rows)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
 And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
@@ -727,6 +954,7 @@ In the query box, in both presets:
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-o` | List [the saved queries](#saved-queries) |
 | `Ctrl-s` | [Save the query](#saved-queries) under a name |
+| `Ctrl-k` | Open [the palette](#the-palette) |
 | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed write or operation, or else leave the query box |
 
@@ -763,6 +991,47 @@ While the saved queries are listed:
 | `Esc` / `Ctrl-c` | Close the list |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
+While the sessions are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next session found |
+| `Up` / `Ctrl-p` | Previous session found |
+| `Enter` | Resume it, running nothing; while its description is typed, keep that |
+| `Ctrl-e` | Say what it is for |
+| `Ctrl-d` | Delete it, the second time in a row |
+| `Esc` / `Ctrl-c` | Close the list; while a description is typed, leave the one there was |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the themes are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next theme found, drawn at once |
+| `Up` / `Ctrl-p` | Previous theme found, drawn at once |
+| `Enter` | Keep it for this session, unless its file has nothing to draw |
+| `Esc` / `Ctrl-c` | Close the list, and go back to the theme there was |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the palette is open:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next found |
+| `Up` / `Ctrl-p` | Previous found |
+| `Enter` | Do the action, or open the table, the bucket or the saved query |
+| `Esc` / `Ctrl-c` | Close it |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the menu of a cell is open:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` / `j` | Next action |
+| `Up` / `Ctrl-p` / `k` | Previous action |
+| `Enter` | Do it |
+| `Esc` / `Ctrl-c` | Close the menu |
+
 While a query is given its name:
 
 | Key | Action |
@@ -774,7 +1043,8 @@ While a query is given its name:
 
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
 leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
-alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ `Ctrl-k` types no `k`, and moves nothing. `Ctrl-j` starts a line.
+alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ ~~`Ctrl-k` types no `k`, and moves nothing~~ `Ctrl-l` types no `l`, and moves nothing. `Ctrl-j` starts
+a line, and `Ctrl-k` opens [the palette](#the-palette).
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -782,7 +1052,75 @@ nothing on offer, so the first `Enter` submits. Type a trailing space and the me
 with `AND`/`OR`/`LIMIT`/`;` — there, `Esc` then `Enter` runs it, or accept `;` and press `Enter`,
 since a terminated query has nothing left to suggest.
 
-Mouse clicks are captured and routed to panes (`app.rs:472`).
+~~Mouse clicks are captured and routed to panes (`app.rs:472`).~~ The mouse does what the next section says.
+
+## The mouse
+
+A click focuses the query box or a pane, picks a tab, and goes to a line of [the sidebar](#the-schemas-sidebar), and the wheel scrolls
+what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](code:shoalctl/src/components/tab/grid.rs::Grid::hit)):
+
+| Mouse | Over an answer's rows |
+| --- | --- |
+| Click a cell | Go to it. In select mode the selection grows to it, as a move's does |
+| Click a row's number | Go to the row, in the column the cursor was in |
+| Double click a cell | [Edit it](#editing-a-cell) |
+| Right click a cell | Go to it and open [its menu](#the-menu-of-a-cell) |
+| Click a column's name | [Sort the rows loaded](#sorting-the-rows-loaded) by it |
+| Drag the line right of a column's name | Make the column wider or narrower |
+
+- **With [several panes](#results-side-by-side) a click goes to the pane it is in**, then does there what it does. The wheel scrolls the pane
+  under it and leaves the keys where they are.
+- **It works on [rows a field a line](#a-row-shown-whole) and on the row shown whole beside the cells too**, where a click goes to the
+  field. A histogram and a route have no cell to go to.
+- **A click asks a scan for no page**, since it goes only to what is on the screen.
+- **Clicking away from a cell being edited stages it**, as `Enter` does. If its field cannot hold what was typed, the cell stays open
+  and says why, and the click does nothing else.
+- **Two clicks are a double click where the second is at the place of the first within 0.4 s**, with nothing pressed between them. It is
+  told by the place and not the cell, since the first may scroll a cut column into view under the pointer.
+- **A column you drag keeps its width**, whatever values come after, from 3 up to what the pane has room for. That is past the 40 a
+  column is given by itself. A new query's columns start over.
+- **A click on a [notice](#notices) goes to its tab**, unless a menu or an open list is over it.
+- **What is drawn over the rows takes the click**: a preview, a form, an export's path, or an open list, which a click outside the box closes.
+
+### The menu of a cell
+
+A right click on a cell, or `m` (`Space m` in the plain preset), lists what can be done to it, each with the key that does it
+without the menu ([`Tab::menu_actions`](code:shoalctl/src/components/tab.rs::Tab::menu_actions)). A click on one does it, and one anywhere else
+only closes the menu.
+
+**It lists only what fits**: [an edit](#editing-a-cell) for an update field, each [query a value implies](#from-a-value-to-a-query) for the
+fields whose role it goes by, and a copy or a delete of a row that has its key. [A session that may not write](#a-session-that-may-not-write)
+is offered no write. A key pressed without the menu still says why it cannot be done. It is
+also where a selection is [copied](#copying-to-the-clipboard) as CSV, JSON or `INSERT`s, which have no keys.
+
+A right click drops the selection to its cell. The key keeps it, so deleting from the menu it opens is of every row selected.
+
+### Sorting the rows loaded
+
+A click on a column's name sorts the rows by it, the least first. Another reverses them, and a third puts them back as they came. `s`
+does the same to the cursor's column. The column is marked `▲` or `▼`, and the line under the rows says whose order it is
+([`Sorted`](code:shoalctl/src/components/tab/sort.rs::Sorted)):
+
+```text
+#  │ id │ title  │ score ▼
+3  │  7 │ Ronin  │     9
+1  │  1 │ Heat   │   8.2
+2  │  4 │ Alien  │ NULL
+the rows loaded sorted here by score, descending · 3 rows so far, more as you move down
+```
+
+- **It is of the rows loaded, and not of the table.** It reads nothing. The least of a table is [an aggregate's](#an-aggregates-running-total)
+  to find, and a table is read in an order only by its declared one.
+- **A scan's next page is sorted in among the rows there are.** The cursor stays on its row, and that on its line of the screen where
+  there are rows enough. A block or whole rows selected are dropped, and that is said, if other rows came between them.
+- **Numbers sort by value, whole ones exactly**, and strings by their characters, capitals first. No value is last either way. Rows with the
+  same value stay in the order they came in.
+- **An edit, a delete and an answer still to come stay with their row**, since a row keeps its number and only its place changes. The number
+  drawn beside a row is still its own, the one the menu's title and a refused write name it by. A row whose sorted value was changed goes where the new one is.
+- **An [export](#exporting-rows) of the rows shown is in the order shown.** One that runs its query again is in the query's own order, and its
+  prompt says so.
+- Sorting 10,000 rows, the most a scan's grid keeps, took 0.8 ms, and a million of a `SELECT`'s 0.10 s by a number and 0.25 s by a string,
+  one run each (a release build on jove, 2026-12-24). The UI waits for it.
 
 ## The cluster tab
 
@@ -868,6 +1206,39 @@ only to a node whose `Members` frame lists it in `admin_mutations`. The model dr
 section, a line a pool from `pool_status` - its readiness and what it is short of, its devices
 serving, its free bytes, its moves and the placement groups still to move, its stale positions,
 and when its light and deep scrubs last finished - and ends the wire line with the schema the cluster committed.
+
+## The stats tab
+
+Since 2026-12-24, `Space s` (plain `Space S`) opens a tab that draws what
+[`shoaladm stats`](../features/stats-tui.md#a-full-screen-view-and---basic) draws: the [home tab](../features/query-figures-home-tab.md),
+a screen for each group of metrics, a chart on its own and the page that explains them. The screens are `shoaladm`'s own code
+([`Screen`](code:shoaladm/src/cluster/stats/screen.rs::Screen) and [`render`](code:shoaladm/src/cluster/stats/view.rs::render)), so a
+figure is drawn the same in both, inside this tab's border. There is one such tab: the key goes back to it if it is open. It has no query box.
+
+**It is read only while it is shown**, every two seconds, as `shoaladm stats` is. Behind another tab it asks nothing, and shown
+again it asks at once. Whether it is shown is what the last frame drew, so every way of leaving a tab counts. The read is of the
+control leader over the connections the session has, signed in as it is, wherever `SET NODE` pins its queries. One that failed is said
+over the last figures, and one unanswered for ten seconds is said to be and waited for, with no other sent.
+
+**It is titled** by the inventory's name for the cluster, and by the address where `--addr` opened it. A member with no hostname is
+called what the inventory called it, or by its id where there is none.
+
+**Its keys are `shoaladm stats`' own** in both presets, while the tab has the keys. They are the keymap's `stats` context, so
+[settings](#settings) change them, and the foot and the help page name them as they are bound:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift-Tab` | The next or previous screen. In any other tab `Tab` goes to [the sidebar](#the-schemas-sidebar), which `Space b` still does here |
+| `1` to `9` | A screen by its number, home first |
+| arrows / `h` `j` `k` `l` | Select a chart, or with one on its own show the previous or next |
+| `Space f` | The selected chart on its own, and every one again |
+| `[` `-` / `]` `+` `=` | A shorter or a longer window: 1, 5, 15 or 30 minutes |
+| `p` | Freeze the picture, or let it move |
+| `?` / `F1` | Explain the view and every figure |
+| `PageUp` / `PageDown`, `Home` / `End`, the wheel | Scroll that page. The wheel selects a chart where it is closed |
+| `Esc` | Close that page, or the chart on its own |
+
+So `-` closes no tab here, as it does elsewhere in vim: `Space p` does.
 
 ## Autocompletion
 
@@ -1285,6 +1656,7 @@ answer with no rows in it, is still scrolled by its lines.
   beside the rows ([Editing a cell](#editing-a-cell)). The values the rows arrived as are kept under them.
 - **A row that was deleted is struck through**, and one whose delete was refused is red ([Inserting and deleting
   rows](#inserting-and-deleting-rows)).
+- **A click goes to a cell, and a column's name sorts by it** since 2026-12-24 ([The mouse](#the-mouse)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
@@ -1321,7 +1693,7 @@ While the path is typed, in both presets:
 - **A scan is run again to its end**, so the 10,000 rows its grid keeps do not cut it. So are a `LIST` and an ordered `SCAN`, each held
   to its own `LIMIT`. It is the statement that was run, whatever the query box holds by now.
 - **An answer that came whole is written as it is shown for ten minutes**, and run again after
-  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)): a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
+  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)), in the order it is [sorted in](#sorting-the-rows-loaded) if it is: a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
   since are left out, and staged edits are not in the file. A `SELECT` that finds no row when it is run again writes no file.
 - **Over a bucket's tree it is the whole bucket's listing**, a row an object, whichever directory is shown.
 - **It is never held whole.** A page is written before the next is asked for. 100,000 rows held at most 0.9 MB at once, as 10,000 did, in a
@@ -1349,6 +1721,34 @@ the second time.
 A hundred thousand movies, 49.2 MiB as NDJSON, took 3.6 s (jove, 2026-12-24, two runs by hand, the node and the UI in one debug build).
 
 An [`IMPORT`](#importing-rows) reads any of the three back.
+
+### Copying to the clipboard
+
+Since 2026-12-24 `y` (`Space y` in the plain preset) copies what is selected, or the cell under the cursor, to your clipboard as TSV. [The menu of a cell](#the-menu-of-a-cell)
+and [the palette](#the-palette) copy it as CSV, JSON or `INSERT`s too. Those three have no key until you [bind one](#settings), as
+`copy_csv`, `copy_json` and `copy_inserts` of `grid` ([`Tab::copied`](code:shoalctl/src/components/tab.rs::Tab::copied)):
+
+| Copied as | What it is |
+| --- | --- |
+| TSV | The values alone, a tab between two and a line a row. No value is nothing at all. One with a tab, a line's end or a quote at its start is quoted, as a spreadsheet reads it. **One cell alone is its bare text** |
+| CSV, JSON | What [an export](#exporting-rows) of the same columns writes, CSV's line of names with it |
+| `INSERT`s | The whole of each row selected, whichever of its columns are, a statement a row. **Each replaces a row that has its key** |
+
+It is sent by OSC 52, a sequence the terminal takes and puts in the clipboard of the machine it runs on
+([`Clipboard::copy`](code:shoalctl/src/clipboard.rs::Clipboard::copy)). So it reaches yours over ssh, and through a multiplexer.
+
+- **A copy is whole or is not made.** A terminal drops a sequence longer than it takes, or cuts it, and says neither. So one past 100,000 bytes, about
+  75 KB of text, is refused, and what is said names its size, the limit and the key that exports to a file. `clipboard_limit` in [the
+  settings](#settings) moves the limit, for a terminal that takes more.
+- **tmux needs `set-clipboard on`.** Its default, `external`, drops what a program copies without a word, so shoalctl asks tmux at each copy and refuses
+  one it would drop, naming the command that turns it on. zellij passes copies on as it comes.
+- **Rows are copied in the order they are drawn**, [sorted here](#sorting-the-rows-loaded) or not. As in an export, one deleted since is left out, and
+  edits staged are not in it, which is said.
+- **`INSERT`s need every field of the table.** A projection's rows, a total, or a value SHQL has no literal for is refused by name. A session that
+  may not write can copy them, since it writes nothing.
+
+Copied by hand on 2026-12-24 (jove) in tmux 3.6 and in zellij 0.45.1 inside it: 74,000 bytes of text came through each whole. The rows of three movies, deleted and then
+written again from their copied `INSERT`s, were the same rows. No terminal's own clipboard was read, only tmux's buffer.
 
 ### Importing rows
 
@@ -1446,6 +1846,86 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
   since 2026-12-24.
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
+
+### Results side by side
+
+Since 2026-12-24 results are shown in several panes, so a result before a change is beside the one after it. Run a query, split the pane, run
+it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs::Matched)):
+
+```text
+┌Film · Results──────────────────┐┌Film (held) · Results───────────┐
+│  # │ id │ title      │ score   ││  # │ id │ title      │ score   │
+│  1 │  1 │ Heat       │   8.2   ││  1 │  1 │ Heat       │   8.2   │
+│≠ 2 │  4 │ Alien      │   8.5   ││≠ 2 │  4 │ Alien      │   8.4   │
+│                                ││+ 3 │  5 │ Brazil     │   7.9   │
+│+ 3 │  7 │ Ronin      │   7.3   ││                                │
+│compared with Film (held): 1 only here, 1 only there, 1 differs · 3 rows
+```
+
+- **A split holds a copy of the rows as they are**, in a tab of its own labelled `(held)`, and the keys stay where they were
+  ([`Tab::held_copy`](code:shoalctl/src/components/tab.rs::Tab::held_copy)). It has no edit staged in the first, and a scan goes on in the first alone:
+  the copy's line says that there was more to read. A query run in it makes it a tab like any other. With no rows to hold, the new pane has an empty tab.
+- **There may be any number of panes**, each split again either way until a half would have under 24 columns or 7 lines. Moving to the next tab goes past
+  those that other panes show, and opening one of them goes to its pane. A tab closed takes its pane with it, and a pane closed keeps its tab.
+- **`D` compares with the pane left last**, which after a split is the copy, and **`T` only scrolls the two together**. The same key again stops it, and so
+  does either tab leaving its pane. A third pane may be gone to meanwhile.
+- **Rows are matched by their keys**: every partition and sort field of a row, the path of an object, the value of a group. Both are drawn in the order
+  of the pane with the keys, a sort there too, and **a row only one has is an empty line in the other**.
+- **Each mark is a character and not only a colour**: `+` for a row the other does not have, `≠` for one with a value that differs, whose cell is magenta, and
+  `?` for one the other may have. **`+` is only said where the other result is whole.** A scan with more to read, or that let its earliest rows go, may
+  have the row, so it is `?` until the scan ends.
+- **Values are compared as they arrived**, by the names of their columns. An edit staged is no difference until it is sent and read again. A column only one of
+  them has is named under the rows.
+- **Two results with no key in common are not compared**, and it is said why: rows of two tables, or a projection without its whole key. `T` goes line by line
+  with those.
+- **A move near the end asks both scans for their next page**, and a page's arrival asks for none, as [ever](#paging-a-scan).
+- Rows [a field a line](#a-row-shown-whole) have the marks, and no empty lines, since a row's height is its own.
+
+Matching 10,000 rows with 10,000, which each page of a scan compared does again, took about 11 ms of a frame (an unoptimized build on jove, one run,
+2026-12-24). The UI waits for it.
+
+### Watching a query
+
+`WATCH 5s <SELECT, SCAN or LIST>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
+([`Watch`](code:shoalctl/src/components/tab/watching.rs::Watch)). It is shoalctl's own statement and never reaches a node. The interval is written as a
+deadline is, `500ms`, `5s` or `2m`, is 2s if left out, and is 100ms at least. **`W` (plain `Space W`) watches the query the rows shown answer, every 2s**, and
+stops a watch:
+
+```text
+┌Results (watching every 1s · run 9)───────────────────
+│  # │ keyword │ order │ title         │   id
+│* 1 │ alien   │ b     │ ALIENS (1986) │  679
+│+ 2 │ alien   │ c     │ Alien 3       │ 8077
+│1 row gone · 2 rows · 172 B · 1.9ms
+```
+
+- **What changed is marked for three runs**: a value that changed is bold green, with `*` by its row's number, and a new row has a `+`. The rows gone are
+  counted under the rest ([`Changes`](code:shoalctl/src/components/tab/watching.rs::Changes)). While two panes are [compared](#results-side-by-side), that comparison's marks are drawn instead.
+- **Rows are matched by their keys**, as a comparison's are, and the cursor stays on its row wherever the next run has it, in a sorted grid too. An answer
+  without its whole key is matched by whole rows, so a row that changed is one gone and one new.
+- **A run never overlaps the one before it.** The next is waited for only once a run has ended, and begins at the next whole interval since that one began. So a
+  run of 7 s watched every 5 s begins every 10. One that has been out for a second, or for the interval where that is shorter, is said to be in the title.
+- **A run is shown whole.** The rows before stay up until all of the next are in.
+- **A `SCAN` of rows and a `LIST` with no `LIMIT` get one of 1,000.** One that is written is kept, whatever it is, and every row to it is read and held in memory
+  at each run. An aggregate reads its table to the end each time. **Where a run met its limit, a row the next does not have is not said to be gone**, and one
+  it did not have is marked `?`, not `+`, since it may have been past the limit.
+- **No run replaces rows that something is being done to**: with an edit staged or being sent, a cell or a row being typed, a write previewed or cells
+  selected, the title says `held while edits are staged`, or whichever it is, and no run is sent. One that was out already is dropped.
+- **A later run that fails is said under the rows**, which stay up, and the next is tried, so a watch goes on over a node that restarts. A first run that fails
+  ends the watch. A `SELECT` that finds no row is no failure here: its row can be waited for.
+- **It goes on in a tab that is not shown**, whose label has a `↻`. It ends with the key, `Ctrl-c`, anything else run in its tab, or its tab closing.
+- **The history has one entry a watch**, ended by its first answer, and an export or a held copy is of the query and not of the watch.
+
+An aggregate's past totals are drawn under it, a line a column
+([`Trail`](code:shoalctl/src/components/tab/trail.rs::Trail)):
+
+```text
+│* 1 │       29
+│COUNT(*) ▁▁▁▂▃▄▄▆▆█ least 20 · greatest 29 · +2
+```
+
+The line is drawn from the least to the greatest of the last 512 runs, with the newest last, and what a whole number changed by since the run before is said after
+them. A run that failed leaves a gap. A total [by group](#a-count-by-group) has the marks and no such line.
 
 ### Paging a scan
 
@@ -2029,7 +2509,8 @@ say they have a protocol they cannot draw, so the terminal is asked its name too
 | Konsole | half blocks |
 | any other, or one that gives no name | sixel if it says it has it, else half blocks |
 
-Half blocks are two pixels a character, coarse, and need only 24-bit colour.
+Half blocks are two pixels a character, coarse, and need only 24-bit colour. Under `NO_COLOR` they are refused by name and the object is
+shown as hex, since they are nothing else ([Themes](#themes)). A terminal with a protocol still draws the image.
 
 - **An image is read whole**, since a part of one can't be drawn: its first 64 KiB, then the rest with no key pressed.
 - **One larger than 16 MiB ([`IMAGE_BOUND`](code:shoalctl/src/images.rs::IMAGE_BOUND)) or of more than 128 million pixels
@@ -2085,7 +2566,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 24, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2113,6 +2594,9 @@ rows.
 - [A route](#what-a-query-cost-and-where-it-went) is the client's guess and not a trace: it names no node that answered a `SELECT`, no hop between
   nodes and no time spent on one. A script's output, a form's insert and an edit say no time or bytes. Nothing completes the statement
   after `EXPLAIN`, and a tree has no pane of its listing's pages.
+- [A watch](#watching-a-query) asks for its whole answer each time, since no node tells a client what changed. An unordered `SCAN` held to a limit reads the same
+  rows each run only while the tablets before it stay as they are. A bucket is watched as rows and not as its tree.
+- [A notice](#notices) is drawn in the terminal alone: it rings no bell and sends no desktop notification. How long it is up cannot be set.
 - [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
   no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is
@@ -2137,6 +2621,21 @@ rows.
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
+- [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
+  [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
+  where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
+- ~~[Panes](#results-side-by-side) are not kept once the UI is closed~~ [Panes](#results-side-by-side) are kept with [their session](#resuming-a-session)
+  since 2026-12-24, and no key goes to the next difference. The cursor's own keys go over the rows of the
+  pane they are in, so a run of rows only the other has is gone past by a page, the wheel, or from the other pane. Two stacked panes of unequal height
+  may be some lines apart, so that the cursor's line is on the screen in both.
+- [A session](#resuming-a-session) keeps no rows, no staged edit and nothing a `SET` changed. Its tabs are not resumed one at a time. What exiting
+  prints names `shoalctl`, also from a program that has the UI as a command of its own.
+- [The mouse](#the-mouse) drags no selection, and a column's name has no menu. [A bucket's tree](#browsing-a-bucket) takes only the wheel. While
+  the mouse is captured, the terminal selects text only with its own key held, often `Shift`.
+- [A copy](#copying-to-the-clipboard) is said once it is sent, since no terminal answers whether it took it. One with OSC 52 turned off drops it, and so does a tmux
+  this program is not itself inside, such as one you ssh out of, without `set-clipboard on`. A bucket's tree copies nothing.
+- [A sort](#sorting-the-rows-loaded) is by one column, and a new query's rows start unsorted. A time, an enum and a list are sorted as their
+  text is.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
   it does.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars

@@ -24,6 +24,7 @@ use shoal::shared::responses::{GetRows, Response, ResponseAction, ResponseError}
 use shoal::traits::{PartitionKeySupport, QuerySupport, RkyvSupport};
 use shoalctl::app::App;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -118,6 +119,8 @@ pub struct Asked {
     pub reads: Vec<ReadOptions>,
     /// The hash of the key of each get that carried none
     pub gets: Vec<u64>,
+    /// How many gets came while they were held back
+    pub waiting: usize,
 }
 
 /// What a stub node took a bundle with no read options as
@@ -126,8 +129,8 @@ enum Write {
     Insert(bool, Film),
     /// A delete, whether it was held to its row, and the hash of its key
     Delete(bool, u64),
-    /// A get with no options, as one of the query box is sent, and the hash of its key
-    Read(u64),
+    /// A get with no options, as one of the query box is sent, and the hashes of its keys
+    Read(Vec<u64>),
     /// Anything else, which these tests send as an update
     Update,
 }
@@ -149,7 +152,7 @@ fn asked_for(query: &ArchivedEditDbQueryKinds) -> Write {
             ArchivedUnsortedWrite::Delete { partition_key, .. } => Write::Delete(true, partition_key.to_native()),
             ArchivedUnsortedWrite::Update(_) => Write::Update,
         },
-        ArchivedUnsortedQuery::Get(get) => Write::Read(get.partition_keys[0].to_native()),
+        ArchivedUnsortedQuery::Get(get) => Write::Read(get.partition_keys.iter().map(|key| key.to_native()).collect()),
         _ => Write::Update,
     }
 }
@@ -188,6 +191,10 @@ pub struct Node {
     pub fails: Arc<Mutex<HashMap<u64, ErrorCode>>>,
     /// What each bundle of inserts takes one of before any of it is put, as many as there can be unless a test holds them back
     pub gate: Arc<Semaphore>,
+    /// What each get of the query box takes one of before it is answered, as many as there can be unless a test holds them back
+    pub reads_gate: Arc<Semaphore>,
+    /// Whether it refuses each get of the query box
+    pub refuses_gets: Arc<AtomicBool>,
 }
 
 impl Node {
@@ -278,6 +285,15 @@ impl Node {
                 }
                 continue;
             }
+            // a get counts as asked while it is held back
+            if matches!(first, Write::Read(_)) {
+                // whether it is held is asked by taking one, since a test may hold them back between a look and a take
+                let taken = self.reads_gate.try_acquire().map(tokio::sync::SemaphorePermit::forget);
+                if taken.is_err() {
+                    self.asked.lock().unwrap().waiting += 1;
+                    self.reads_gate.acquire().await.expect("the gate is never closed").forget();
+                }
+            }
             // what it was asked is kept, and neither lock is held over what is waited for below
             let data = {
                 let mut asked = self.asked.lock().unwrap();
@@ -300,10 +316,16 @@ impl Node {
                                 ResponseAction::Delete(true)
                             }
                         }
-                        Write::Read(key) => {
-                            asked.gets.push(key);
-                            let row = rows.iter().find(|row| row.get_partition_key() == key).cloned();
-                            ResponseAction::Get(row.map(|row| GetRows::single(7, vec![row])))
+                        Write::Read(_) if self.refuses_gets.load(Ordering::SeqCst) => {
+                            asked.gets.push(0);
+                            ResponseAction::Error(ResponseError::new(ErrorCode::Shedding, "as the test said"))
+                        }
+                        Write::Read(keys) => {
+                            // a bundle counts once, by its first key
+                            asked.gets.push(keys[0]);
+                            let found: Vec<Film> =
+                                keys.iter().filter_map(|key| rows.iter().find(|row| row.get_partition_key() == *key)).cloned().collect();
+                            ResponseAction::Get((!found.is_empty()).then(|| GetRows::single(7, found)))
                         }
                         Write::Update => {
                             let stale = holds(b"Stale");
@@ -349,7 +371,7 @@ impl Session {
     pub async fn over(films: &[Film], reads: Vec<Film>, answers: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
         let addr = listener.local_addr().expect("a bound listener has an address").to_string();
-        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default(), fails: Arc::default(), gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) };
+        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default(), fails: Arc::default(), gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), reads_gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), refuses_gets: Arc::default() };
         // take every connection the client's pool opens
         let serving = node.clone();
         tokio::spawn(async move {

@@ -10,6 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use deepsize2::DeepSizeOf;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
@@ -29,7 +30,7 @@ use shoal::traits::QuerySupport;
 use shoalctl::app::App;
 use shoalctl::components::{End, Paging};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -77,6 +78,8 @@ struct Counting {
     asked: Arc<AtomicU64>,
     /// The page it refuses, from one, if it refuses any
     refuses: Option<u64>,
+    /// The rows each page of a count comes to
+    a_page: Arc<AtomicU32>,
 }
 
 impl Counting {
@@ -86,7 +89,7 @@ impl Counting {
     ///
     /// * `answers` - The pages it may answer from the start
     fn of(answers: usize) -> Self {
-        Counting { answers: Arc::new(Semaphore::new(answers)), asked: Arc::default(), refuses: None }
+        Counting { answers: Arc::new(Semaphore::new(answers)), asked: Arc::default(), refuses: None, a_page: Arc::new(AtomicU32::new(ROWS_COUNTED)) }
     }
 }
 
@@ -133,22 +136,23 @@ fn half_read(page: &ScanPage) -> ScanAnswer {
     }
 }
 
-/// The answer to a page of a count: a tenth of the tablets read, and a thousand rows counted in them
+/// The answer to a page of a count: a tenth of the tablets read, and some rows counted in them
 ///
 /// # Arguments
 ///
 /// * `page` - The page
-fn tenth_counted(page: &ScanPage) -> ScanAnswer {
+/// * `rows` - How many rows
+fn tenth_counted(page: &ScanPage, rows: u32) -> ScanAnswer {
     let tablets: Vec<u16> = page.tablets.iter().collect();
     // rounded up, so the last page is the one with fewer
     let read = TABLET_COUNT.div_ceil(COUNT_PAGES as usize).min(tablets.len());
     let ended = if read == tablets.len() { ScanEnded::Tablets } else { ScanEnded::Work };
     ScanAnswer {
         reached: Some(tablet_range(tablets[read - 1]).1),
-        rows_read: ROWS_COUNTED,
-        partitions_read: ROWS_COUNTED,
-        rows_out: ROWS_COUNTED,
-        partitions_out: ROWS_COUNTED,
+        rows_read: rows,
+        partitions_read: rows,
+        rows_out: rows,
+        partitions_out: rows,
         ..ScanAnswer::empty(page.page, page.body, ended)
     }
 }
@@ -181,7 +185,7 @@ fn tenth_grouped(page: &ScanPage, at: u64) -> Vec<u8> {
         chunks: 1,
         body_len: body.len() as u64,
         partitions_out: 0,
-        ..tenth_counted(page)
+        ..tenth_counted(page, ROWS_COUNTED)
     };
     // the answer opens the stream its body follows on, whole in one frame
     let max = protocol::DEFAULT_MAX_FRAME_BYTES;
@@ -236,7 +240,7 @@ async fn serve(mut sock: TcpStream, counting: Counting) -> std::io::Result<()> {
                 let answer = if counting.refuses == Some(at) {
                     error_preamble(&page.page, ErrorCode::Unauthorized, 0, max).expect("a refusal's frame").to_vec()
                 } else {
-                    tenth_counted(&page).encode(max).expect("an answer's frame").to_vec()
+                    tenth_counted(&page, counting.a_page.load(Ordering::SeqCst)).encode(max).expect("an answer's frame").to_vec()
                 };
                 sock.write_all(&answer).await?;
             }
@@ -550,4 +554,54 @@ async fn a_count_by_group_that_ends_early_keeps_its_groups() {
     let (mut app, mut terminal) = asked(&counting, BY_TITLE).await;
     let drawn = until_said(&mut app, &mut terminal, "partial total, refused: Unauthorized, 602 groups").await;
     assert!(drawn.iter().any(|line| line.contains("everywhere") && line.contains("1000")), "{drawn:#?}");
+}
+
+/// Draw a UI until its first tab's watch has ended so many runs, and hand back its lines
+///
+/// # Arguments
+///
+/// * `app` - The UI
+/// * `terminal` - The terminal it draws on
+/// * `runs` - How many
+async fn watched(app: &mut App<PagesDbClient>, terminal: &mut Terminal<TestBackend>, runs: u64) -> Vec<String> {
+    let ended = async {
+        while app.tabs.tabs[0].watch.as_ref().expect("it is still watched").runs() < runs {
+            app.step(terminal).await.expect("failed to draw");
+        }
+    };
+    tokio::time::timeout(PATIENCE, ended).await.expect("the run never ended");
+    terminal.draw(|frame| app.render(frame)).expect("failed to draw");
+    lines(terminal)
+}
+
+/// A watched count keeps what it came to at each run and draws it under the total, with a gap for a run that failed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_count_draws_its_past() {
+    // the third run is refused at its first page
+    let counting = Counting { refuses: Some(2 * COUNT_PAGES + 1), ..Counting::of(COUNT_PAGES as usize) };
+    let (mut app, mut terminal) = asked(&counting, "WATCH 100ms SCAN COUNT(*) FROM Movie").await;
+    let drawn = watched(&mut app, &mut terminal, 1).await;
+    assert!(drawn.iter().any(|line| line.contains("▄ least 10000 · greatest 10000")), "{drawn:#?}");
+    // each run is let only once what it counts is set
+    let mut run = async |rows: u32, pages: u64, runs: u64| {
+        counting.a_page.store(rows, Ordering::SeqCst);
+        counting.answers.add_permits(pages as usize);
+        watched(&mut app, &mut terminal, runs).await
+    };
+    let drawn = run(1_007, COUNT_PAGES, 2).await;
+    assert!(drawn.iter().any(|line| line.contains("▁█ least 10000 · greatest 10070 · +70")), "{drawn:#?}");
+    // a refusal leaves the total up, and says so under it
+    let drawn = run(1_007, 1, 3).await;
+    assert!(drawn.iter().any(|line| line.contains("10070")), "{drawn:#?}");
+    assert!(drawn.iter().any(|line| line.contains("the last run failed")), "{drawn:#?}");
+    let drawn = run(1_003, COUNT_PAGES, 4).await;
+    assert!(drawn.iter().any(|line| line.contains("▁█ ▄ least 10000 · greatest 10070")), "{drawn:#?}");
+    assert!(!drawn.iter().any(|line| line.contains("the last run failed")), "{drawn:#?}");
+    // the bars are told from what is said beside them
+    let (at, line) = drawn.iter().enumerate().find(|(_, line)| line.contains("▁█ ▄ least")).expect("it was found above");
+    // past the pane's border, which a line is without
+    let bar = line.chars().take_while(|c| *c != '█').count() + 1;
+    let buffer = terminal.backend().buffer();
+    let colour = |x: usize| buffer[(u16::try_from(x).unwrap(), u16::try_from(at).unwrap())].fg;
+    assert_eq!((colour(bar), colour(bar + 4)), (Color::Green, Color::DarkGray));
 }

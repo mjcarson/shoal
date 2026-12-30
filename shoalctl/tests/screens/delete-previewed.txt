@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Delete (# to # of #)─┐
+[Magenta]│[White]--- preview: enter deletes, esc forgets --- [Magenta]│
+[Magenta]│[White]# objects, # B, of Posters/ [Magenta]│
+[Magenta]│[DarkGray]whatever is at a path by then is deleted, and nothing brings it back[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] # B c [Magenta]│
+[Magenta]│[White] # B a [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[DarkGray]┌Transfers (esc clears them)─┐
+[DarkGray]│[Green]✓ /tmp/shoalctl-screens-#/downloads/a # object downloaded, # B read in #t[] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

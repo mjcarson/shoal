@@ -2,10 +2,12 @@
 //!
 //! A `Stats` read ([F52](../../docs/src/features/cluster-stats.md)) answers every member's partitions and bytes a table,
 //! and its objects and bytes a bucket, with no scan. [`Read`] sums them over the members, [`Figures`] keeps the last
-//! sum that is of them all, and [`poll`] reads them again while the schema's sidebar is shown.
+//! sum that is of them all, and [`poll`] reads them again while the schema's sidebar is shown. A stats tab is given each
+//! answer whole, by [`poll_stats`].
 
 use kanal::AsyncSender;
 use shoal::client::Shoal;
+use shoal::shared::identity::NodeId;
 use shoal::traits::QuerySupport;
 use shoaladm::cluster::StatsModel;
 use shoaladm::cluster::stats::{duration, live, routed_stats};
@@ -13,11 +15,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::AppEvent;
 
 /// How long is left between two reads of the figures
 const EVERY: Duration = Duration::from_secs(5);
+
+/// How long is left between two reads of a stats tab's figures, as `shoaladm stats` leaves
+pub const STATS_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a read goes unanswered before the figures it is to replace are said to be stale
 const SILENT: Duration = Duration::from_secs(10);
@@ -175,7 +181,47 @@ impl Figures {
     }
 }
 
-/// Read the figures every few seconds while they are shown, until the UI is gone
+/// Read the figures every few seconds while the schema's sidebar is shown, until the UI is gone
+///
+/// # Arguments
+///
+/// * `shoal` - The client to read through
+/// * `shown` - Whether the figures are shown
+/// * `app_tx` - Where each read goes
+pub async fn poll<S>(shoal: Arc<Shoal<S>>, shown: watch::Receiver<bool>, app_tx: AsyncSender<AppEvent<S>>)
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let post = |answer: Result<StatsModel, String>| AppEvent::Figures { read: answer.map(|model| Read::of(&model)) };
+    read_while_shown(shoal, shown, EVERY, app_tx, post).await;
+}
+
+/// Read the figures every other second while a stats tab is shown, until it is closed
+///
+/// # Arguments
+///
+/// * `shoal` - The client to read through
+/// * `names` - What the deployment called each node, for a member whose figures carry no hostname
+/// * `tab_id` - The tab
+/// * `shown` - Whether the tab is shown
+/// * `app_tx` - Where each answer goes
+pub async fn poll_stats<S>(
+    shoal: Arc<Shoal<S>>,
+    names: BTreeMap<NodeId, String>,
+    tab_id: Uuid,
+    shown: watch::Receiver<bool>,
+    app_tx: AsyncSender<AppEvent<S>>,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let post = |answer: Result<StatsModel, String>| AppEvent::Stats {
+        tab_id,
+        answer: answer.map(|model| model.with_names(&names)),
+    };
+    read_while_shown(shoal, shown, STATS_EVERY, app_tx, post).await;
+}
+
+/// Read the figures again and again while they are shown, until whoever shows them is gone
 ///
 /// A read has no deadline of its own, and one dropped would leave the client waiting on its answer for good. So one that
 /// goes unanswered is said to, and waited for still, and no other is sent meanwhile.
@@ -184,33 +230,38 @@ impl Figures {
 ///
 /// * `shoal` - The client to read through
 /// * `shown` - Whether the figures are shown
-/// * `app_tx` - Where each read goes
-pub async fn poll<S>(shoal: Arc<Shoal<S>>, mut shown: watch::Receiver<bool>, app_tx: AsyncSender<AppEvent<S>>)
-where
+/// * `every` - How long is left between an answer and the next read
+/// * `app_tx` - Where each answer goes
+/// * `post` - The event an answer, or why there is none, is posted as
+async fn read_while_shown<S, P>(
+    shoal: Arc<Shoal<S>>,
+    mut shown: watch::Receiver<bool>,
+    every: Duration,
+    app_tx: AsyncSender<AppEvent<S>>,
+    post: P,
+) where
     S: QuerySupport + Send + Sync + 'static,
+    P: Fn(Result<StatsModel, String>) -> AppEvent<S>,
 {
-    // nothing is read for a sidebar nobody sees
+    // nothing is read for figures nobody sees
     while shown.wait_for(|shown| *shown).await.is_ok() {
         let mut answer = std::pin::pin!(routed_stats(&shoal));
         let model = match tokio::time::timeout(SILENT, answer.as_mut()).await {
             Ok(model) => model,
             Err(_) => {
                 let silent = Err(format!("no answer in {}s", SILENT.as_secs()));
-                if app_tx.send(AppEvent::Figures { read: silent }).await.is_err() {
+                if app_tx.send(post(silent)).await.is_err() {
                     return;
                 }
                 answer.await
             }
         };
         // the read is named by where it is shown
-        let read = match model {
-            Ok(model) => Ok(Read::of(&model)),
-            Err(error) => Err(error.strip_prefix("stats: ").unwrap_or(&error).to_owned()),
-        };
-        if app_tx.send(AppEvent::Figures { read }).await.is_err() {
+        let model = model.map_err(|error| error.strip_prefix("stats: ").unwrap_or(&error).to_owned());
+        if app_tx.send(post(model)).await.is_err() {
             return;
         }
-        tokio::time::sleep(EVERY).await;
+        tokio::time::sleep(every).await;
     }
 }
 

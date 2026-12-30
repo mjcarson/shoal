@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[BOLD | REVERSED] ¯\_(ツ[] [BOLD | REVERSED])_/¯ [] [BOLD | REVERSED] + [] │
+[]└─┘
+[]┌[BOLD] Query []─┐
+[]│ │
+[]└─┘
+[BOLD]┌ Themes (# found) ─┐
+[BOLD]│[]search: [BOLD]│
+[BOLD]│[BOLD | REVERSED]dark the terminal's own colours, for a dark one in use[BOLD]│
+[BOLD]│[]light dark on white [BOLD]│
+[BOLD]│[]high-contrast white on black, every colour at # to # [BOLD]│
+[BOLD]│[]catppuccin-mocha a dark palette [BOLD]│
+[BOLD]│[]catppuccin-latte a light palette [BOLD]│
+[BOLD]│[]gruvbox-dark a dark palette [BOLD]│
+[BOLD]│[]gruvbox-light a light palette [BOLD]│
+[BOLD]│[]nord a dark palette [BOLD]│
+[BOLD]│[]dracula a dark palette [BOLD]│
+[BOLD]│[]one-dark a dark palette [BOLD]│
+[BOLD]│[]`NO_COLOR` is set, so no theme is drawn in colour [BOLD]│
+[BOLD]└─┘
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]└─┘
+[BOLD]─
+[BOLD | REVERSED] NORMAL [] id, # of # rows loaded · sum # · mean #e# · least # · greatest # · # values · # nulls · …

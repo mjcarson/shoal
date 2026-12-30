@@ -12,7 +12,7 @@ use shoal::client::Shoal;
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::shared::protocol::{self, Header, MessageType};
 use shoal::traits::QuerySupport;
-use shoaladm::cluster::{ClusterModel, Follow};
+use shoaladm::cluster::{ClusterModel, Follow, FollowedRecord};
 use shoalctl::AppEvent;
 use shoalctl::app::{App, QueryResult};
 use shoalctl::components::{Grid, TabKind};
@@ -306,7 +306,7 @@ async fn a_followed_operation_is_read_off_the_loop() {
     let stray = AppEvent::Followed {
         tab_id,
         op: Uuid::new_v4(),
-        record: Ok((vec!["another's".to_owned()], true)),
+        record: Ok(FollowedRecord { lines: vec!["another's".to_owned()], done: true, trouble: None }),
     };
     app.events().send(stray).await.expect("the loop is gone");
     app.step(&mut terminal).await.expect("failed to draw");

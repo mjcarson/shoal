@@ -7,7 +7,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -18,10 +18,11 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use super::edits::read_debug;
-use super::grid::{COLUMN_CAP, CellKind, Note, cut, dim, draw_editor, pad, value_text};
+use super::grid::{COLUMN_CAP, CellKind, Note, cut, draw_editor, pad, value_text};
 use super::running;
 use super::value::ValueEditor;
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// What is said to a change of a form whose insert is being sent
 pub(super) const STILL_INSERTING: &str = "the insert is being sent: wait for it, or cancel to stop waiting";
@@ -92,24 +93,25 @@ impl FormField {
     /// # Arguments
     ///
     /// * `width` - The room there is for it
-    fn draw(&self, width: usize) -> Span<'static> {
+    /// * `theme` - What it is drawn in
+    fn draw(&self, width: usize, theme: &Theme) -> Span<'static> {
         match self.given() {
             Ok(Some(value)) => {
                 let (kind, text) = value_text(value);
                 // empty text would look like a field nobody filled in
                 let text = if text.is_empty() { "''".to_owned() } else { text };
                 let style = match kind {
-                    CellKind::Null => dim().add_modifier(Modifier::ITALIC),
-                    CellKind::Number | CellKind::Text => Style::default().fg(Color::White),
+                    CellKind::Null => theme.fg(Role::Null).add_modifier(Modifier::ITALIC),
+                    CellKind::Number | CellKind::Text => theme.fg(Role::Text),
                 };
                 Span::styled(cut(&text, false, width), style)
             }
-            Ok(None) => Span::styled(cut("left out", false, width), dim()),
+            Ok(None) => Span::styled(cut("left out", false, width), theme.fg(Role::Muted)),
             // text that is no value is shown as it was typed
             Err(_) if self.typed.touched() => {
-                Span::styled(cut(self.typed.text().0, false, width), Style::default().fg(Color::Red))
+                Span::styled(cut(self.typed.text().0, false, width), theme.fg(Role::Error))
             }
-            Err(_) => Span::styled(cut("needs a value", false, width), Style::default().fg(Color::Yellow)),
+            Err(_) => Span::styled(cut("needs a value", false, width), theme.fg(Role::Warning)),
         }
     }
 }
@@ -387,8 +389,12 @@ impl Form {
     }
 
     /// The line under the fields: what went wrong, or what the field being typed in takes
-    fn last_line(&self) -> Line<'static> {
-        let problem = Style::default().fg(Color::Red);
+    ///
+    /// # Arguments
+    ///
+    /// * `theme` - What it is drawn in
+    fn last_line(&self, theme: &Theme) -> Line<'static> {
+        let problem = theme.fg(Role::Error);
         if let Some(note) = &self.note {
             return Line::styled(note.text.clone(), problem);
         }
@@ -406,7 +412,7 @@ impl Form {
         if field.typed.takes_any_text() && field.typed.text().0.is_empty() {
             said.push_str(", Backspace for empty text");
         }
-        Line::styled(said, Style::default().fg(Color::Yellow))
+        Line::styled(said, theme.fg(Role::Warning))
     }
 
     /// Draw the form: what becomes of a row with its key, a line a field, and what the one typed in takes
@@ -415,8 +421,9 @@ impl Form {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
-    pub fn draw(&self, frame: &mut Frame, area: Rect, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub fn draw(&self, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
         let inner = usize::from(area.width.saturating_sub(2));
         // each part of a field's line is as wide as its widest, up to a column's cap
         let widest = |part: fn(&FormField) -> String| {
@@ -438,27 +445,27 @@ impl Form {
             true => "IF NOT EXISTS: refused if a row already has this key (Ctrl-r to replace it instead)",
             false => "a row that already has this key is replaced (Ctrl-r to refuse instead)",
         };
-        let mut lines = vec![Line::styled(held, if self.if_absent { dim() } else { Style::default().fg(Color::Red) })];
+        let mut lines = vec![Line::styled(held, if self.if_absent { theme.fg(Role::Muted) } else { theme.fg(Role::Error) })];
         for (at, field) in self.fields.iter().enumerate().skip(first).take(height) {
             let part = |text: String, width: usize| pad(cut(&text, false, width), width, false) + "  ";
             let mut spans = vec![
-                Span::styled(part(name(field), widths[0]), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(part(takes(field), widths[1]), dim()),
-                Span::styled(part(roles(field), widths[2]), dim()),
+                Span::styled(part(name(field), widths[0]), theme.fg(Role::Header).add_modifier(Modifier::BOLD)),
+                Span::styled(part(takes(field), widths[1]), theme.fg(Role::Muted)),
+                Span::styled(part(roles(field), widths[2]), theme.fg(Role::Muted)),
             ];
             let text = field.typed.text().0;
             if at != self.at {
-                spans.push(field.draw(room));
+                spans.push(field.draw(room, theme));
             } else if text.is_empty() {
                 // the cursor, and what the field holds with no text in it
-                spans.extend(draw_editor(&field.typed, 1));
-                spans.push(field.draw(room.saturating_sub(1)));
+                spans.extend(draw_editor(&field.typed, 1, theme));
+                spans.push(field.draw(room.saturating_sub(1), theme));
             } else {
-                spans.extend(draw_editor(&field.typed, room));
+                spans.extend(draw_editor(&field.typed, room, theme));
             }
             lines.push(Line::from(spans));
         }
-        lines.push(self.last_line());
+        lines.push(self.last_line(theme));
         // whose copy it is, and how long its insert has been waited for
         let mut title = format!("Insert into {}", self.table);
         if let Some(number) = self.copied {
@@ -468,7 +475,7 @@ impl Form {
             let ran = since.elapsed();
             title.push_str(&format!(" ({said} {} {})", running::spinner(ran), running::time(ran)));
         }
-        let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
+        let block = Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

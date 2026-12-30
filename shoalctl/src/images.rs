@@ -30,6 +30,7 @@ use tokio::sync::Semaphore;
 use tracing::{Level, event};
 
 use crate::keymap::Late;
+use crate::theme::Depth;
 
 /// The most bytes an object may have for its image to be read, all of which that takes
 pub const IMAGE_BOUND: u64 = 16 << 20;
@@ -163,6 +164,8 @@ pub struct Images {
     picker: Option<Picker>,
     /// Whether the terminal still owes an answer, having been given up on
     owed: bool,
+    /// Whether nothing is to be drawn in colour
+    colourless: bool,
     /// Held while an image is decoded, so one is at a time
     turn: Arc<Semaphore>,
 }
@@ -170,7 +173,7 @@ pub struct Images {
 impl Default for Images {
     /// Draw in half blocks, which every terminal has
     fn default() -> Self {
-        Images { picker: None, owed: false, turn: Arc::new(Semaphore::new(1)) }
+        Images { picker: None, owed: false, colourless: false, turn: Arc::new(Semaphore::new(1)) }
     }
 }
 
@@ -190,6 +193,17 @@ impl Images {
     #[must_use]
     pub fn owing(mut self) -> Self {
         self.owed = true;
+        self
+    }
+
+    /// Draw none in half blocks where nothing is to be drawn in colour, since they are nothing else
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - How many colours the terminal has
+    #[must_use]
+    pub fn at(mut self, depth: Depth) -> Self {
+        self.colourless = depth == Depth::None;
         self
     }
 
@@ -252,6 +266,11 @@ impl Images {
     /// * `bytes` - All of its object
     /// * `pane` - The room there is for it, in cells
     pub(crate) async fn draw(self, kind: Kind, bytes: Arc<Vec<u8>>, pane: Size) -> Result<Drawn, String> {
+        // a protocol sends a picture, where half blocks are coloured text
+        let blocks = self.picker.as_ref().is_none_or(|picker| picker.protocol_type() == ProtocolType::Halfblocks);
+        if self.colourless && blocks {
+            return Err(format!("this {} is not drawn: this terminal has only half blocks for it, and `NO_COLOR` is set", kind.name()));
+        }
         let turn = self.turn.acquire_owned().await.map_err(|error| error.to_string())?;
         let picker = self.picker;
         // the turn goes with the work, which goes on once nobody waits for it
@@ -539,6 +558,22 @@ mod tests {
             let found = corner_colours(&drawn);
             assert!(found.iter().zip(wanted).all(|(found, wanted)| near(*found, wanted)), "{found:?}");
         }
+    }
+
+    /// With no colour half blocks are refused, saying why, and a protocol that sends the picture is not
+    #[tokio::test]
+    async fn half_blocks_need_colour() {
+        let bytes = Arc::new(encoded(corners(80, 40), Kind::Png));
+        for protocol in PROTOCOLS {
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            let images = Images::from(picker).at(Depth::None);
+            let drawn = images.draw(Kind::Png, bytes.clone(), Size::new(20, 10)).await;
+            assert_eq!(drawn.is_err(), protocol == ProtocolType::Halfblocks, "{protocol:?}");
+        }
+        let refused = Images::default().at(Depth::None).draw(Kind::Png, bytes.clone(), Size::new(20, 10)).await;
+        assert!(refused.expect_err("it is refused").contains("NO_COLOR"));
+        assert!(Images::default().at(Depth::Sixteen).draw(Kind::Png, bytes, Size::new(20, 10)).await.is_ok());
     }
 
     /// A photo taken on its side is drawn upright

@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[Cyan]┌[Cyan BOLD] Query [Cyan]─┐
+[Cyan]│[DarkGray]SELECT[White] [Cyan]│
+[Cyan]└─┘
+[Cyan]┌ History (# found, kept only until shoalctl exits: this program keeps none) ─┐
+[Cyan]│[DarkGray]search: [] [Cyan]│
+[Cyan]│[White on #5A5A78]SCAN COUNT(*) FROM Film just now not known [Cyan]│
+[Cyan]│[]SCAN Film WHERE title = 'Dune' [DarkGray] just now not known [Cyan]│
+[Cyan]│[]SELECT * FROM Film WHERE id = # [DarkGray] just now not known [Cyan]│
+[Cyan]│[DarkGray]ran just now, and is running or never said how it ended[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

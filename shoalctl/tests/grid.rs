@@ -19,6 +19,7 @@ use shoal::traits::QuerySupport;
 use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::components::{COLUMN_CAP, End, Grid, Paging, Shape, TabContent, TabState};
 use shoalctl::keymap::{Context, Keymap, Resolved};
+use shoalctl::theme::Theme;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
@@ -108,7 +109,7 @@ fn draw(state: &mut TabState<GridDbClient>, size: (u16, u16)) -> Buffer {
     let area = Rect::new(0, 0, size.0, size.1);
     let active = state.active;
     terminal
-        .draw(|frame| TabContent::new().render(frame, area, state.tabs.get_mut(active)))
+        .draw(|frame| TabContent::new().render(frame, area, state.tabs.get_mut(active), &Theme::default()))
         .expect("failed to draw the results pane");
     terminal.backend().buffer().clone()
 }

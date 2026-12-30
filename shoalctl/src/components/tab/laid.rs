@@ -3,12 +3,12 @@
 //! An object previewed and the fields of a row shown whole are both laid out by these.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 use serde::de::IgnoredAny;
 use unicode_width::UnicodeWidthChar;
 
 use super::grid::drawn_chars;
+use crate::theme::{Role, Theme};
 
 /// How deep JSON is indented, so an indent never outgrows the document it is of
 pub(super) const INDENT_DEPTH: usize = 32;
@@ -33,13 +33,13 @@ pub(super) enum Token {
 }
 
 impl Token {
-    /// The colour this is drawn in
-    fn colour(self) -> Color {
+    /// What this is drawn as
+    fn role(self) -> Role {
         match self {
-            Token::Key => Color::Cyan,
-            Token::Text => Color::Green,
-            Token::Number => Color::Yellow,
-            Token::Literal => Color::Magenta,
+            Token::Key => Role::JsonKey,
+            Token::Text => Role::JsonText,
+            Token::Number => Role::JsonNumber,
+            Token::Literal => Role::JsonLiteral,
         }
     }
 }
@@ -152,7 +152,8 @@ pub(super) fn json(raw: &str) -> (String, Tokens) {
 /// * `tokens` - Its parts with a colour
 /// * `from` - Where the line begins in it
 /// * `to` - Where the line ends
-pub(super) fn coloured(text: &str, tokens: &Tokens, from: usize, to: usize) -> Vec<Span<'static>> {
+/// * `theme` - What it is drawn in
+pub(super) fn coloured(text: &str, tokens: &Tokens, from: usize, to: usize, theme: &Theme) -> Vec<Span<'static>> {
     let mut from = from;
     let mut spans = Vec::new();
     // from the first part that reaches this line, which may have begun on one before it
@@ -160,7 +161,7 @@ pub(super) fn coloured(text: &str, tokens: &Tokens, from: usize, to: usize) -> V
     for (begins, ends, token) in tokens[first..].iter().take_while(|(begins, _, _)| *begins < to) {
         let (begins, ends) = ((*begins).max(from), (*ends).min(to));
         spans.push(Span::raw(text[from..begins].to_owned()));
-        spans.push(Span::styled(text[begins..ends].to_owned(), Style::default().fg(token.colour())));
+        spans.push(Span::styled(text[begins..ends].to_owned(), theme.fg(token.role())));
         from = ends;
     }
     spans.push(Span::raw(text[from..to].to_owned()));

@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌[Magenta BOLD]c.bin[Magenta]─┐
+[Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]││[Cyan]size [White]# B (# bytes)[] [Magenta]│
+[Magenta]│[Cyan BOLD]name ▲ [] [Cyan BOLD] objects[] [Cyan BOLD] size[] [Cyan BOLD]modified (UTC) [Magenta]││[Cyan]created [White]# # UTC[] [Magenta]│
+[Magenta]│[Blue BOLD]f/ [White] # # B # #[Magenta]││[Cyan]modified [White]# # UTC[] [Magenta]│
+[Magenta]│[White]a.json # B # #[Magenta]││[Cyan]crc#/nvme [White]#[] [Magenta]│
+[Magenta]│[White]b.txt # B # #[Magenta]││[Cyan]etag [White]#[] [Magenta]│
+[Magenta]│[Black on Cyan]c.bin # B # #[Magenta]││[Cyan]content type [DarkGray](none)[] [Magenta]│
+[Magenta]│[White]d # B # #[Magenta]││[Cyan]encoding [DarkGray](none)[] [Magenta]│
+[Magenta]│[White]e.png # B # #[Magenta]││[Cyan]cache control [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan]metadata [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan]tag [DarkGray](none)[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] !"#$%&'()*+,-./[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] #:;<=>?[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] @ABCDEFGHIJKLMNO[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] PQRSTUVWXYZ[\]^_[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] `abcdefghijklmno[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] pqrstuvwxyz{|}~.[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] # # # # # # # # # # #a #b #c #d #e #f[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] a# a# a# a# a# a# a# a# a# a# aa ab ac ad ae af[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] b# b# b# b# b# b# b# b# b# b# ba bb bc bd be bf[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] c# c# c# c# c# c# c# c# c# c# ca cb cc cd ce cf[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] d# d# d# d# d# d# d# d# d# d# da db dc dd de df[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] e# e# e# e# e# e# e# e# e# e# ea eb ec ed ee ef[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# [White] f# f# f# f# f# f# f# f# f# f# fa fb fc fd fe ff[Green] ................[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]c.bin[] [Magenta]││[DarkGray]hex, all of it[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

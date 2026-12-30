@@ -292,7 +292,7 @@ where
     };
     let mut arms = 0usize;
     loop {
-        terminal.draw(|frame| view::render(frame, screen, Instant::now()))?;
+        terminal.draw(|frame| view::render(frame, frame.area(), screen, Instant::now()))?;
         tokio::select! {
             event = events.next() => {
                 // the terminal closing its input is a way out too

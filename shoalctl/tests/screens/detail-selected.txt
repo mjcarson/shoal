@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌Row #─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] [Magenta]││[Cyan BOLD]id [] [White on DarkGray]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Cyan BOLD]title [] [White on DarkGray]Ronin[DarkGray] String filter[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Black on Cyan]overview[] [White on DarkGray]{[DarkGray] String update[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Cyan BOLD] [] [White on DarkGray] "cut": "final",[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White on DarkGray]#[DarkGray] │ [White on DarkGray]Ronin[DarkGray] │ [Black on Cyan]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White on DarkGray] #[DarkGray] [Magenta]││[Cyan BOLD] [] [White on DarkGray] "minutes": #[] [Magenta]│
+[Magenta]│[Yellow]the rows loaded sorted here by tagline[DarkGray] · # rows[] [Magenta]││[Cyan BOLD] [] [White on DarkGray] "tags": [[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [White on DarkGray] true,[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [White on DarkGray] null[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [White on DarkGray] ][] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [White on DarkGray]}[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]score [] [White on DarkGray]#[DarkGray] u# update[Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]tagline [] [Gray on DarkGray ITALIC]NULL[DarkGray] String? update[Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]runtime [] [White on DarkGray]#[DarkGray] u#[Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# lines[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [] overview, # of # rows loaded · # value · # nulls · # distinct · least {"cut": "final", "minut… · greatest {"cut": "final", "minut…[DarkGray] #

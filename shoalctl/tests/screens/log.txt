@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ [] [Black on Blue BOLD] Log [] [Black on Green BOLD] + [] │
+[]└─┘
+[Magenta]┌Log (no file: a test)─┐
+[Magenta]│[White]#-#-#T#Z INFO shoal_client: a line [Magenta]│
+[Magenta]│[Yellow]#-#-#T#Z WARN shoal_client: a warning[White] [Magenta]│
+[Magenta]│[Red]#-#-#T#Z ERROR shoal_client: an error[White] [Magenta]│
+[Magenta]│[White]#-#-#T#Z DEBUG shoal_client: a detail [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

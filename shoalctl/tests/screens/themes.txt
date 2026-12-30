@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌ Themes (# found) ─┐
+[Cyan]│[DarkGray]search: [] [Cyan]│
+[Cyan]│[White on #5A5A78]dark the terminal's own colours, for a dark one in use[Cyan]│
+[Cyan]│[]light dark on white [DarkGray] [Cyan]│
+[Cyan]│[]high-contrast white on black, every colour at # to # [DarkGray] [Cyan]│
+[Cyan]│[]catppuccin-mocha a dark palette [DarkGray] [Cyan]│
+[Cyan]│[]catppuccin-latte a light palette [DarkGray] [Cyan]│
+[Cyan]│[]gruvbox-dark a dark palette [DarkGray] [Cyan]│
+[Cyan]│[]gruvbox-light a light palette [DarkGray] [Cyan]│
+[Cyan]│[]nord a dark palette [DarkGray] [Cyan]│
+[Cyan]│[]dracula a dark palette [DarkGray] [Cyan]│
+[Cyan]│[]one-dark a dark palette [DarkGray] [Cyan]│
+[Cyan]│[DarkGray]enter keeps it for this session, esc goes back, `theme: dark` in the config keeps it for good[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

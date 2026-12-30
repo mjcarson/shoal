@@ -9,10 +9,12 @@ use shoal::shared::queries::parser::{self, ParsedWrite};
 use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan};
 use shoal::traits::QuerySupport;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use super::grid::Grid;
 use super::typed::path_typed;
 use crate::imports::Import;
-use crate::session::Set;
+use crate::session::{Set, read_time};
 
 /// A statement that a schema can be asked
 pub enum Statement<S: QuerySupport> {
@@ -40,6 +42,69 @@ pub enum Statement<S: QuerySupport> {
         /// The query that statement is bound to
         query: S::QueryKinds,
     },
+    /// A `WATCH` of a statement that reads, which is shoalctl's own too and runs it again on a timer
+    Watch {
+        /// How long from when one run begins to when the next does
+        every: Duration,
+        /// The statement it is of, held to [`WATCH_ROWS`] where it named no `LIMIT` and could read on past it
+        statement: String,
+    },
+}
+
+/// The word a statement that runs another on a timer begins with
+const WATCH: &str = "WATCH";
+
+/// How often a statement is run again where its `WATCH` does not say, as psql's `\watch` does
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// The least time from one run of a watched statement to the next
+const WATCH_FASTEST: Duration = Duration::from_millis(100);
+
+/// The rows a watched `SCAN` or `LIST` that names no `LIMIT` is held to, as decided with the user (2026-12-24)
+pub const WATCH_ROWS: u64 = 1_000;
+
+/// What follows the word a statement begins with, or nothing where it begins with another
+///
+/// # Arguments
+///
+/// * `query` - The statement
+/// * `word` - The word, in capitals
+fn after<'a>(query: &'a str, word: &str) -> Option<&'a str> {
+    let statement = query.trim_start();
+    let first = statement.get(..word.len()).filter(|first| first.eq_ignore_ascii_case(word))?;
+    let rest = &statement[first.len()..];
+    // a longer word is no keyword of ours
+    (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ';')).then_some(rest)
+}
+
+/// The interval a `WATCH` names, if it names one, and the part of the query it is of, or nothing where a statement is of another kind
+///
+/// # Arguments
+///
+/// * `query` - The statement
+pub(super) fn watches(query: &str) -> Option<(Option<&str>, &str)> {
+    let rest = after(query, WATCH)?;
+    let typed = rest.trim_start();
+    // no statement begins with a digit, so whatever does is meant as an interval
+    if !typed.starts_with(|c: char| c.is_ascii_digit()) {
+        return Some((None, rest));
+    }
+    let end = typed.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(typed.len());
+    Some((Some(&typed[..end]), &typed[end..]))
+}
+
+/// A grid of the rows of a `SELECT` that found none, whose answer does not say what its columns are
+///
+/// # Arguments
+///
+/// * `query` - The statement
+/// * `table` - The table it reads
+pub(crate) fn found_none<S: QuerySupport>(query: &str, table: &str) -> Grid {
+    // the schema does not say which fields a projection has, so nothing is said of one's
+    let whole = parser::ParsedSelect::new(query).is_ok_and(|select| select.projection.is_none());
+    let columns = S::table_columns(table).filter(|_| whole).unwrap_or_default();
+    let names: Vec<&str> = columns.iter().map(|column| column.name).collect();
+    Grid::of_rows::<S, _>(table, &names)
 }
 
 /// The word a statement that says where another would be sent begins with
@@ -51,11 +116,7 @@ const EXPLAIN: &str = "EXPLAIN";
 ///
 /// * `query` - The statement
 pub(super) fn explains(query: &str) -> Option<&str> {
-    let statement = query.trim_start();
-    let word = statement.get(..EXPLAIN.len()).filter(|word| word.eq_ignore_ascii_case(EXPLAIN))?;
-    let rest = &statement[word.len()..];
-    // a longer word is no keyword of ours
-    (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ';')).then_some(rest)
+    after(query, EXPLAIN)
 }
 
 /// The word a statement that runs a file begins with
@@ -149,6 +210,9 @@ impl<S: QuerySupport> Statement<S> {
         if let Some(of) = explains(query) {
             return Self::explain(query, of);
         }
+        if let Some((every, of)) = watches(query) {
+            return Self::watch(query, every, of);
+        }
         // each kind is told by how it begins, an ordered scan before the scan it is one of
         if parser::is_write(query) {
             let write = ParsedWrite::new(query)?;
@@ -206,6 +270,52 @@ impl<S: QuerySupport> Statement<S> {
             }
             _ => refused("EXPLAIN takes a SELECT or a write, and this is sent to no node"),
         }
+    }
+
+    /// Parse the statement a `WATCH` is of, giving one that would read on without end a `LIMIT`
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The whole statement
+    /// * `every` - The interval it names, if it names one
+    /// * `of` - The part of it after that
+    ///
+    /// # Errors
+    ///
+    /// When its interval is none, or it is of nothing that reads, or of a statement that does not parse, pointing at what was wrong in the
+    /// whole statement.
+    fn watch(query: &str, every: Option<&str>, of: &str) -> Result<Self, ShqlParseError> {
+        // each part is a slice of the query, so where it is in it is how far along it begins
+        let place = |part: &str| part.as_ptr() as usize - query.as_ptr() as usize;
+        let refused = |why: String, part: &str| Err(ShqlParseError::new(why, place(part), place(part) + part.len(), query));
+        let every = match every {
+            None => WATCH_EVERY,
+            Some(text) => match read_time(text) {
+                Some(every) if every >= WATCH_FASTEST => every,
+                Some(_) => return refused(format!("a query is watched every {WATCH_FASTEST:?} at the most often"), text),
+                None => return refused(format!("`{text}` is no interval: write one such as 500ms, 5s or 2m"), text),
+            },
+        };
+        let named = of.trim().trim_end_matches(';').trim_end();
+        if named.is_empty() {
+            let why = "WATCH takes a SELECT, a SCAN or a LIST, such as WATCH 5s SCAN COUNT(*) FROM Movie";
+            return refused(why.to_owned(), query.trim());
+        }
+        let of = of.trim_start();
+        let before = place(of);
+        let parsed = Self::parse(of)
+            .map_err(|error| ShqlParseError::new(error.message, before + error.start, before + error.end, query))?;
+        let endless = match parsed {
+            // a select is answered whole, and an aggregate reads to its end for one total
+            Statement::Get(_) => false,
+            Statement::Scan(scan) => scan.limit.is_none() && scan.aggregate.is_none(),
+            Statement::List(list) => list.limit.is_none(),
+            Statement::Ordered(ordered) => ordered.limit.is_none(),
+            _ => return refused("WATCH takes a SELECT, a SCAN or a LIST: nothing else reads rows, and nothing else is run again".to_owned(), named),
+        };
+        // the limit goes in the statement itself, so whatever runs it later reads what was watched
+        let statement = if endless { format!("{named} LIMIT {WATCH_ROWS}") } else { named.to_owned() };
+        Ok(Statement::Watch { every, statement })
     }
 }
 

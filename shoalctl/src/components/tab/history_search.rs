@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -19,6 +19,7 @@ use super::progress::grouped;
 use super::{TypedText, time_taken};
 use crate::history::{self, History, How, Ran};
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// The most queries a list over the query box shows at once
 pub(super) const ROWS: usize = 10;
@@ -29,9 +30,6 @@ const AROUND: usize = 4;
 
 /// The narrowest a query is drawn before what is said of it is left to the last line
 pub(super) const NARROWEST: usize = 30;
-
-/// How the entry under the cursor of a list over the query box is drawn
-pub(super) const CHOSEN: Style = Style::new().bg(Color::Rgb(90, 90, 120)).fg(Color::White);
 
 /// A search of the queries run, open over the query box
 #[derive(Debug, Clone)]
@@ -116,7 +114,8 @@ impl HistorySearch {
     /// * `frame` - The frame to draw on
     /// * `query` - Where the query box is
     /// * `history` - The queries run, which says where they are kept
-    pub fn draw(&mut self, frame: &mut Frame, query: Rect, history: &History) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, query: Rect, history: &History, theme: &Theme) {
         // as tall as what it found, as far as the screen goes
         let under = Rect { y: query.bottom(), height: frame.area().bottom().saturating_sub(query.bottom()), ..query };
         let rows = self.found.len().clamp(1, ROWS).min(usize::from(under.height).saturating_sub(AROUND));
@@ -128,24 +127,24 @@ impl HistorySearch {
         let title = format!(" History ({} found{kept}) ", grouped(self.found.len() as u64));
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(theme.fg(Role::Focus))
             .title(cut(&title, false, usize::from(area.width).saturating_sub(2)));
         let inner = block.inner(area);
         let width = usize::from(inner.width);
         let now = history::now();
         let mut lines = vec![Line::from(vec![
-            Span::styled("search: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("search: ", theme.fg(Role::Muted)),
             Span::raw(self.typed.text().to_owned()),
         ])];
         let shown = self.found.iter().enumerate().skip(self.top).take(rows);
-        lines.extend(shown.map(|(at, ran)| self.row(ran, at == self.cursor, now, width)));
+        lines.extend(shown.map(|(at, ran)| self.row(ran, at == self.cursor, now, width, theme)));
         // with none to show, the row there is says so
         if self.found.is_empty() {
             let none = if history.ran().is_empty() { "no query was run yet" } else { "no query run matches this" };
-            lines.push(Line::styled(none, Style::default().fg(Color::DarkGray)));
+            lines.push(Line::styled(none, theme.fg(Role::Muted)));
         }
         let foot = self.found().map(|ran| told(ran, now)).unwrap_or_default();
-        lines.push(Line::styled(cut(&foot, false, width), Style::default().fg(Color::DarkGray)));
+        lines.push(Line::styled(cut(&foot, false, width), theme.fg(Role::Muted)));
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).block(block), area);
         // the cursor is where the next character goes, or at the edge once that is past it
@@ -164,17 +163,18 @@ impl HistorySearch {
     /// * `chosen` - Whether the cursor is on it
     /// * `now` - The time now, in milliseconds since 1970
     /// * `width` - The columns there are
-    fn row(&self, ran: &Ran, chosen: bool, now: u64, width: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn row(&self, ran: &Ran, chosen: bool, now: u64, width: usize, theme: &Theme) -> Line<'static> {
         // what is said of each query is lined up on the right, where there is room for both
-        let said = format!("  {:>8}  {}", ago(ran, now), pad(cut(&outcome(ran), false, 14), 14, false));
+        let said = format!("  {:>8}  {}", ago(ran.at, now), pad(cut(&outcome(ran), false, 14), 14, false));
         let said = if width >= NARROWEST + said.width() { said } else { String::new() };
         let room = width - said.width();
         let base = match chosen {
-            true => CHOSEN,
+            true => theme.on(Role::Text, Role::Chosen),
             false => Style::default(),
         };
-        let mut spans = fitted(self.typed.text(), &ran.query, room, base);
-        spans.push(Span::styled(said, if chosen { base } else { base.fg(Color::DarkGray) }));
+        let mut spans = fitted(self.typed.text(), &ran.query, room, base, theme);
+        spans.push(Span::styled(said, if chosen { base } else { base.fg(theme.colour(Role::Muted)) }));
         Line::from(spans)
     }
 }
@@ -187,12 +187,13 @@ impl HistorySearch {
 /// * `text` - The text
 /// * `room` - The width, which is filled
 /// * `base` - The style of what did not match
-pub(super) fn fitted(typed: &str, text: &str, room: usize, base: Style) -> Vec<Span<'static>> {
+/// * `theme` - What it is drawn in
+pub(super) fn fitted(typed: &str, text: &str, room: usize, base: Style, theme: &Theme) -> Vec<Span<'static>> {
     let matched = match typed.trim().is_empty() {
         true => HashSet::new(),
         false => history::matched(typed, text),
     };
-    let bold = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let bold = base.fg(theme.colour(Role::Match)).add_modifier(Modifier::BOLD);
     // a match past the edge is brought into view, the start of its text left out
     let last = matched.iter().max().map_or(0, |place| *place as usize);
     let first = matched.iter().min().map_or(0, |place| *place as usize);
@@ -222,15 +223,15 @@ pub(super) fn fitted(typed: &str, text: &str, room: usize, base: Style) -> Vec<S
     spans
 }
 
-/// How long ago a query ran, in the largest unit it fills
+/// How long ago something was, in the largest unit it fills
 ///
 /// # Arguments
 ///
-/// * `ran` - The query
-/// * `now` - The time now, in milliseconds since 1970
-fn ago(ran: &Ran, now: u64) -> String {
-    // a clock that was set back since says it ran just now
-    let seconds = now.saturating_sub(ran.at) / 1_000;
+/// * `at` - When it was, in milliseconds since 1970
+/// * `now` - The time now
+pub(super) fn ago(at: u64, now: u64) -> String {
+    // a clock that was set back since says it was just now
+    let seconds = now.saturating_sub(at) / 1_000;
     match seconds {
         0..60 => "just now".to_owned(),
         60..3_600 => format!("{}m ago", seconds / 60),
@@ -265,7 +266,7 @@ fn outcome(ran: &Ran) -> String {
 /// * `ran` - The query
 /// * `now` - The time now, in milliseconds since 1970
 fn told(ran: &Ran, now: u64) -> String {
-    let ago = ago(ran, now);
+    let ago = ago(ran.at, now);
     let Some(ended) = &ran.ended else {
         return format!("ran {ago}, and is running or never said how it ended");
     };

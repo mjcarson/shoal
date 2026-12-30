@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White on DarkGray]#[DarkGray] │ [White on DarkGray]Heat [DarkGray] │ [White on DarkGray]overview # [DarkGray] │ [White on DarkGray] #[DarkGray] │ [White on DarkGray]It's "on"[DarkGray] │ [White on DarkGray] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White on DarkGray]#[DarkGray] │ [White on DarkGray]Ronin[DarkGray] │ [White on DarkGray]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White on DarkGray] #[DarkGray] │ [Gray on DarkGray ITALIC]NULL [DarkGray] │ [White on DarkGray] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White on DarkGray]#[DarkGray] │ [White on DarkGray]Stale[DarkGray] │ [White on DarkGray]overview # [DarkGray] │ [White on DarkGray] #[DarkGray] │ [White on DarkGray]It's "on"[DarkGray] │ [White on DarkGray] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White on DarkGray]#[DarkGray] │ [White on DarkGray]Alien[DarkGray] │ [White on DarkGray]overview # [DarkGray] │ [Black on Cyan] #[DarkGray] │ [White on DarkGray]It's "on"[DarkGray] │ [White on DarkGray] #[] [Magenta]│
+[Magenta]│[DarkGray]# rows[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [] score, all # rows loaded · sum # · mean # · least # · greatest # · # values · # nulls · # distinct[DarkGray] # as nobody no TLS schema #

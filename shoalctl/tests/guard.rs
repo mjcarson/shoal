@@ -15,7 +15,7 @@ use shoal::shared::protocol::{self, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
 use shoalctl::components::{Grid, TabKind};
-use shoalctl::guard::{self, Access, Step, WRITES_ACCENT, WriteKind};
+use shoalctl::guard::{self, Access, Step, WriteKind};
 use shoalctl::settings::Settings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -443,8 +443,9 @@ async fn a_write_that_does_not_bind_is_never_previewed() {
 #[tokio::test]
 async fn only_a_session_that_can_write_wears_the_accent() {
     let orange = Color::Rgb(255, 136, 0);
-    for accent in [WRITES_ACCENT, orange] {
-        let (mut app, _) = session(Access::Writes { accent }).await;
+    // the theme's where the settings name none
+    for (named, accent) in [(None, Color::Magenta), (Some(orange), orange)] {
+        let (mut app, _) = session(Access::Writes { accent: named }).await;
         for rows in [false, true] {
             // the results as text, and as a grid
             app.tabs.tabs[0].grid = rows.then(|| Grid::of_table(&["id", "title"], None));
@@ -469,7 +470,7 @@ async fn only_a_session_that_can_write_wears_the_accent() {
             buffer
                 .content()
                 .iter()
-                .all(|cell| cell.fg != WRITES_ACCENT && cell.bg != WRITES_ACCENT)
+                .all(|cell| cell.fg != Color::Magenta && cell.bg != Color::Magenta)
         );
         assert_eq!(buffer[(1, 19)].bg, Color::Blue);
         assert_eq!(buffer[(0, 18)].fg, Color::DarkGray);

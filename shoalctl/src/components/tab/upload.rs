@@ -3,7 +3,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 use super::browser::cut_start;
-use super::grid::{cut, dim, draw_typed};
+use super::grid::{cut, draw_typed};
 use super::typed::TypedText;
 use crate::guard::{self, Access, Refused, Step, WriteKind};
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 use crate::uploads::{CHUNK, Gathered, Upload};
 
 /// A count of files as it is drawn
@@ -192,7 +193,8 @@ impl UploadPrompt {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = usize::from(area.width.saturating_sub(2));
         let replace = named(self.keys.replace.as_ref(), "toggle_replace");
         let there = match self.replace {
@@ -200,27 +202,27 @@ impl UploadPrompt {
             false => format!("an object there is skipped if it is the same and refused if not, {replace} replaces it"),
         };
         let (last, style) = match (&self.problem, &self.gathering) {
-            (Some(problem), _) => (problem.clone(), Style::default().fg(Color::Red)),
-            (None, Some(_)) => ("looking for its files...".to_owned(), Style::default().fg(Color::Yellow)),
+            (Some(problem), _) => (problem.clone(), theme.fg(Role::Error)),
+            (None, Some(_)) => ("looking for its files...".to_owned(), theme.fg(Role::Warning)),
             (None, None) => (
                 format!(
                     "a file or a directory; {} previews, {} closes",
                     named(self.keys.start.as_ref(), "start_upload"),
                     named(self.keys.close.as_ref(), "close_upload")
                 ),
-                dim(),
+                theme.fg(Role::Muted),
             ),
         };
         let lines = vec![
-            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Color::Yellow)),
-            Line::styled(cut(&there, false, width), dim()),
+            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Role::Typed, theme)),
+            Line::styled(cut(&there, false, width), theme.fg(Role::Muted)),
             Line::styled(cut(&last, false, width), style),
         ];
         let title = format!("Upload to {}, from", cut_start(&self.target, width.saturating_sub(16)));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Line::styled(title, Style::default().add_modifier(Modifier::BOLD)))
-            .border_style(Style::default().fg(Color::Yellow));
+            .border_style(theme.fg(Role::Typed));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }
@@ -309,8 +311,9 @@ impl UploadPreview {
     /// # Arguments
     ///
     /// * `upload` - The upload
-    fn said(&self, upload: &Upload) -> Vec<Line<'static>> {
-        let warn = Style::default().fg(Color::Yellow);
+    /// * `theme` - What it is drawn in
+    fn said(&self, upload: &Upload, theme: &Theme) -> Vec<Line<'static>> {
+        let warn = theme.fg(Role::Warning);
         let key = named(self.keys.replace_previewed.as_ref(), "toggle_replace");
         let mut lines = vec![
             Line::from(format!(
@@ -344,7 +347,7 @@ impl UploadPreview {
             );
             lines.push(Line::styled(said, warn));
         }
-        lines.push(Line::styled("if another writer puts to one of these paths too, both land and the later is kept", dim()));
+        lines.push(Line::styled("if another writer puts to one of these paths too, both land and the later is kept", theme.fg(Role::Muted)));
         lines.push(Line::default());
         lines
     }
@@ -355,11 +358,12 @@ impl UploadPreview {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
         let Some(upload) = &self.held else { return };
         let width = usize::from(area.width.saturating_sub(2));
-        let mut lines = self.said(upload);
+        let mut lines = self.said(upload, theme);
         // the files take what is left of the pane, and those out of sight are not formatted
         let height = usize::from(area.height.saturating_sub(2)).saturating_sub(lines.len());
         self.top = self.top.min(upload.files.len().saturating_sub(height));
@@ -367,12 +371,12 @@ impl UploadPreview {
             let there = self.there.contains(&place);
             let said = format!("{:>10}  {}", human_bytes(file.size), if there { "there already  " } else { "" });
             let path = cut_start(&file.object, width.saturating_sub(said.chars().count()));
-            let style = if there { Style::default().fg(Color::Yellow) } else { Style::default() };
+            let style = if there { theme.fg(Role::Warning) } else { Style::default() };
             lines.push(Line::styled(said + &path, style));
         }
         let last = (self.top + height).min(upload.files.len());
         let title = format!("Upload ({} to {last} of {})", (self.top + 1).min(last), upload.files.len());
-        let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
-        frame.render_widget(Paragraph::new(lines).style(Style::default().fg(Color::White)).block(block), area);
+        let block = Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(border));
+        frame.render_widget(Paragraph::new(lines).style(theme.fg(Role::Text)).block(block), area);
     }
 }

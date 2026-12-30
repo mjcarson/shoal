@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ (held) [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌¯\_(ツt)_/¯ · Results─┐[DarkGray]┌¯\_(ツ[Magenta]─[DarkGray])_/¯ (held) · Results─┐
+[Magenta]│[DarkGray] # │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]scor[Magenta]│[DarkGray]│ # │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]scor[DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[Magenta BOLD]+ [DarkGray]# │ [White]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] [DarkGray]│
+[Magenta]│[Magenta BOLD] [DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] [Magenta]│[DarkGray]│[Magenta BOLD] [DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] [DarkGray]│
+[Magenta]│[Magenta BOLD]≠ [DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [Magenta BOLD] [Magenta]│[DarkGray]│[Magenta BOLD]≠ [DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [Magenta BOLD] [DarkGray]│
+[Magenta]│[Magenta BOLD] [DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] [Magenta]│[DarkGray]│[Magenta BOLD] [DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] [DarkGray]│
+[Magenta]│[Magenta BOLD]+ [DarkGray]# │ [White]#[DarkGray] │ [White]Dune [DarkGray] │ [White]overview # [DarkGray] │ [White] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│compared with ¯\_(ツ[] [Magenta])_/¯ (held): # only here, # only there, # differs[DarkGray] · # rows[] [Magenta]│[DarkGray]│[Magenta]compared with ¯\_(ツ[] [Magenta])_/¯: # only here, # only there, # differs[DarkGray] · # rows[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]└─┘[DarkGray]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

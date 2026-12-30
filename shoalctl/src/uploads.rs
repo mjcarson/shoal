@@ -36,7 +36,7 @@ use crate::AppEvent;
 use crate::components::{path_typed, refusal};
 use crate::same::{Untold, fill, holds_the_same, known_checksum};
 use crate::tasks;
-use crate::transfers::{Change, Moving, Progress, Started, Stop, Transfers, Way};
+use crate::transfers::{Change, Moving, Origin, Progress, Started, Stop, Transfers, Way};
 
 /// The most of a file that is held and sent at a time, as decided with the user (2026-12-23): four of a pool's default stripes,
 /// which its node writes at once
@@ -298,12 +298,14 @@ impl Transfers {
     ///
     /// * `shoal` - The client to write through
     /// * `app_tx` - Where its end goes
+    /// * `from` - The tab it is started from
     /// * `upload` - What to upload
     /// * `target` - Where to, as it is shown
     pub(crate) fn upload<S>(
         &mut self,
         shoal: &Arc<Shoal<S>>,
         app_tx: &AsyncSender<AppEvent<S>>,
+        from: Origin,
         upload: Upload,
         target: String,
     ) where
@@ -323,7 +325,7 @@ impl Transfers {
         let running = run(shoal.clone(), upload, progress.clone(), self.sends.clone(), ask.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
+        self.begin(Started { id, from, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
     }
 }
 

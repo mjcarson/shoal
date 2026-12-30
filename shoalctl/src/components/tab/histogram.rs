@@ -13,7 +13,6 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -21,10 +20,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
-use super::grid::{COLUMN_CAP, CellKind, Column, Written, cut, dim, pad, read_value};
+use super::grid::{COLUMN_CAP, CellKind, Column, Written, cut, pad, read_value};
 use super::laid::fold_words;
 use super::progress::{count, grouped};
 use super::summary::{Holds, Number};
+use crate::theme::{Role, Theme};
 
 /// The most buckets a column of numbers is put in, and the most values of any other that are drawn
 const MOST_BARS: usize = 20;
@@ -391,7 +391,9 @@ impl Chart {
     /// * `of` - Which rows it is of
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         histogram: Result<&Histogram, &str>,
@@ -399,15 +401,16 @@ impl Chart {
         of: &str,
         frame: &mut Frame,
         area: Rect,
-        border: Color,
+        border: Role,
+        theme: &Theme,
     ) {
         self.area = area;
         let width = usize::from(area.width.saturating_sub(2)).max(1);
         let room = usize::from(area.height.saturating_sub(2));
         let folded = |text: &str| -> Vec<Line<'static>> {
-            fold_words(text, width, width).into_iter().map(|(from, to)| Line::styled(text[from..to].to_owned(), dim())).collect()
+            fold_words(text, width, width).into_iter().map(|(from, to)| Line::styled(text[from..to].to_owned(), theme.fg(Role::Muted))).collect()
         };
-        let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(border));
+        let block = Block::default().borders(Borders::ALL).border_style(theme.fg(border));
         let histogram = match histogram {
             Ok(histogram) => histogram,
             Err(why) => {
@@ -429,13 +432,13 @@ impl Chart {
             self.height = room.saturating_sub(foot.len() + 1);
             self.scroll = self.scroll.min(counted.len().saturating_sub(self.height));
             let last = (self.scroll + self.height).min(counted.len());
-            foot.push(Line::styled(format!("lines {} to {last} of {}", self.scroll + 1, counted.len()), dim()));
+            foot.push(Line::styled(format!("lines {} to {last} of {}", self.scroll + 1, counted.len()), theme.fg(Role::Muted)));
         } else {
             self.height = room - foot.len();
             self.scroll = 0;
         }
         let rows = histogram.rows + unheld.map_or(0, |unheld| unheld.rows);
-        let mut lines = drawn_lines(&counted, rows, width, self.scroll..self.scroll + self.height);
+        let mut lines = drawn_lines(&counted, rows, width, self.scroll..self.scroll + self.height, theme);
         // the foot is kept at the foot of the pane, however few bars there are
         lines.resize(self.height, Line::default());
         lines.append(&mut foot);
@@ -467,7 +470,8 @@ fn lines_of(histogram: &Histogram, unheld: Option<Unheld>) -> Vec<Counted> {
 /// * `rows` - The rows the shares are of
 /// * `width` - The columns there are
 /// * `shown` - Which of the lines are on screen
-fn drawn_lines(counted: &[Counted], rows: u64, width: usize, shown: Range<usize>) -> Vec<Line<'static>> {
+/// * `theme` - What it is drawn in
+fn drawn_lines(counted: &[Counted], rows: u64, width: usize, shown: Range<usize>, theme: &Theme) -> Vec<Line<'static>> {
     // measured over every line, so nothing moves across as they are scrolled
     let widest = |of: &dyn Fn(&Counted) -> usize| counted.iter().map(of).max().unwrap_or(0);
     let counts = widest(&|line| grouped(line.rows).len());
@@ -489,10 +493,10 @@ fn drawn_lines(counted: &[Counted], rows: u64, width: usize, shown: Range<usize>
             };
             let bar = pad(bar, room.saturating_sub(label.width()), false);
             let said = format!("{GAP}{:>counts$}{GAP}{:>shares$}", grouped(line.rows), percent(line.rows, rows));
-            let style = if line.bar { Style::default().fg(Color::White) } else { dim() };
+            let style = if line.bar { theme.fg(Role::Text) } else { theme.fg(Role::Muted) };
             Line::from(vec![
                 Span::styled(label, style),
-                Span::styled(format!("{GAP}{bar}"), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("{GAP}{bar}"), theme.fg(Role::Bar)),
                 Span::styled(said, style),
             ])
         })

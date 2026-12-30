@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Preview─┐
+[Magenta]│[White]--- preview: Enter submits, Esc forgets --- [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]# rows are deleted, each on its own: some may land where others are refused [Magenta]│
+[Magenta]│[White]refused if a field its IF names has changed; a row changed in any other since it was shown is deleted [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]DELETE FROM Film WHERE id = # IF title = 'Heat' [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]DELETE FROM Film WHERE id = # IF title = 'Ronin' [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]DELETE FROM Film WHERE id = # IF title = 'Stale' [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]DELETE FROM Film WHERE id = # IF title = 'Alien' [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [] id, all # rows loaded · sum # · mean #e# · least # · greatest # · # values · # nulls · …

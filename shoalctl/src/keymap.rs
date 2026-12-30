@@ -93,6 +93,19 @@ actions! {
     KeepQuery, "keep_query", "Save it under this name";
     SwitchWhose, "switch_whose", "Save to your own queries, or the project's";
     CloseSave, "close_save", "Close without saving";
+    OpenSessions, "open_sessions", "List the sessions kept, to resume one";
+    ResumeSession, "resume_session", "Resume the session, running nothing";
+    DescribeSession, "describe_session", "Say what the session is for";
+    DeleteSession, "delete_session", "Delete the session, asked twice";
+    CloseSessions, "close_sessions", "Close the sessions";
+    KeepDescription, "keep_description", "Keep what the session is for";
+    LeaveDescription, "leave_description", "Leave what the session is for as it was";
+    OpenThemes, "open_themes", "List the themes, each drawn as the cursor comes to it";
+    KeepTheme, "keep_theme", "Keep the theme for this session";
+    CloseThemes, "close_themes", "Go back to the theme there was";
+    OpenPalette, "open_palette", "Find an action, a table or a saved query";
+    ChooseFound, "choose_found", "Run or open what was found";
+    ClosePalette, "close_palette", "Close the palette";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
     FocusQuery, "focus_query", "Focus the query box";
     ClearQuery, "clear_query", "Clear the query box";
@@ -114,6 +127,14 @@ actions! {
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
     ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
+    CopyTsv, "copy_tsv", "Copy what is selected, as TSV";
+    CopyCsv, "copy_csv", "Copy what is selected, as CSV";
+    CopyJson, "copy_json", "Copy what is selected, as JSON";
+    CopyInserts, "copy_inserts", "Copy the rows selected, as INSERTs";
+    SortColumn, "sort_column", "Sort the rows loaded by this column, then reverse, then stop";
+    OpenMenu, "open_menu", "List what can be done to the cell";
+    ChooseItem, "choose_item", "Do what is under the menu's cursor";
+    CloseMenu, "close_menu", "Close the menu";
     ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
     ToggleHistogram, "toggle_histogram", "Draw the column's values as a histogram, or put it away";
@@ -181,8 +202,35 @@ actions! {
     OpenClusterTab, "open_cluster_tab", "Open a cluster tab";
     OpenLogTab, "open_log_tab", "Open the log";
     CycleLatency, "cycle_latency", "Move the tab's latency level on";
+    OpenStatsTab, "open_stats_tab", "Open the cluster's figures";
+    NextScreen, "next_screen", "Show the figures' next screen";
+    PreviousScreen, "previous_screen", "Show the figures' previous screen";
+    ShowScreen1, "show_screen_1", "Show the figures' screen 1";
+    ShowScreen2, "show_screen_2", "Show the figures' screen 2";
+    ShowScreen3, "show_screen_3", "Show the figures' screen 3";
+    ShowScreen4, "show_screen_4", "Show the figures' screen 4";
+    ShowScreen5, "show_screen_5", "Show the figures' screen 5";
+    ShowScreen6, "show_screen_6", "Show the figures' screen 6";
+    ShowScreen7, "show_screen_7", "Show the figures' screen 7";
+    ShowScreen8, "show_screen_8", "Show the figures' screen 8";
+    ShowScreen9, "show_screen_9", "Show the figures' screen 9";
+    FillScreen, "fill_screen", "Show the chart on its own, or every one";
+    ShorterWindow, "shorter_window", "Chart a shorter time";
+    LongerWindow, "longer_window", "Chart a longer time";
+    FreezeStats, "freeze_stats", "Freeze the figures, or let them move";
+    StatsHelp, "stats_help", "Explain the figures, or stop";
+    CloseStatsHelp, "close_stats_help", "Close the explanation, or the chart on its own";
     GrowPane, "grow_pane", "Grow the pane";
     ShrinkPane, "shrink_pane", "Shrink the pane";
+    SplitBeside, "split_beside", "Hold a copy of these rows in a pane beside this one";
+    SplitBelow, "split_below", "Hold a copy of these rows in a pane under this one";
+    NextPane, "next_pane", "Go to the next pane";
+    PreviousPane, "previous_pane", "Go to the previous pane";
+    ClosePane, "close_pane", "Close the pane, its tab kept";
+    CompareResults, "compare_results", "Mark what differs from the pane left last, or stop";
+    ScrollTogether, "scroll_together", "Scroll with the pane left last, or stop";
+    ToggleWatch, "toggle_watch", "Run these rows' query again every 2s, or stop";
+    OpenNotice, "open_notice", "Go to the tab where work ended last, out of sight";
     Quit, "quit", "Quit";
 }
 
@@ -213,6 +261,16 @@ pub enum Context {
     Saved,
     /// The name to save a query under is being typed
     SaveQuery,
+    /// The sessions kept are listed
+    Sessions,
+    /// What a session is for is being typed
+    DescribeSession,
+    /// The themes are listed
+    Themes,
+    /// The palette is open, over whatever its actions are done to
+    Palette,
+    /// The menu of what can be done to a cell is open
+    Menu,
     /// The query box is focused, and is empty or holds a query of the history as it was run
     History,
     /// The completion menu is open
@@ -245,6 +303,8 @@ pub enum Context {
     Bucket,
     /// The tab shows a cluster
     ClusterTab,
+    /// The tab shows the cluster's figures
+    Stats,
     /// The schema's sidebar is focused, where a character is typed into its filter
     Sidebar,
     /// Anywhere outside the query box and insert mode
@@ -258,6 +318,11 @@ impl Context {
         Context::HistorySearch,
         Context::Saved,
         Context::SaveQuery,
+        Context::Sessions,
+        Context::DescribeSession,
+        Context::Themes,
+        Context::Palette,
+        Context::Menu,
         Context::History,
         Context::Completion,
         Context::Preview,
@@ -274,6 +339,7 @@ impl Context {
         Context::Grid,
         Context::Bucket,
         Context::ClusterTab,
+        Context::Stats,
         Context::Sidebar,
         Context::Normal,
     ];
@@ -285,6 +351,11 @@ impl Context {
             Context::HistorySearch => "history_search",
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
+            Context::Sessions => "sessions",
+            Context::DescribeSession => "describe_session",
+            Context::Themes => "themes",
+            Context::Palette => "palette",
+            Context::Menu => "menu",
             Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
@@ -301,6 +372,7 @@ impl Context {
             Context::Grid => "grid",
             Context::Bucket => "bucket",
             Context::ClusterTab => "cluster_tab",
+            Context::Stats => "stats",
             Context::Sidebar => "sidebar",
             Context::Normal => "normal",
         }
@@ -325,6 +397,10 @@ impl Context {
             Context::HistorySearch
                 | Context::Saved
                 | Context::SaveQuery
+                | Context::Sessions
+                | Context::DescribeSession
+                | Context::Themes
+                | Context::Palette
                 | Context::History
                 | Context::Completion
                 | Context::Preview
@@ -601,6 +677,60 @@ const SHARED: &[PresetBinding] = &[
     (Context::SaveQuery, Action::CursorRight, &["right"]),
     (Context::SaveQuery, Action::CursorStart, &["home"]),
     (Context::SaveQuery, Action::CursorEnd, &["end"]),
+    (Context::Sessions, Action::ResumeSession, &["enter"]),
+    (Context::Sessions, Action::DescribeSession, &["ctrl-e"]),
+    (Context::Sessions, Action::DeleteSession, &["ctrl-d"]),
+    (Context::Sessions, Action::CloseSessions, &["esc", "ctrl-c"]),
+    (Context::Sessions, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Sessions, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Sessions, Action::DeleteBefore, &["backspace"]),
+    (Context::Sessions, Action::DeleteAt, &["delete"]),
+    (Context::Sessions, Action::CursorLeft, &["left"]),
+    (Context::Sessions, Action::CursorRight, &["right"]),
+    (Context::Sessions, Action::CursorStart, &["home"]),
+    (Context::Sessions, Action::CursorEnd, &["end"]),
+    (Context::DescribeSession, Action::KeepDescription, &["enter"]),
+    (Context::DescribeSession, Action::LeaveDescription, &["esc", "ctrl-c"]),
+    (Context::DescribeSession, Action::DeleteBefore, &["backspace"]),
+    (Context::DescribeSession, Action::DeleteAt, &["delete"]),
+    (Context::DescribeSession, Action::CursorLeft, &["left"]),
+    (Context::DescribeSession, Action::CursorRight, &["right"]),
+    (Context::DescribeSession, Action::CursorStart, &["home"]),
+    (Context::DescribeSession, Action::CursorEnd, &["end"]),
+    (Context::Themes, Action::KeepTheme, &["enter"]),
+    (Context::Themes, Action::CloseThemes, &["esc", "ctrl-c"]),
+    (Context::Themes, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Themes, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Themes, Action::DeleteBefore, &["backspace"]),
+    (Context::Themes, Action::DeleteAt, &["delete"]),
+    (Context::Themes, Action::CursorLeft, &["left"]),
+    (Context::Themes, Action::CursorRight, &["right"]),
+    (Context::Themes, Action::CursorStart, &["home"]),
+    (Context::Themes, Action::CursorEnd, &["end"]),
+    (Context::Palette, Action::ChooseFound, &["enter"]),
+    (Context::Palette, Action::ClosePalette, &["esc", "ctrl-c"]),
+    (Context::Palette, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Palette, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Palette, Action::DeleteBefore, &["backspace"]),
+    (Context::Palette, Action::DeleteAt, &["delete"]),
+    (Context::Palette, Action::CursorLeft, &["left"]),
+    (Context::Palette, Action::CursorRight, &["right"]),
+    (Context::Palette, Action::CursorStart, &["home"]),
+    (Context::Palette, Action::CursorEnd, &["end"]),
+    (Context::Menu, Action::ChooseItem, &["enter"]),
+    (Context::Menu, Action::CloseMenu, &["esc", "ctrl-c"]),
+    (Context::Menu, Action::MoveDown, &["down", "ctrl-n", "j"]),
+    (Context::Menu, Action::MoveUp, &["up", "ctrl-p", "k"]),
+    // one key opens it wherever there is anything to do, but over what is open under the query box
+    (Context::QueryBox, Action::OpenPalette, &["ctrl-k"]),
+    (Context::CellEdit, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Form, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Download, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Export, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Upload, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Insert, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Sidebar, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Normal, Action::OpenPalette, &["ctrl-k", "space ?"]),
     (Context::History, Action::PreviousQuery, &["up"]),
     (Context::History, Action::NextQuery, &["down"]),
     (Context::Preview, Action::SendPreviewed, &["enter"]),
@@ -689,8 +819,38 @@ const SHARED: &[PresetBinding] = &[
     (Context::Insert, Action::LeaveInsert, &["esc"]),
     (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
+    // no key of their own, but the grid is where they are done: the palette and a cell's menu do them, and a user may bind them
+    (Context::Grid, Action::CopyCsv, &[]),
+    (Context::Grid, Action::CopyJson, &[]),
+    (Context::Grid, Action::CopyInserts, &[]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    // the keys of `shoaladm stats`, whichever the preset, since it is the same view
+    (Context::Stats, Action::NextScreen, &["tab"]),
+    (Context::Stats, Action::PreviousScreen, &["shift-tab"]),
+    (Context::Stats, Action::ShowScreen1, &["1"]),
+    (Context::Stats, Action::ShowScreen2, &["2"]),
+    (Context::Stats, Action::ShowScreen3, &["3"]),
+    (Context::Stats, Action::ShowScreen4, &["4"]),
+    (Context::Stats, Action::ShowScreen5, &["5"]),
+    (Context::Stats, Action::ShowScreen6, &["6"]),
+    (Context::Stats, Action::ShowScreen7, &["7"]),
+    (Context::Stats, Action::ShowScreen8, &["8"]),
+    (Context::Stats, Action::ShowScreen9, &["9"]),
+    (Context::Stats, Action::MoveLeft, &["left", "h"]),
+    (Context::Stats, Action::MoveUp, &["up", "k"]),
+    (Context::Stats, Action::MoveDown, &["down", "j"]),
+    (Context::Stats, Action::MoveRight, &["right", "l"]),
+    (Context::Stats, Action::PageUp, &["pageup"]),
+    (Context::Stats, Action::PageDown, &["pagedown"]),
+    (Context::Stats, Action::GoToStart, &["home"]),
+    (Context::Stats, Action::GoToEnd, &["end"]),
+    (Context::Stats, Action::FillScreen, &["space f"]),
+    (Context::Stats, Action::ShorterWindow, &["[", "-"]),
+    (Context::Stats, Action::LongerWindow, &["]", "+", "="]),
+    (Context::Stats, Action::FreezeStats, &["p"]),
+    (Context::Stats, Action::StatsHelp, &["?", "f1"]),
+    (Context::Stats, Action::CloseStatsHelp, &["esc"]),
     (Context::Sidebar, Action::MoveDown, &["down"]),
     (Context::Sidebar, Action::MoveUp, &["up"]),
     (Context::Sidebar, Action::UnfoldEntry, &["right"]),
@@ -708,8 +868,11 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenSaved, &["space g"]),
+    (Context::Normal, Action::OpenSessions, &["space u"]),
+    (Context::Normal, Action::OpenThemes, &["space a"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::CycleLatency, &["space L"]),
+    (Context::Normal, Action::OpenNotice, &["space j"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),
     (Context::Normal, Action::FocusSidebar, &["tab"]),
     (Context::Normal, Action::GrowPane, &["]"]),
@@ -733,6 +896,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::CopyTsv, &["y"]),
+    (Context::Grid, Action::SortColumn, &["s"]),
+    (Context::Grid, Action::OpenMenu, &["m"]),
     (Context::Grid, Action::ToggleDetail, &["r"]),
     (Context::Grid, Action::ToggleExpanded, &["R"]),
     (Context::Grid, Action::ToggleHistogram, &["H"]),
@@ -751,6 +917,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::CopyRow, &["O"]),
     (Context::Grid, Action::DeleteRows, &["d"]),
     (Context::Grid, Action::Export, &["E"]),
+    (Context::Grid, Action::CompareResults, &["D"]),
+    (Context::Grid, Action::ScrollTogether, &["T"]),
+    (Context::Grid, Action::ToggleWatch, &["W"]),
     (Context::Bucket, Action::MoveDown, &["j", "down"]),
     (Context::Bucket, Action::MoveUp, &["k", "up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
@@ -777,6 +946,13 @@ const VIM: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["-"]),
     (Context::Normal, Action::NextTab, &["g n"]),
     (Context::Normal, Action::PreviousTab, &["g p"]),
+    (Context::Normal, Action::OpenStatsTab, &["space s"]),
+    // vim's own keys for its windows
+    (Context::Normal, Action::SplitBeside, &["ctrl-w v"]),
+    (Context::Normal, Action::SplitBelow, &["ctrl-w s"]),
+    (Context::Normal, Action::NextPane, &["ctrl-w w"]),
+    (Context::Normal, Action::PreviousPane, &["ctrl-w W"]),
+    (Context::Normal, Action::ClosePane, &["ctrl-w q"]),
     (Context::Normal, Action::Quit, &["q"]),
 ];
 
@@ -797,6 +973,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::CopyTsv, &["space y"]),
+    (Context::Grid, Action::SortColumn, &["space s"]),
+    (Context::Grid, Action::OpenMenu, &["space m"]),
     (Context::Grid, Action::ToggleDetail, &["space i"]),
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
     (Context::Grid, Action::ToggleHistogram, &["space h"]),
@@ -815,6 +994,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::CopyRow, &["ctrl-d"]),
     (Context::Grid, Action::DeleteRows, &["delete"]),
     (Context::Grid, Action::Export, &["ctrl-e"]),
+    (Context::Grid, Action::CompareResults, &["space ="]),
+    (Context::Grid, Action::ScrollTogether, &["space T"]),
+    (Context::Grid, Action::ToggleWatch, &["space W"]),
     (Context::Bucket, Action::MoveDown, &["down"]),
     (Context::Bucket, Action::MoveUp, &["up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),
@@ -841,6 +1023,13 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["ctrl-w"]),
     (Context::Normal, Action::NextTab, &["ctrl-pagedown"]),
     (Context::Normal, Action::PreviousTab, &["ctrl-pageup"]),
+    // `space s` sorts a bucket here
+    (Context::Normal, Action::OpenStatsTab, &["space S"]),
+    (Context::Normal, Action::SplitBeside, &["space |"]),
+    (Context::Normal, Action::SplitBelow, &["space -"]),
+    (Context::Normal, Action::NextPane, &["f6"]),
+    (Context::Normal, Action::PreviousPane, &["shift-f6"]),
+    (Context::Normal, Action::ClosePane, &["space k"]),
     (Context::Normal, Action::Quit, &["ctrl-q"]),
 ];
 
@@ -1107,7 +1296,7 @@ impl Keymap {
                     Context::Form => "form",
                     Context::Download | Context::Export | Context::Upload => "path",
                     Context::Sidebar => "filter",
-                    Context::HistorySearch => "search",
+                    Context::HistorySearch | Context::Palette => "search",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
@@ -1213,6 +1402,26 @@ impl Keymap {
     /// * `context` - The context
     pub fn bindings(&self, context: Context) -> Vec<(Action, Vec<String>)> {
         self.continuations(&[context], &[])
+    }
+
+    /// The contexts an action is of: those either preset binds it in, then those the user does
+    ///
+    /// One the user has left without a key is still of the contexts it had one in.
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action
+    #[must_use]
+    pub fn homes(&self, action: Action) -> Vec<Context> {
+        let presets = SHARED.iter().chain(VIM).chain(PLAIN).map(|(context, bound, _)| (*context, *bound));
+        let own = self.bindings.iter().map(|binding| (binding.context, binding.action));
+        let mut homes = Vec::new();
+        for (context, _) in presets.chain(own).filter(|(_, bound)| *bound == action) {
+            if !homes.contains(&context) {
+                homes.push(context);
+            }
+        }
+        homes
     }
 
     /// The actions that could follow the keys pressed so far, each with the keys left to press

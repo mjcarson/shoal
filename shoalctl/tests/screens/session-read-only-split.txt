@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ (held) [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌Schema─┐┌¯\_(ツ─)_/¯ · Results─┐[DarkGray]┌¯\_(ツ[Cyan]─[DarkGray])_/¯ (held) · Results─┐
+[Cyan]│[DarkGray]type to filter[] [Cyan]││[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [Cyan]│[DarkGray]│# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray]│
+[Cyan]│[Black on Cyan BOLD]▸ Film[] [Cyan]││[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [Cyan]│[DarkGray]│# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray]│
+[Cyan]│[] [Cyan]││[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minute[Cyan]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minut[DarkGray]│
+[Cyan]│[] [Cyan]││[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [Cyan]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray]│
+[Cyan]│[] [Cyan]││[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [Cyan]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray]│
+[Cyan]│[] [Cyan]││[DarkGray]# rows[] [Cyan]│[DarkGray]│# rows[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[]SCAN Film [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[DarkGray]reading figures…[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[DarkGray]ctrl-t counts[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]│[DarkGray]enter opens, right more, esc out[] [Cyan]││[] [Cyan]│[DarkGray]│[] [DarkGray]│
+[Cyan]└─┘└─┘[DarkGray]└─┘
+[DarkGray]─
+[Black on Green BOLD] INSERT [] READ-ONLY[DarkGray] # as nobody no TLS schema #

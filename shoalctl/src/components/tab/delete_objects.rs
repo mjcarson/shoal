@@ -3,7 +3,6 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
@@ -12,9 +11,10 @@ use std::sync::Arc;
 
 use super::browser::{counted, cut_start};
 use super::download::Picked;
-use super::grid::{cut, dim};
+use super::grid::{cut};
 use super::upload::named;
 use crate::guard::{self, Access, Refused, Step, WriteKind};
+use crate::theme::{Role, Theme};
 
 /// How many of the directories that go whole are named
 const NAMED: usize = 3;
@@ -84,7 +84,8 @@ impl DeletePreview {
     ///
     /// * `picked` - What is deleted
     /// * `width` - The width of each line
-    fn said(&self, picked: &Picked, width: usize) -> Vec<Line<'static>> {
+    /// * `theme` - What it is drawn in
+    fn said(&self, picked: &Picked, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let so_far = if picked.pages() { " read so far" } else { "" };
         let totals = format!("{}, {}{so_far}, of ", counted(picked.objects.len() as u64), human_bytes(picked.bytes()));
         let target = cut_start(&self.target, width.saturating_sub(totals.chars().count()));
@@ -98,7 +99,7 @@ impl DeletePreview {
         ];
         // more goes than is named under this, so it is said which
         if picked.pages() {
-            let warn = Style::default().fg(Color::Yellow);
+            let warn = theme.fg(Role::Warning);
             let more = match picked.directories.len().saturating_sub(NAMED) {
                 0 => String::new(),
                 more => format!(" and {more} more"),
@@ -113,7 +114,7 @@ impl DeletePreview {
             }
         }
         let said = "whatever is at a path by then is deleted, and nothing brings it back";
-        lines.push(Line::styled(cut(said, false, width), dim()));
+        lines.push(Line::styled(cut(said, false, width), theme.fg(Role::Muted)));
         lines.push(Line::default());
         lines
     }
@@ -124,11 +125,12 @@ impl DeletePreview {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
         let Some(picked) = &self.held else { return };
         let width = usize::from(area.width.saturating_sub(2));
-        let mut lines = self.said(picked, width);
+        let mut lines = self.said(picked, width, theme);
         // the objects take what is left of the pane, and those out of sight are not formatted
         let height = usize::from(area.height.saturating_sub(2)).saturating_sub(lines.len());
         self.top = self.top.min(picked.objects.len().saturating_sub(height));
@@ -139,7 +141,7 @@ impl DeletePreview {
         }
         let last = (self.top + height).min(picked.objects.len());
         let title = format!("Delete ({} to {last} of {})", (self.top + 1).min(last), picked.objects.len());
-        let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
-        frame.render_widget(Paragraph::new(lines).style(Style::default().fg(Color::White)).block(block), area);
+        let block = Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(border));
+        frame.render_widget(Paragraph::new(lines).style(theme.fg(Role::Text)).block(block), area);
     }
 }

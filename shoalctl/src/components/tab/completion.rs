@@ -7,8 +7,8 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
-    style::{Color, Modifier, Style},
+    layout::{Position, Rect},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
@@ -17,6 +17,7 @@ use shoal::traits::QuerySupport;
 use unicode_width::UnicodeWidthStr;
 
 use super::Tab;
+use crate::theme::{Role, Theme};
 
 /// The most rows the menu will ever show at once before it starts scrolling
 const MAX_ROWS: usize = 10;
@@ -168,7 +169,10 @@ impl CompletionState {
 /// The completion menu component
 ///
 /// Renders the suggestions for the active tab as a floating menu next to the word being typed.
-pub struct CompletionMenu;
+pub struct CompletionMenu {
+    /// Where the last frame drew it, empty if it did not
+    area: Rect,
+}
 
 impl CompletionMenu {
     /// Create a new completion menu component
@@ -177,7 +181,22 @@ impl CompletionMenu {
     ///
     /// A new CompletionMenu instance
     pub fn new() -> Self {
-        Self
+        Self { area: Rect::default() }
+    }
+
+    /// Whether the last frame drew the menu over a place on the screen
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The place
+    #[must_use]
+    pub fn covers(&self, at: Position) -> bool {
+        self.area.contains(at)
+    }
+
+    /// Forget where the menu was drawn, for a frame that may not draw it
+    pub fn put_away(&mut self) {
+        self.area = Rect::default();
     }
 
     /// Render the completion menu to the frame
@@ -190,11 +209,13 @@ impl CompletionMenu {
     /// * `frame` - The frame to render to
     /// * `cursor` - Where the query box's cursor was drawn on screen
     /// * `tab` - The tab whose menu we are rendering
+    /// * `theme` - What it is drawn in
     pub fn render<S: QuerySupport + Send + Sync>(
-        &self,
+        &mut self,
         frame: &mut Frame,
         cursor: (u16, u16),
         tab: &Tab<S>,
+        theme: &Theme,
     ) {
         // there is nothing to draw for a closed menu
         if !tab.completion.is_open() {
@@ -239,14 +260,10 @@ impl CompletionMenu {
         };
         let area = Rect::new(x, y, width, height);
         // the menu's own colors, which are close enough to helix's defaults to feel familiar
-        let menu = Style::default().bg(Color::Rgb(60, 60, 60)).fg(Color::White);
-        let selected = Style::default()
-            .bg(Color::Rgb(90, 90, 120))
-            .fg(Color::White)
+        let menu = theme.on(Role::Text, Role::Overlay);
+        let selected = theme.on(Role::Text, Role::Chosen)
             .add_modifier(Modifier::BOLD);
-        let detail_style = Style::default()
-            .bg(Color::Rgb(60, 60, 60))
-            .fg(Color::DarkGray);
+        let detail_style = theme.on(Role::Muted, Role::Overlay);
         // build a line for each visible suggestion
         let mut lines = Vec::with_capacity(rows);
         for offset in 0..rows {
@@ -290,11 +307,13 @@ impl CompletionMenu {
                     } else {
                         " "
                     },
-                    Style::default().bg(Color::Rgb(60, 60, 60)).fg(Color::Gray),
+                    theme.on(Role::OverlayBorder, Role::Overlay),
                 ));
             }
             lines.push(Line::from(spans));
         }
+        // a click on it is on nothing behind it
+        self.area = area;
         // clear the area first, since this floats over whatever is behind it
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).style(menu), area);

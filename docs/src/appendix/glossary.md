@@ -948,7 +948,8 @@ copies it leads, its trailing insert, update and delete rates in rows and bytes 
 seconds, a minute and five minutes, and every plan's progress and estimate. Counted per shard,
 combined per node and held by the control leader ([F52](../features/cluster-stats.md)). Since
 [F64](../features/stats-tui.md) a member's figures carry its machine's hostname, which the admin
-tools name it by, and `shoaladm stats` charts them full screen on a terminal. Since
+tools name it by, and `shoaladm stats` charts them full screen on a terminal, as `shoalctl` does in
+[a tab](../operations/shoalctl.md#the-stats-tab). Since
 [F65](../features/query-figures-home-tab.md) they carry the member's query figures too.
 
 **Query figures** — What a node's clients were answered, counted where they connected: answers

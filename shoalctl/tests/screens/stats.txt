@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ [] [Black on Blue BOLD] Stats [] [Black on Green BOLD] + [] │
+[]└─┘
+[Magenta]┌Stats─┐
+[Magenta]│[BOLD]shoaladm stats · # · every #t[] [Magenta]│
+[Magenta]│[DarkGray]waiting for the first answer...[] [Magenta]│
+[Magenta]│[] [Black on Cyan]# home[] # queries # cluster # writes # streams # placement # memory # storage # pools [DarkGray]last #t[Magenta]│
+[Magenta]│[Cyan BOLD]┌ ops/s by kind ─┐[DarkGray]┌[DarkGray BOLD] queries/s [DarkGray]─┐┌[DarkGray BOLD] read bytes/s [DarkGray]─┐[Magenta]│
+[Magenta]│[Cyan BOLD]│[DarkGray]no figures in this window yet[] [Cyan BOLD]│[DarkGray]│no figures in this window yet[] [DarkGray]││no figures in this window yet[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]│[] [Cyan BOLD]│[DarkGray]│[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[Cyan BOLD]└─┘[DarkGray]└─┘└─┘[Magenta]│
+[Magenta]│[DarkGray]┌[DarkGray BOLD] write bytes/s [DarkGray]─┐┌[DarkGray BOLD] p#t [DarkGray]─┐┌[DarkGray BOLD] resident [DarkGray]─┐[Magenta]│
+[Magenta]│[DarkGray]│no figures in this window yet[] [DarkGray]││no figures in this window yet[] [DarkGray]││no figures in this window yet[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]│[] [DarkGray]││[] [DarkGray]││[] [DarkGray]│[Magenta]│
+[Magenta]│[DarkGray]└─┘└─┘└─┘[Magenta]│
+[Magenta]│[DarkGray]tab next screen ← ↑ ↓ → select space f full screen [ ] window p freeze ? help[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

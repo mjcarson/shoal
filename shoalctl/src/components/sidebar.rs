@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -18,6 +18,7 @@ use shoaladm::wizard::view::human_bytes;
 use super::TypedText;
 use crate::figures::{Figures, Holding};
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// The lines the sidebar draws around its entries: its borders, its filter and its foot
 const CHROME: u16 = 7;
@@ -178,6 +179,15 @@ fn beside(holding: Holding, room: usize, (counts, bytes): (usize, usize)) -> Str
 }
 
 impl Entry {
+    /// The statement that opens this entry: a scan of a table, or a listing of a bucket
+    fn opened(&self) -> Opened {
+        let query = match self.kind {
+            Kind::Table { .. } => format!("SCAN {}", self.name),
+            Kind::Bucket => format!("LIST {}", self.name),
+        };
+        Opened { label: self.name.to_owned(), cursor: query.len(), query, runs: true }
+    }
+
     /// What this entry holds, if the figures say
     ///
     /// # Arguments
@@ -416,20 +426,23 @@ impl Sidebar {
     #[must_use]
     pub fn under_cursor(&self) -> Option<Opened> {
         let (at, part, _) = self.lines().get(self.cursor).copied()?;
-        let Entry { name, kind, .. } = &self.entries[at];
-        let label = (*name).to_owned();
-        let whole = |query: String| Opened { label: label.clone(), cursor: query.len(), query, runs: true };
+        let entry = &self.entries[at];
+        let Entry { name, kind, .. } = entry;
         Some(match (kind, part) {
-            (Kind::Bucket, _) => whole(format!("LIST {name}")),
             (Kind::Table { columns, .. }, Part::Order) => {
                 // each field that places a partition has to be named, the first written into first
                 let places: Vec<String> = places(columns).iter().map(|place| format!("{place} = ")).collect();
                 let head = format!("SCAN {name} UNDER ");
                 let cursor = head.len() + places.first().map_or(0, String::len);
-                Opened { query: format!("{head}{}", places.join(", ")), label, cursor, runs: false }
+                Opened { query: format!("{head}{}", places.join(", ")), label: (*name).to_owned(), cursor, runs: false }
             }
-            (Kind::Table { .. }, _) => whole(format!("SCAN {name}")),
+            _ => entry.opened(),
         })
+    }
+
+    /// The statement that opens each table and each bucket, whatever the filter, and whether it is a bucket's
+    pub fn openings(&self) -> impl Iterator<Item = (Opened, bool)> + '_ {
+        self.entries.iter().map(|entry| (entry.opened(), matches!(entry.kind, Kind::Bucket)))
     }
 
     /// The statement that counts the rows of the table the cursor is in, on whichever line of it
@@ -478,11 +491,12 @@ impl Sidebar {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - Where to draw it
-    /// * `border` - The colour of its border while it is focused
+    /// * `border` - What its border is drawn as while it is focused
     /// * `focused` - Whether it is
     /// * `keys` - The keys its foot names
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color, focused: bool, keys: &SidebarKeys) {
-        let dim = Style::default().fg(Color::DarkGray);
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, focused: bool, keys: &SidebarKeys, theme: &Theme) {
+        let dim = theme.fg(Role::Muted);
         // move the window no further than keeps the cursor in it
         self.height = usize::from(area.height.saturating_sub(CHROME));
         self.top = self.top.min(self.cursor);
@@ -507,14 +521,14 @@ impl Sidebar {
         let width = usize::from(area.width.saturating_sub(2));
         for (row, (at, part, open)) in shown.iter().enumerate().skip(self.top).take(self.height) {
             let style = match part {
-                Part::Head => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                Part::Column(_) => Style::default().fg(Color::White),
-                Part::Projection(_) | Part::Order => Style::default().fg(Color::Cyan),
+                Part::Head => theme.fg(Role::Text).add_modifier(Modifier::BOLD),
+                Part::Column(_) => theme.fg(Role::Text),
+                Part::Projection(_) | Part::Order => theme.fg(Role::Header),
             };
             // the cursor is the grid's while the sidebar has the keys, and faint while it does not
             let style = match (row == self.cursor, focused) {
-                (true, true) => style.fg(Color::Black).bg(Color::Cyan),
-                (true, false) => style.bg(Color::DarkGray),
+                (true, true) => style.patch(theme.on(Role::OnCursor, Role::Cursor)),
+                (true, false) => theme.behind(style, Role::Selection),
                 (false, _) => style,
             };
             let entry = &self.entries[*at];
@@ -529,7 +543,7 @@ impl Sidebar {
             // figures that may not hold any more are faint, but for the cursor's, which would be lost on it
             let faint = match (self.figures.current(), row == self.cursor) {
                 (_, true) => Style::default(),
-                (true, false) => Style::default().fg(Color::Gray).remove_modifier(Modifier::BOLD),
+                (true, false) => theme.fg(Role::OnSelection).remove_modifier(Modifier::BOLD),
                 (false, false) => dim.remove_modifier(Modifier::BOLD),
             };
             lines.push(Line::from(vec![Span::raw(text), Span::styled(format!("{figures:>room$}"), faint)]).style(style));
@@ -548,7 +562,7 @@ impl Sidebar {
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Schema")
-            .border_style(if focused { Style::default().fg(border) } else { dim });
+            .border_style(if focused { theme.fg(border) } else { dim });
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

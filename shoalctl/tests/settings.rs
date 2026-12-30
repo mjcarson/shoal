@@ -3,14 +3,17 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
-use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
+use shoalctl::clipboard::ClipboardLimit;
+use shoalctl::guard::{Access, WriteKind};
 use shoalctl::history::HistoryCap;
+use shoalctl::resume::SessionCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
 use shoalctl::log::LogLevel;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::scan_lanes::Prefer;
 use shoalctl::session::Reads;
 use shoalctl::settings::{Settings, SettingsFile};
+use shoalctl::theme::{Builtin, Choice};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -73,6 +76,38 @@ fn no_config_file_is_todays_keymap() {
     }
 }
 
+/// A user's own theme beside the config is named as any other, for every cluster or one, whatever is wrong with it
+#[test]
+fn a_users_own_theme_is_named() {
+    let (dir, path) = config("shoalctl:\n  theme: mine\n  inventories:\n    prod: {theme: red}\n");
+    let refused = format!("{:#}", SettingsFile::read(&path).expect_err("there are none"));
+    assert!(refused.contains("theme: `mine`") && refused.contains("none of your own in"), "{refused}");
+    std::fs::create_dir(dir.path().join("themes")).expect("the themes' directory");
+    std::fs::write(dir.path().join("themes/mine.yaml"), "extends: nord").expect("a theme");
+    std::fs::write(dir.path().join("themes/red.yaml"), "roles: {bordr: red}").expect("a theme");
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    for (cluster, theme) in [(None, "mine"), (Some("lab"), "mine"), (Some("prod"), "red")] {
+        assert_eq!(file.clone().for_cluster(cluster).theme, Choice::Own(theme.to_owned()), "{cluster:?}");
+    }
+    // they are there for an argument to name with no config at all
+    std::fs::remove_file(&path).expect("a remove");
+    assert_eq!(SettingsFile::read(&path).expect("no file was refused").themes().all().len(), 2);
+}
+
+/// A cluster's theme is over the file's, and one there is none of is refused by name with those there are, whichever would be drawn
+#[test]
+fn a_clusters_theme_is_over_the_files() {
+    let file = read("shoalctl:\n  theme: nord\n  inventories:\n    prod: {theme: high-contrast}\n    lab: {read_only: true}\n");
+    for (cluster, theme) in [(None, Builtin::Nord), (Some("lab"), Builtin::Nord), (Some("prod"), Builtin::HighContrast)] {
+        assert_eq!(file.clone().for_cluster(cluster).theme, theme.into(), "{cluster:?}");
+    }
+    for wrong in ["shoalctl:\n  theme: solarised\n", "shoalctl:\n  theme: solarised\n  inventories:\n    prod: {theme: nord}\n"] {
+        let (_dir, path) = config(wrong);
+        let refused = format!("{:#}", SettingsFile::read(&path).expect_err("it is no theme"));
+        assert!(refused.contains("theme: `solarised`") && refused.contains("gruvbox-light"), "{refused}");
+    }
+}
+
 /// A cluster's entry is laid over the file's own settings, and changes no other cluster's
 #[test]
 fn an_inventorys_setting_overrides_the_files_for_it_alone() {
@@ -127,6 +162,12 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{log_level: loud}", "`loud` is not a level"),
         ("{history: some}", "history"),
         ("{history: -1}", "history"),
+        ("{sessions: {keep: some}}", "keep"),
+        ("{sessions: {kept: 5}}", "kept"),
+        ("{sessions: {max_age: 30}}", "`30` is no age"),
+        ("{sessions: {max_age: 0d}}", "`0d` is no age"),
+        ("{sessions: {max_age: 99999999999999999999d}}", "is no age"),
+        ("{clipboard_limit: lots}", "clipboard_limit"),
         // a colour is checked where it would not be drawn too
         ("{read_only: true, accent: mauvish}", "mauvish"),
         (
@@ -196,7 +237,7 @@ fn a_cluster_is_read_only_by_the_setting_named() {
         assert_eq!(access, Access::ReadOnly { by });
     }
     let lab = file.for_cluster(Some("lab"));
-    assert_eq!(lab.access, Access::Writes { accent: WRITES_ACCENT });
+    assert_eq!(lab.access, Access::Writes { accent: None });
     // which the flag takes away again, and is what is named then
     let said = lab.read_only().access.check(WriteKind::Upload).expect_err("an upload was taken");
     assert!(said.to_string().contains("--read-only"), "{said}");
@@ -222,6 +263,27 @@ fn a_cluster_keeps_as_many_queries_as_it_says() {
     assert_eq!(file.clone().for_cluster(Some("lab")).history, HistoryCap(50));
     assert_eq!(file.for_cluster(None).history, HistoryCap(50));
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).history, HistoryCap(10_000));
+}
+
+/// As many of a cluster's sessions are kept as its entry says, and for as long, each of the two the file's where it does not
+#[test]
+fn a_cluster_keeps_as_many_sessions_as_it_says() {
+    let hours = |hours: u64| Some(Duration::from_secs(hours * 3_600));
+    let file = read("shoalctl: {sessions: {keep: 20, max_age: 30d}, inventories: {prod: {sessions: {max_age: 36h}}, lab: {sessions: {keep: 0}}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).sessions, SessionCap { keep: 20, max_age: hours(36) });
+    assert_eq!(file.clone().for_cluster(Some("lab")).sessions, SessionCap { keep: 0, max_age: hours(720) });
+    assert_eq!(file.for_cluster(None).sessions, SessionCap { keep: 20, max_age: hours(720) });
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).sessions, SessionCap { keep: 100, max_age: None });
+}
+
+/// A terminal is sent as much to copy as a cluster's entry says, or the file, or 100,000 bytes where neither does
+#[test]
+fn a_cluster_copies_as_much_as_it_says() {
+    let file = read("shoalctl: {clipboard_limit: 5000, inventories: {prod: {clipboard_limit: 0}, lab: {}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).clipboard_limit, ClipboardLimit(0));
+    assert_eq!(file.clone().for_cluster(Some("lab")).clipboard_limit, ClipboardLimit(5000));
+    assert_eq!(file.for_cluster(None).clipboard_limit, ClipboardLimit(5000));
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).clipboard_limit, ClipboardLimit(100_000));
 }
 
 /// A cluster's own level, page, copies, deadline and node are laid over the file's, one at a time, and `default` lifts one

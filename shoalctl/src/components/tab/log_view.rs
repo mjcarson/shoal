@@ -3,13 +3,13 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::log::LogLines;
+use crate::theme::{Role, Theme};
 
 /// A window over the log, which follows its newest line until it is scrolled up
 #[derive(Debug, Clone)]
@@ -57,9 +57,10 @@ impl LogView {
     ///
     /// * `frame` - The frame to render to
     /// * `area` - The area to draw in
-    /// * `border` - The colour of its border
+    /// * `border` - What its border is drawn as
     /// * `scroll_x` - The columns the lines are scrolled right by
-    pub fn draw(&self, frame: &mut Frame, area: Rect, border: Color, scroll_x: u16) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&self, frame: &mut Frame, area: Rect, border: Role, scroll_x: u16, theme: &Theme) {
         let shown = self.lines.shown(self.top, usize::from(area.height.saturating_sub(2)));
         // where the whole of it is, and how far the view is from the newest line
         let place = match self.lines.place() {
@@ -72,16 +73,16 @@ impl LogView {
         };
         let lines: Vec<Line> = match shown.lines.is_empty() {
             true => vec![Line::from("Nothing has been logged yet")],
-            false => shown.lines.into_iter().map(Self::line).collect(),
+            false => shown.lines.into_iter().map(|line| Self::line(line, theme)).collect(),
         };
         let log = Paragraph::new(lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
-                    .border_style(Style::default().fg(border)),
+                    .border_style(theme.fg(border)),
             )
-            .style(Style::default().fg(Color::White))
+            .style(theme.fg(Role::Text))
             .scroll((0, scroll_x));
         frame.render_widget(log, area);
     }
@@ -91,14 +92,15 @@ impl LogView {
     /// # Arguments
     ///
     /// * `line` - The line as it was logged
-    fn line(line: String) -> Line<'static> {
-        let color = match line.split_whitespace().nth(1) {
-            Some("ERROR") => Some(Color::Red),
-            Some("WARN") => Some(Color::Yellow),
+    /// * `theme` - What it is drawn in
+    fn line(line: String, theme: &Theme) -> Line<'static> {
+        let role = match line.split_whitespace().nth(1) {
+            Some("ERROR") => Some(Role::Error),
+            Some("WARN") => Some(Role::Warning),
             _ => None,
         };
-        match color {
-            Some(color) => Line::from(Span::styled(line, Style::default().fg(color))),
+        match role {
+            Some(role) => Line::from(Span::styled(line, theme.fg(role))),
             None => Line::from(line),
         }
     }

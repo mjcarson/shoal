@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ()_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[Cyan]┌[Cyan BOLD] Query [Cyan]─┐
+[Cyan]│[White]SOURCE '/tmp/shoalctl-screens-#/script/films.shql' [Cyan]│
+[Cyan]└─┘
+[Red]┌[Red BOLD] Error [Red]─┐
+[Red]│/tmp/shoalctl-screens-#/script/films.shql:# the insert was refused, RowExists: a row exists where none was expected │
+[Red]└─┘
+[Magenta]┌Results (failed)─┐
+[Magenta]│[White]> INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) IF NOT EXISTS [Magenta]│
+[Magenta]│[White]inserted one row into Film [Magenta]│
+[Magenta]│[White]> INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) IF NOT EXISTS [Magenta]│
+[Magenta]│[White]/tmp/shoalctl-screens-#/script/films.shql:# the insert was refused, RowExists: a row exists where none was expected [Magenta]│
+[Magenta]│[White] INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) IF NOT EXISTS [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

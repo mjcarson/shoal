@@ -1,0 +1,40 @@
+[#D8DEE9 on #2E3440]┌Tabs─┐
+[#D8DEE9 on #2E3440]│[#2E3440 on #81A1C1 BOLD] ¯\_(ツ[] [#2E3440 on #81A1C1 BOLD])_/¯ [#D8DEE9 on #2E3440] [#2E3440 on #A3BE8C BOLD] + [#D8DEE9 on #2E3440] │
+[#D8DEE9 on #2E3440]└─┘
+[208 on #2E3440]┌[208 on #2E3440 BOLD] Query [208 on #2E3440]─┐
+[208 on #2E3440]│[#D8DEE9 on #2E3440] [208 on #2E3440]│
+[208 on #2E3440]└─┘
+[#88C0D0 on #2E3440]┌ Themes (# found) ─┐
+[#88C0D0 on #2E3440]│[#858D9E on #2E3440]search: [#D8DEE9 on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]light dark on white [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]high-contrast white on black, every colour at # to # [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]catppuccin-mocha a dark palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]catppuccin-latte a light palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]gruvbox-dark a dark palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]gruvbox-light a light palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]nord a dark palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]dracula a dark palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #2E3440]one-dark a dark palette [#858D9E on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#D8DEE9 on #434C5E]prod yours, from nord, with # mistakes in use[#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#C88E97 on #2E3440]✗ roles: `eror` is no role[#D8DEE9 on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#C88E97 on #2E3440]✗ roles: header: `yelow` is not a colour: write a name such as `yellow`, "#rrggbb", or an index up to #[#D8DEE9 on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]│[#858D9E on #2E3440]enter keeps it for this session, esc goes back, `theme: prod` in the config keeps it for good[#D8DEE9 on #2E3440] [#88C0D0 on #2E3440]│
+[#88C0D0 on #2E3440]└─┘
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#B591AF on #2E3440]│
+[#B591AF on #2E3440]└─┘
+[#B591AF on #2E3440]─
+[#2E3440 on #B591AF BOLD] NORMAL [#858D9E on #2E3440] # as nobody no TLS schema #

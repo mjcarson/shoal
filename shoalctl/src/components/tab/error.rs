@@ -13,7 +13,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::client::ShqlParseError;
@@ -21,6 +21,7 @@ use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Tab;
+use crate::theme::{Role, Theme};
 
 /// The most rows of text the error box will grow to before its message is cut short
 const MAX_ERROR_ROWS: usize = 3;
@@ -310,11 +311,13 @@ impl ErrorBar {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the box in
     /// * `tab` - The tab whose error is being drawn, if there is one
+    /// * `theme` - What it is drawn in
     pub fn render<S: QuerySupport + Send + Sync>(
         &self,
         frame: &mut Frame,
         area: Rect,
         tab: Option<&Tab<S>>,
+        theme: &Theme,
     ) {
         // only render an error if we have a tab with one on it
         let Some(tab) = tab else {
@@ -331,13 +334,13 @@ impl ErrorBar {
         let rows = message_rows(error, &tab.query, Self::inner_width(area.width));
         // build the box, which is the one piece of chrome that is always red
         let message = Paragraph::new(rows.join("\n"))
-            .style(Style::default().fg(Color::Red))
+            .style(theme.fg(Role::Error))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red))
+                    .border_style(theme.fg(Role::Error))
                     .title(" Error ")
-                    .title_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                    .title_style(theme.fg(Role::Error).add_modifier(Modifier::BOLD)),
             );
         // render the box
         frame.render_widget(message, area);

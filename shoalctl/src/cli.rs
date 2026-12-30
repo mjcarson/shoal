@@ -23,11 +23,14 @@
 //! `-e` and `-f` run statements with no UI at all ([`crate::script`]): their rows go to stdout, what each write did and what went
 //! wrong to stderr, and the process exits 1 at the first that fails. So a query can be run by a shell script, cron or CI.
 //!
+//! `resume` opens the UI with the tabs that an earlier session had ([`crate::resume`]), picked from a list or named by its id. None of
+//! their queries is run.
+//!
 //! A program with commands of its own takes [`TuiArgs`] as one of them and hands it to [`run`],
 //! as the TMDB dataset loader does with its `tui`
 //! ([F54](../../docs/src/features/tmdb-dataset-deployment.md)).
 
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand};
 use rkyv::Archive;
 use shoal::client::{ClientOptions, ConnectError, Errors, Shoal};
 use shoal::shared::auth::Credentials;
@@ -36,19 +39,22 @@ use shoal::traits::QuerySupport;
 use shoaladm::cli::ProjectArgs;
 use shoaladm::config::{self, Config};
 use shoaladm::deploy::Deployment;
+use shoaladm::deploy::ops::record_names;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::guard::Access;
 use crate::history::{History, Place};
 use crate::link;
 use crate::log;
 use crate::password::password;
+use crate::resume::{Resume, Sessions, short};
 use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
-use crate::session::Session;
+use crate::session::{Deployed, Session};
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
@@ -66,27 +72,40 @@ pub struct Cli {
     pub tui: TuiArgs,
 }
 
+/// What to open the terminal UI with
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum TuiCommand {
+    /// Open the tabs an earlier session had, running none of their queries
+    Resume {
+        /// The session, by its id or the start of it; one is picked from a list if not given
+        id: Option<String>,
+    },
+}
+
 /// Where the terminal UI connects, or the statements to run in its place
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
     /// A node to connect to, as nobody unless --user is given; 127.0.0.1:12000 when nothing names a cluster
-    #[clap(long, conflicts_with = "inventory")]
+    #[clap(long, global = true, conflicts_with = "inventory")]
     pub addr: Option<String>,
     /// The user to log in to --addr as; the password is read from SHOAL_PASSWORD, or asked for if that is not set
-    #[clap(long, value_name = "NAME", requires = "addr", conflicts_with = "inventory")]
+    #[clap(long, global = true, value_name = "NAME", requires = "addr", conflicts_with = "inventory")]
     pub user: Option<String>,
     /// Connect to --addr over TLS, trusting the certificates this PEM file's authority signed
-    #[clap(long, value_name = "PEM", requires = "addr", conflicts_with = "inventory")]
+    #[clap(long, global = true, value_name = "PEM", requires = "addr", conflicts_with = "inventory")]
     pub ca: Option<PathBuf>,
     /// The name --addr's certificate is for, where that is not the address
-    #[clap(long, value_name = "NAME", requires = "addr", requires = "ca", conflicts_with = "inventory")]
+    #[clap(long, global = true, value_name = "NAME", requires = "addr", requires = "ca", conflicts_with = "inventory")]
     pub server_name: Option<String>,
     /// A deployed cluster to connect to as its admin; the project's inventory.yml or the config's default if not given
-    #[clap(long, short)]
+    #[clap(long, short, global = true)]
     pub inventory: Option<PathBuf>,
     /// Refuse every write, whatever the config says
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub read_only: bool,
+    /// The theme to draw the UI in, over the config's: dark, light, one of your own in the config's themes/, or any other a wrong name lists
+    #[clap(long, global = true, value_name = "NAME")]
+    pub theme: Option<String>,
     /// Run these statements, a `;` between each, and exit without opening the UI; may be given more than once
     #[clap(long, short, value_name = "STATEMENTS", allow_hyphen_values = true, conflicts_with = "file")]
     pub execute: Vec<String>,
@@ -97,8 +116,11 @@ pub struct TuiArgs {
     #[clap(long, value_enum)]
     pub format: Option<Shown>,
     /// Have an IMPORT send the rows it can read and write the others to its refused file, rather than refuse the whole file
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub skip_bad_rows: bool,
+    /// What to open the UI with, which is one empty tab if not given
+    #[clap(subcommand)]
+    pub command: Option<TuiCommand>,
 }
 
 impl TuiArgs {
@@ -124,6 +146,46 @@ impl TuiArgs {
             options = options.credentials(Credentials::scram(user, password(user, addr)?));
         }
         Ok(options)
+    }
+
+    /// Find the session that is to be resumed, if one is, before anything is connected to
+    ///
+    /// # Arguments
+    ///
+    /// * `sessions` - The inventory's sessions
+    ///
+    /// # Errors
+    ///
+    /// When there is none to pick from, the id names none or several, or it cannot be read.
+    fn resumed(&self, sessions: &Sessions) -> Result<Option<Resume>, String> {
+        let Some(TuiCommand::Resume { id }) = &self.command else { return Ok(None) };
+        if let Some(id) = id {
+            let claimed = sessions.named(id).and_then(|id| sessions.claim(id))?;
+            return Ok(Some(Resume::One(Box::new(claimed))));
+        }
+        let read = sessions.read();
+        match (read.sessions.is_empty(), read.problems.into_iter().next()) {
+            (true, Some(why)) => Err(why),
+            (true, None) => Err("no session was kept here yet".to_owned()),
+            (false, _) => Ok(Some(Resume::Pick)),
+        }
+    }
+
+    /// The command that resumes a session of whatever these arguments connect to
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The session
+    fn resumes(&self, id: Uuid) -> String {
+        let mut command = "shoalctl".to_owned();
+        let paths = [("-i", &self.inventory), ("--ca", &self.ca)].map(|(flag, path)| (flag, path.as_ref().map(|path| path.display().to_string())));
+        let names = [("--addr", &self.addr), ("--user", &self.user), ("--server-name", &self.server_name)].map(|(flag, name)| (flag, name.clone()));
+        for (flag, value) in paths.into_iter().chain(names) {
+            if let Some(value) = value {
+                command.push_str(&format!(" {flag} {value}"));
+            }
+        }
+        format!("{command} resume {}", short(id))
     }
 
     /// Read the statements that are to be run in place of opening the UI, if any are
@@ -320,6 +382,8 @@ where
     crate::report_errors();
     // the statements are read first, and a format for rows that nothing will write is refused
     let script = match args.script::<S>() {
+        // a script opens no UI, so there is nothing to resume a session in
+        Ok(Some(_)) if args.command.is_some() => fail("resume opens the UI, and -e and -f run with none: give one or the other"),
         Ok(None) if args.format.is_some() => fail("--format is of the rows of -e or -f, and neither was given"),
         Ok(script) => script,
         // a statement that does not parse needs no node to say so
@@ -335,39 +399,54 @@ where
     };
     // the flag goes over whatever the cluster was given, and only takes writing away
     let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
-    let mut settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows);
+    let themes = settings.themes().clone();
+    let settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows);
+    let mut settings = settings.themed(args.theme.as_deref(), &themes).unwrap_or_else(|why| fail(&format!("--theme: {why}")));
     if args.read_only {
         settings = settings.read_only();
     }
     // log before anything is connected to, so why a connection failed is in it
     let log = log::start(settings.log_level);
     let addr = args.addr.as_deref().unwrap_or(DEFAULT_ADDR);
+    // the sessions are the cluster's, or the address's where that is all there is to go by
+    let place = cluster.map_or(Place::Address(addr), Place::Cluster);
+    // no text of a query is kept on disk where the history keeps none
+    let sessions = match settings.history.0 {
+        0 => Sessions::none("no session is kept, since `history` is 0"),
+        _ => Sessions::open(place, settings.sessions),
+    };
+    // one that is not there is said before a login is asked for
+    let resume = args.resumed(&sessions).unwrap_or_else(|why| fail(&why));
     // a deployed cluster is connected to as its admin, and an address as whoever was named
-    let shoal = match &deployment {
+    let (shoal, deployed) = match &deployment {
         Some(deployment) => {
             let record = deployment.state.record()?;
-            deployment.any_member::<S>(&record).await?
+            // what the inventory calls the cluster and its nodes, which the figures are drawn under
+            let deployed = Deployed { name: deployment.inventory.name.clone(), nodes: record_names(&record) };
+            (deployment.any_member::<S>(&record).await?, Some(deployed))
         }
         None => {
             let options = args.options(addr).unwrap_or_else(|why| fail(&why));
-            connect::<S>(addr, options).await.unwrap_or_else(|why| fail(&format!("{addr}: {why}")))
+            (connect::<S>(addr, options).await.unwrap_or_else(|why| fail(&format!("{addr}: {why}"))), None)
         }
     };
     // a member it is to begin pinned to is connected to before anything is asked
     let session = Session::open(shoal, settings.reads, settings.node.as_deref()).await;
-    let session = session.map_err(|why| color_eyre::eyre::eyre!("node: {why}"))?;
+    let session = session.map_err(|why| color_eyre::eyre::eyre!("node: {why}"))?.of_deployed(deployed);
     if let Some(script) = script {
         let ran = run_script(&session, &settings.access, &script, args.format).await;
         // what is still to be logged is written before the process ends
         drop(log);
         return ran.map_err(|why| fail(&why));
     }
-    // the queries run before are the cluster's, or the address's where that is all there is to go by
-    let place = cluster.map_or(Place::Address(addr), Place::Cluster);
+    // the queries run before are kept by the same name
     let history = History::open(place, settings.history);
     // and so are the queries the user saved, a project's being in the directory its inventory would be
     let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
-    crate::run_with(session, settings, &log, history, files).await
+    if let Some(id) = crate::run_with(session, settings, themes, &log, history, files, sessions, resume).await? {
+        println!("resume this session with: {}", args.resumes(id));
+    }
+    Ok(())
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none
@@ -430,6 +509,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{Builtin, Choice, Themes};
 
     /// Parse a terminal UI command line
     ///
@@ -471,6 +551,26 @@ mod tests {
         assert!(parse(&["--read-only=false"]).is_err());
     }
 
+    /// A theme is named wherever it connects, over the config's, one of the user's own too, and one there is none of is refused with those there are
+    #[test]
+    fn a_theme_is_named() {
+        assert_eq!(parse(&[]).unwrap().tui.theme, None);
+        for args in [&["--theme", "nord"][..], &["-i", "lab.yml", "resume", "--theme", "nord"]] {
+            assert_eq!(parse(args).unwrap().tui.theme, Some("nord".to_owned()), "{args:?}");
+        }
+        // with none given the config's is kept
+        let home = tempfile::tempdir().expect("a directory");
+        std::fs::write(home.path().join("prod.yaml"), "extends: nord").expect("a theme");
+        let themes = Themes::read(home.path());
+        let light = crate::settings::Settings { theme: Builtin::Light.into(), ..Default::default() };
+        let themed = |name| light.clone().themed(name, &themes).map(|settings| settings.theme);
+        assert_eq!(themed(None), Ok(Builtin::Light.into()));
+        assert_eq!(themed(Some("nord")), Ok(Builtin::Nord.into()));
+        assert_eq!(themed(Some("prod")), Ok(Choice::Own("prod".to_owned())));
+        let refused = themed(Some("norde")).unwrap_err();
+        assert!(refused.contains("norde") && refused.contains("high-contrast") && refused.contains("prod"), "{refused}");
+    }
+
     /// A user, a CA and a server name are of an address alone, and nothing takes a password
     #[test]
     fn a_login_is_of_an_address() {
@@ -491,6 +591,25 @@ mod tests {
         for flag in ["--password", "--pass", "-p"] {
             assert!(parse(&[&addr[..], &["--user", "admin", flag, "hunter2"]].concat()).is_err(), "{flag}");
         }
+    }
+
+    /// A session is resumed by a command, picked or named, the flags on either side of it
+    #[test]
+    fn a_session_is_resumed_by_a_command() {
+        let resume = |id: Option<&str>| Some(TuiCommand::Resume { id: id.map(str::to_owned) });
+        assert_eq!(parse(&[]).unwrap().tui.command, None);
+        assert_eq!(parse(&["resume"]).unwrap().tui.command, resume(None));
+        for args in [&["-i", "lab.yml", "resume", "3f2a"][..], &["resume", "3f2a", "-i", "lab.yml"], &["resume", "-i", "lab.yml", "3f2a"]] {
+            let tui = parse(args).unwrap().tui;
+            assert_eq!((tui.command, tui.inventory), (resume(Some("3f2a")), Some(PathBuf::from("lab.yml"))), "{args:?}");
+        }
+        // as the wrapper adds what it was built from, and as a login is given
+        let cli = parse(&["--addr", "10.0.0.1:12000", "--user", "admin", "resume", "--project", "/src/demo", "--db", "Demo"]).unwrap();
+        assert_eq!((cli.tui.command, cli.tui.user.as_deref(), cli.project.db.as_deref()), (resume(None), Some("admin"), Some("Demo")));
+        // and what is printed on the way out is a command that does it
+        let args = ["--addr", "10.0.0.1:12000", "--user", "admin"];
+        let command = parse(&args).unwrap().tui.resumes(Uuid::from_u128(0x3f2a_9c1e << 96));
+        assert_eq!(command, "shoalctl --addr 10.0.0.1:12000 --user admin resume 3f2a9c1e");
     }
 
     /// Statements come from `-e`, as often as it is given, or from a file, and never from both

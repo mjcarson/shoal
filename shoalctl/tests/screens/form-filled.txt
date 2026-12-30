@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Insert into Film─┐
+[Magenta]│[Red]a row that already has this key is replaced (Ctrl-r to refuse instead)[] [Magenta]│
+[Magenta]│[Cyan BOLD]id [DarkGray]u# partition [White]#[] [Magenta]│
+[Magenta]│[Cyan BOLD]title [DarkGray]String filter [White]Alien[] [Magenta]│
+[Magenta]│[Cyan BOLD]overview [DarkGray]String update [White]In space[] [Magenta]│
+[Magenta]│[Cyan BOLD]score [DarkGray]u# update [White]#[] [Magenta]│
+[Magenta]│[Cyan BOLD]tagline [DarkGray]String or null update [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[Cyan BOLD]runtime [DarkGray]u# [Yellow UNDERLINED]#[Black on Yellow] [Yellow UNDERLINED] [Magenta]│
+[Magenta]│[Yellow]runtime takes u#[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

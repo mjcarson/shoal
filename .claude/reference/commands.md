@@ -2586,6 +2586,10 @@ cargo test -p shoalctl --lib components::tab::progress
 cargo test -p shoalctl --test route
 cargo test -p shoal-client --lib routing
 cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
+# the cluster's figures as a tab (2026-12-24): its cells held to `shoaladm stats`' own, when it is read, and its keys, over
+# `shoalctl/tests/stats_node/mod.rs`, a stub node that counts its `Stats` reads
+cargo test -p shoalctl --test stats
+cargo test -p shoaladm --lib stats
 # a login by address, and a connection that comes back (2026-12-24): the bar and the redial over a stub node; the client's `Shoal::link` and
 # `Shoal::redial`; and a real node restarted under the UI, with a login over TLS typed at a pty
 cargo test -p shoalctl --lib -- link password
@@ -2595,6 +2599,46 @@ cargo test -p shoal --test pool a_lost_link
 cargo test -p tmdb-dataset --test shoalctl_connection
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
+# the palette (2026-12-24): every action from seven places held to what its keys do, and what it opens
+cargo test -p shoalctl --test palette
+# the mouse (2026-12-24): clicks, the menu, a header's sort and a column's edge; the ignored one times a sort
+cargo test -p shoalctl --test mouse
+cargo test --release -p shoalctl --test mouse -- --ignored --nocapture
+# results side by side (2026-12-24): a held copy, two scrolled together aligned by key, and what differs marked, over the stub node of
+# `edits`; the ignored one times a match of 10,000 rows. By hand, `Ctrl-w v` then `D` in the example `bucket_browser`
+cargo test -p shoalctl --lib compare
+cargo test -p shoalctl --test panes
+cargo test -p shoalctl --test panes -- --ignored --nocapture
+# a query watched on a timer (2026-12-24): what is marked, what no run replaces and what ends it, over the stub nodes of `edits` and
+# `exports`; a watched count over the one of `scan_pages`. By hand, `WATCH 1s SELECT ..` in the query box, and rows written with `-e`
+cargo test -p shoalctl --lib watching
+cargo test -p shoalctl --test watch
+cargo test -p shoalctl --test scan_pages watched
+# notices of what ended in a tab not shown (2026-12-24): what raises one, what does not, and what puts it away, over the stub nodes of
+# `films`, `shelf` and `stub`. By hand, `SCAN COUNT(*)` over 150,000 rows, and another tab clicked before it ends
+cargo test -p shoalctl --lib notices
+cargo test -p shoalctl --test notices
+# a session resumed (2026-12-24): its tabs back and none run, one open elsewhere copied, the oldest let go of. By hand, on a standalone node with
+# `XDG_STATE_HOME` and `XDG_CONFIG_HOME` in a scratch directory: quit and `resume`, `kill -9` and `resume <id>`, and one session opened twice
+cargo test -p shoalctl --lib resume
+cargo test -p shoalctl --test resume
+# the theme (2026-12-24): no file that draws names a colour, and 120 screens held to `shoalctl/tests/screens/`. A look changed on purpose
+# is written anew by the third, its diff read before it is committed; a number, a time and an id are masked in the files
+cargo test -p shoalctl --lib theme
+cargo test -p shoalctl --test theme
+SHOALCTL_SCREENS=write cargo test -p shoalctl --test theme
+# the themes to choose from (2026-12-24): contrast, the nearest of 256 and of sixteen, no colour, and the list. By hand, on a standalone node,
+# `--theme <name>` under `COLORTERM=truecolor`, `TERM=xterm-256color`, `TERM=xterm` and `NO_COLOR=1`, and `space a` over rows and the stats tab
+cargo test -p shoalctl --lib theme::
+cargo test -p shoalctl --test theme theme
+# a user's own theme (2026-12-24): its file read, its mistakes said, and a save drawn within a second. By hand, on a standalone node with
+# `XDG_CONFIG_HOME` in a scratch directory and `shoal/themes/prod.yaml` in it: `--theme prod`, then save it with a role changed, one misspelt and none
+cargo test -p shoalctl --lib theme::own
+cargo test -p shoalctl --test theme -- a_saved_theme a_themes_mistakes a_users_theme
+# the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
+# `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
+cargo test -p shoalctl --lib clipboard
+cargo test -p shoalctl --test clipboard
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

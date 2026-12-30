@@ -276,9 +276,9 @@ fn an_edited_row_is_read_back() {
         let grid = screen.app.tabs.tabs[0].grid.as_ref().expect("rows");
         assert_eq!((grid.shown(1, "seats"), grid.shown(2, "seats")), (Some("39"), Some("49")));
         assert!(grid.edits.is_empty());
-        // and a read from the start finds the same
+        // and a read from the start finds the same, each looked for as a cell, since the node's port is on the screen too
         let shown = screen.read().await;
-        assert!(shown.contains("39") && shown.contains("49") && !shown.contains("50 "), "{shown}");
+        assert!(shown.contains(" 39 ") && shown.contains(" 49 ") && !shown.contains(" 50 "), "{shown}");
     });
     // the client goes before its node does
     drop(runtime);
@@ -315,7 +315,8 @@ fn an_edit_of_a_changed_row_is_refused_and_kept() {
         // the edit is undone so that the query box runs again
         screen.press(KeyCode::Char('u'));
         let shown = screen.read().await;
-        assert!(shown.contains("Alien") && shown.contains("60") && !shown.contains("39"), "{shown}");
+        // as a cell, since the node's port is on the screen too
+        assert!(shown.contains("Alien") && shown.contains(" 60 ") && !shown.contains(" 39 "), "{shown}");
     });
     // the client goes before its node does
     drop(runtime);
@@ -350,7 +351,7 @@ fn the_second_edit_of_one_cell_is_refused() {
         // the first operator's edit is what the row holds
         second.press(KeyCode::Char('u'));
         let shown = second.read().await;
-        assert!(shown.contains("38") && !shown.contains("39"), "{shown}");
+        assert!(shown.contains(" 38 ") && !shown.contains(" 39 "), "{shown}");
         // and an edit made on it lands
         second.edit_seats("37");
         assert!(second.commit().await.contains("updated 1 row"));

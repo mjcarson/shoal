@@ -28,7 +28,7 @@ use crate::AppEvent;
 use crate::components::{Picked, PickedObject, refusal};
 use crate::source::{Wanted, source};
 use crate::tasks;
-use crate::transfers::{Change, Progress, Started, Stop, Transfers, Way};
+use crate::transfers::{Change, Origin, Progress, Started, Stop, Transfers, Way};
 use crate::uploads::ends_all;
 
 /// How many objects are deleted at once, of every delete together, as decided with the user (2026-12-23)
@@ -54,12 +54,14 @@ impl Transfers {
     ///
     /// * `shoal` - The client to write through
     /// * `app_tx` - Where its end goes
+    /// * `from` - The tab it is started from
     /// * `picked` - What to delete
     /// * `target` - What that is, as it is shown
     pub(crate) fn delete<S>(
         &mut self,
         shoal: &Arc<Shoal<S>>,
         app_tx: &AsyncSender<AppEvent<S>>,
+        from: Origin,
         picked: Picked,
         target: String,
     ) where
@@ -85,7 +87,7 @@ impl Transfers {
             answered(outcome).await;
         };
         let task = tasks::spawn(work, move |said| post(Err(said)));
-        self.begin(Started { id, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
+        self.begin(Started { id, from, bucket: Some(bucket), target, progress, stop: Stop::Ask(ask, task) });
     }
 }
 

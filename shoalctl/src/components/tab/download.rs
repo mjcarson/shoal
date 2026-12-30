@@ -3,7 +3,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
@@ -12,11 +12,12 @@ use shoaladm::wizard::view::human_bytes;
 use std::path::PathBuf;
 
 use super::browser::counted;
-use super::grid::{cut, dim, draw_typed};
+use super::grid::{cut, draw_typed};
 use super::typed::{TypedText, path_typed};
 use crate::downloads::is_a_name;
 use crate::keymap::Action;
 use crate::source::Wanted;
+use crate::theme::{Role, Theme};
 
 /// An object to be downloaded or deleted
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +176,8 @@ impl DownloadPrompt {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = usize::from(area.width.saturating_sub(2));
         let key = |key: &Option<String>, action: &str| key.clone().unwrap_or_else(|| action.to_owned());
         let replace = key(&self.keys.replace, "toggle_replace");
@@ -185,10 +187,10 @@ impl DownloadPrompt {
         };
         // what is wrong goes before what is only not known yet
         let (last, style) = match &self.problem {
-            Some(problem) => (problem.clone(), Style::default().fg(Color::Red)),
+            Some(problem) => (problem.clone(), theme.fg(Role::Error)),
             None if self.picked.pages() => (
                 "the listing is incomplete, so the rest is listed as it downloads".to_owned(),
-                Style::default().fg(Color::Yellow),
+                theme.fg(Role::Warning),
             ),
             None => (
                 format!(
@@ -196,12 +198,12 @@ impl DownloadPrompt {
                     key(&self.keys.start, "start_download"),
                     key(&self.keys.close, "close_download")
                 ),
-                dim(),
+                theme.fg(Role::Muted),
             ),
         };
         let lines = vec![
-            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Color::Yellow)),
-            Line::styled(cut(&there, false, width), dim()),
+            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Role::Typed, theme)),
+            Line::styled(cut(&there, false, width), theme.fg(Role::Muted)),
             Line::styled(cut(&last, false, width), style),
         ];
         let objects = counted(self.picked.objects.len() as u64);
@@ -210,7 +212,7 @@ impl DownloadPrompt {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Line::styled(title, Style::default().add_modifier(Modifier::BOLD)))
-            .border_style(Style::default().fg(Color::Yellow));
+            .border_style(theme.fg(Role::Typed));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

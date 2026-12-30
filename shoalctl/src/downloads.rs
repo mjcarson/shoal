@@ -33,7 +33,7 @@ use crate::components::{Picked, PickedObject, refusal};
 use crate::same::{Untold, holds_the_same, known_checksum, range_of};
 use crate::source::{Wanted, source};
 use crate::tasks;
-use crate::transfers::{Moving, Progress, Started, Stop, Transfers, Way};
+use crate::transfers::{Moving, Origin, Progress, Started, Stop, Transfers, Way};
 
 /// How many objects are read at once, of every download together, as decided with the user (2026-12-23)
 pub const AT_ONCE: usize = 8;
@@ -63,6 +63,7 @@ impl Transfers {
     ///
     /// * `shoal` - The client to read through
     /// * `app_tx` - Where its end goes
+    /// * `from` - The tab it is started from
     /// * `picked` - What to download
     /// * `target` - Where to
     /// * `replace` - Whether a file that is there already and differs is replaced
@@ -70,6 +71,7 @@ impl Transfers {
         &mut self,
         shoal: &Arc<Shoal<S>>,
         app_tx: &AsyncSender<AppEvent<S>>,
+        from: Origin,
         picked: Picked,
         target: PathBuf,
         replace: bool,
@@ -93,7 +95,7 @@ impl Transfers {
         let running = run(shoal.clone(), bucket, wanted, to, progress.clone(), self.reads.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket: Some(bucket), target: shown, progress, stop: Stop::Drop(task) });
+        self.begin(Started { id, from, bucket: Some(bucket), target: shown, progress, stop: Stop::Drop(task) });
     }
 }
 

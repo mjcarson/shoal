@@ -3950,6 +3950,21 @@ read from the source, and `d6c53cb4` (#561) being where it began is **not establ
 **Fix direction:** have [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts) say when the scan took a page in beside when it
 came, and judge floors by that; or take in every page that has come before another is asked, which would make the oracle's reading true.
 
+### 564. The guard against raced receives fails on an import's tokio channel
+
+`shoalctl/src/imports.rs`, `run`; `shoal-channel/tests/no_raced_receives.rs`
+
+**Low: nothing is lost, but a test is red.** `no_bare_kanal_receive_is_raced` fails, naming the `select!` of `imports::run` (`:866`) and the
+receive kept as its arm (`:885`). That receive is of a `tokio::sync::mpsc` channel, which keeps a value whose `recv()` was dropped, where
+[a kanal one loses it](resolved/kanal-receive-races.md). The guard goes by the name `.recv()` and cannot tell the two apart. While it is
+red it says nothing of a kanal receive raced after it.
+
+**Established by running it**, on 2026-12-24, in a workspace run and again alone. [Imports](../operations/shoalctl.md#importing-rows)
+(`820b1a7a`) brought it, whose change was tested by crate, without `shoal-channel`'s.
+
+**Fix direction:** have the import read its bundles as `shoaladm/src/cluster/stats/tui.rs` reads its own, by a function that awaits the
+receive, with a word on why it may be raced; or teach the guard which receivers are tokio's.
+
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 
 `shoal-loadgen/src/compare.rs`, `facts`

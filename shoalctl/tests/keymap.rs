@@ -322,6 +322,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::DeletePreview, Enter, none, Action::SendPreviewed),
         (Context::DeletePreview, Esc, none, Action::ForgetPreview),
         (Context::Grid, Char('i'), none, Action::EditCell),
+        (Context::Grid, Char('y'), none, Action::CopyTsv),
         (Context::Grid, Enter, none, Action::EditCell),
         (Context::Grid, Char('u'), none, Action::UndoEdit),
         // the path of an export, asked for over rows and a tree
@@ -399,6 +400,9 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Normal, Char('+'), none, Action::NewTab),
         (Context::Normal, Char('='), none, Action::NewTab),
         (Context::Normal, Char('-'), none, Action::CloseTab),
+        (Context::Grid, Char('D'), KeyModifiers::SHIFT, Action::CompareResults),
+        (Context::Grid, Char('T'), KeyModifiers::SHIFT, Action::ScrollTogether),
+        (Context::Grid, Char('W'), KeyModifiers::SHIFT, Action::ToggleWatch),
         (Context::Normal, Char(']'), none, Action::GrowPane),
         (Context::Normal, Char('['), none, Action::ShrinkPane),
     ];
@@ -417,6 +421,9 @@ fn every_key_handled_today_reaches_its_action() {
         (Char('w'), Action::ClearQuery),
         (Char('c'), Action::OpenClusterTab),
         (Char('l'), Action::OpenLogTab),
+        (Char('u'), Action::OpenSessions),
+        (Char('a'), Action::OpenThemes),
+        (Char('j'), Action::OpenNotice),
         (Char('p'), Action::CloseTab),
         (Esc, Action::CancelKeys),
     ];
@@ -446,7 +453,7 @@ fn every_key_handled_today_reaches_its_action() {
         Resolved::Typed('@')
     );
     assert_eq!(
-        means(&keymap, Context::QueryBox, Char('k'), control),
+        means(&keymap, Context::QueryBox, Char('l'), control),
         Resolved::Unbound
     );
 }
@@ -510,7 +517,7 @@ fn no_key_is_handled_outside_the_keymap() {
     assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 
-/// An action has a name of its own and says what it does, and each preset binds every one
+/// An action has a name of its own and says what it does, and each preset binds every one but those a menu is for
 #[test]
 fn every_action_has_a_name_and_a_description() {
     let names: HashSet<_> = Action::ALL.iter().map(|action| action.name()).collect();
@@ -537,8 +544,13 @@ fn every_action_has_a_name_and_a_description() {
         let unbound: Vec<_> = Action::ALL
             .iter()
             .filter(|action| !bound.contains(action))
+            .copied()
             .collect();
-        assert!(unbound.is_empty(), "{preset:?} leaves {unbound:?} unbound");
+        // these are left to a cell's menu and the palette, which know them by the context they are of
+        assert_eq!(unbound, [Action::CopyCsv, Action::CopyJson, Action::CopyInserts], "{preset:?}");
+        for action in unbound {
+            assert_eq!(keymap.homes(action), [Context::Grid], "{preset:?} {action:?}");
+        }
     }
 }
 
@@ -882,6 +894,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     app.tabs.tabs[0].query = "SELECT".to_owned();
                     keys(&mut app, " ").await;
                 }
+                // a pane has a size to be split once it was drawn
+                overlay(&mut app);
                 let (code, modifiers) = listed_key(key);
                 press(&mut app, code, modifiers).await;
                 // closing the only tab leaves none to look at
@@ -899,8 +913,33 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
                     "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
                     "List the saved queries" => app.contexts() == [Context::Saved],
+                    "List the sessions kept, to resume one" => app.contexts() == [Context::Sessions],
+                    "List the themes, each drawn as the cursor comes to it" => app.contexts() == [Context::Themes],
+                    "Find an action, a table or a saved query" => app.contexts() == [Context::Palette],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
+                    }
+                    // nothing ended out of sight, which is said
+                    "Go to the tab where work ended last, out of sight" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("nothing ended"))
+                    }
+                    "Open the cluster's figures" => {
+                        app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Stats) && !app.query_focused
+                    }
+                    // the copy is beside the rows, which keep the keys
+                    "Hold a copy of these rows in a pane beside this one" | "Hold a copy of these rows in a pane under this one" => {
+                        app.tabs.tabs.len() == 2 && app.tabs.active == 0 && app.tabs.tabs[1].grid.is_some()
+                    }
+                    // with one pane there is none to close or to go with, which is said
+                    "Close the pane, its tab kept" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("the only pane"))
+                    }
+                    "Mark what differs from the pane left last, or stop" | "Scroll with the pane left last, or stop" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("no other pane"))
+                    }
+                    // rows no statement was run for cannot be read again, which is said
+                    "Run these rows' query again every 2s, or stop" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("no statement"))
                     }
                     "Select the row, then the next" | "Widen the selection to whole rows" => {
                         selection.shape == Shape::Rows
@@ -919,6 +958,11 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             .shape
                             == Shape::Cell
                     }
+                    "Sort the rows loaded by this column, then reverse, then stop" => grid.sorted_by() == Some((0, false)),
+                    "Copy what is selected, as TSV" => {
+                        grid.note.as_ref().is_some_and(|note| !note.problem && note.text.contains("as TSV"))
+                    }
+                    "List what can be done to the cell" => app.contexts() == [Context::Menu],
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
                     "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,
                     "Show where the row is held and the pages came from, or put it away" => grid.rows_as == RowsAs::Route,

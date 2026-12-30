@@ -19,10 +19,12 @@ use shoal::client::scans::ScanBuilder;
 use shoal::client::scans::ordered::OrderedBuilder;
 use shoal::client::{Errors, ReadLevel, SendOptions, Shoal, ShoalResponse, ShqlParseError};
 use shoal::shared::levels::LatencyLevel;
+use shoal::shared::identity::NodeId;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::SCAN_MAX_ROWS;
 use shoal::shared::scan_lanes::Prefer;
 use shoal::traits::QuerySupport;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -121,19 +123,26 @@ pub fn read_copies(word: &str) -> Result<Prefer, String> {
 ///
 /// How one is written, where this is not.
 pub fn read_deadline(text: &str) -> Result<Duration, String> {
-    let refused = || format!("`{text}` is no deadline: write one such as 500ms, 5s or 2m");
-    let unit = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(refused)?;
-    let (number, unit) = text.split_at(unit);
-    let number: u64 = number.parse().map_err(|_| refused())?;
+    read_time(text).ok_or_else(|| format!("`{text}` is no deadline: write one such as 500ms, 5s or 2m"))
+}
+
+/// Read a time a user wrote as a whole number of milliseconds, seconds or minutes, or nothing where it is none
+///
+/// # Arguments
+///
+/// * `text` - The time, such as `500ms`, `5s` or `2m`
+pub(crate) fn read_time(text: &str) -> Option<Duration> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
+    let number: u64 = number.parse().ok()?;
     let each = match unit.to_ascii_lowercase().as_str() {
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
-        _ => return Err(refused()),
+        _ => return None,
     };
-    // the wire has 32 bits of milliseconds, and none at all would mean the node's own
-    let ms = number.checked_mul(each).filter(|ms| (1..=u64::from(u32::MAX)).contains(ms)).ok_or_else(refused)?;
-    Ok(Duration::from_millis(ms))
+    // the wire has 32 bits of a deadline's milliseconds, and none at all would mean the node's own
+    let ms = number.checked_mul(each).filter(|ms| (1..=u64::from(u32::MAX)).contains(ms))?;
+    Some(Duration::from_millis(ms))
 }
 
 /// The word of a level
@@ -265,12 +274,29 @@ pub struct Session<S: QuerySupport> {
     /// The latency level a statement is asked at, its own `AT <level>` or its tab's, or none for each kind's default
     /// ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
     latency: Option<LatencyLevel>,
+    /// The deployed cluster it is a session of, if it was opened by an inventory
+    deployed: Option<Arc<Deployed>>,
+}
+
+/// What an inventory calls the cluster it deployed, and each of its nodes
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Deployed {
+    /// The cluster's name
+    pub name: String,
+    /// Each node's name, by the id it claimed
+    pub nodes: BTreeMap<NodeId, String>,
 }
 
 impl<S: QuerySupport> Clone for Session<S> {
     /// The session as it is now
     fn clone(&self) -> Self {
-        Session { routed: self.routed.clone(), pinned: self.pinned.clone(), reads: self.reads, latency: self.latency }
+        Session {
+            routed: self.routed.clone(),
+            pinned: self.pinned.clone(),
+            reads: self.reads,
+            latency: self.latency,
+            deployed: self.deployed.clone(),
+        }
     }
 }
 
@@ -283,7 +309,7 @@ impl<S: QuerySupport> Session<S> {
     /// * `reads` - How its statements are read
     #[must_use]
     pub fn new(shoal: Arc<Shoal<S>>, reads: Reads) -> Self {
-        Session { routed: shoal, pinned: None, reads, latency: None }
+        Session { routed: shoal, pinned: None, reads, latency: None, deployed: None }
     }
 
     /// The session as it is now, asking what it sends at a latency level, or at each kind's default for none
@@ -303,6 +329,23 @@ impl<S: QuerySupport> Session<S> {
     #[must_use]
     pub fn latency(&self) -> Option<LatencyLevel> {
         self.latency
+    }
+
+    /// This session, with what an inventory calls the cluster it is of
+    ///
+    /// # Arguments
+    ///
+    /// * `deployed` - The names, or none where no inventory was named
+    #[must_use]
+    pub fn of_deployed(mut self, deployed: Option<Deployed>) -> Self {
+        self.deployed = deployed.map(Arc::new);
+        self
+    }
+
+    /// What an inventory calls the cluster this is a session of, if one opened it
+    #[must_use]
+    pub fn deployed(&self) -> Option<&Deployed> {
+        self.deployed.as_deref()
     }
 
     /// A session as the settings say it begins, pinned to a member if they name one

@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -16,11 +16,12 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use super::grid::{cut, pad};
-use super::history_search::{CHOSEN, NARROWEST, ROWS, fitted};
+use super::history_search::{NARROWEST, ROWS, fitted};
 use super::{QueryError, Statement, TypedText};
 use crate::history::ranked;
 use crate::keymap::Action;
 use crate::saved::{Read, SavedQuery};
+use crate::theme::{Role, Theme};
 
 /// The rows the list takes beside those of its queries: its borders, what is typed, and what is said of the one under the cursor
 const AROUND: usize = 4;
@@ -197,7 +198,8 @@ impl SavedList {
     /// * `frame` - The frame to draw on
     /// * `query` - Where the query box is
     /// * `keys` - The keys to name
-    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &SavedKeys) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &SavedKeys, theme: &Theme) {
         // as tall as what it found, as far as the screen goes
         let under = Rect { y: query.bottom(), height: frame.area().bottom().saturating_sub(query.bottom()), ..query };
         let rows = self.found.len().clamp(1, ROWS).min(usize::from(under.height).saturating_sub(AROUND));
@@ -210,19 +212,19 @@ impl SavedList {
             true => " Saved queries ".to_owned(),
             false => format!(" Saved queries ({} found{failed}) ", self.found.len()),
         };
-        let border = if self.problems.is_empty() { Color::Cyan } else { Color::Red };
+        let border = if self.problems.is_empty() { Role::Focus } else { Role::Error };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(border))
+            .border_style(theme.fg(border))
             .title(cut(&title, false, usize::from(area.width).saturating_sub(2)));
         let inner = block.inner(area);
         let width = usize::from(inner.width);
         let mut lines = vec![Line::from(vec![
-            Span::styled("search: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("search: ", theme.fg(Role::Muted)),
             Span::raw(self.typed.text().to_owned()),
         ])];
         let shown = self.found.iter().enumerate().skip(self.top).take(rows);
-        lines.extend(shown.map(|(at, place)| self.row(&self.all[*place], at == self.cursor, width)));
+        lines.extend(shown.map(|(at, place)| self.row(&self.all[*place], at == self.cursor, width, theme)));
         // with none to show, the row there is says so
         if self.found.is_empty() {
             let none = match (self.reading, self.all.is_empty()) {
@@ -230,10 +232,10 @@ impl SavedList {
                 (false, true) => "no query was saved yet",
                 (false, false) => "no saved query matches this",
             };
-            lines.push(Line::styled(none, Style::default().fg(Color::DarkGray)));
+            lines.push(Line::styled(none, theme.fg(Role::Muted)));
         }
-        let (foot, colour) = self.foot(keys);
-        lines.push(Line::styled(cut(&foot, false, width), Style::default().fg(colour)));
+        let (foot, role) = self.foot(keys);
+        lines.push(Line::styled(cut(&foot, false, width), theme.fg(role)));
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).block(block), area);
         // the cursor is where the next character goes, or at the edge once that is past it
@@ -244,27 +246,27 @@ impl SavedList {
         }
     }
 
-    /// Say what can be done with the query under the cursor, or why it cannot be run, and the colour to say it in
+    /// Say what can be done with the query under the cursor, or why it cannot be run, and what it is said as
     ///
     /// # Arguments
     ///
     /// * `keys` - The keys to name
-    fn foot(&self, keys: &SavedKeys) -> (String, Color) {
-        let Some(entry) = self.entry() else { return (String::new(), Color::DarkGray) };
+    fn foot(&self, keys: &SavedKeys) -> (String, Role) {
+        let Some(entry) = self.entry() else { return (String::new(), Role::Muted) };
         // an action with no key bound to it is not offered
         let offer = |key: &Option<String>, does: &str| key.as_ref().map(|key| format!("{key} {does}"));
         if self.deleting.as_ref() == Some(&entry.saved) {
             let again = offer(&keys.delete, "again deletes it").unwrap_or_default();
             let whose = entry.saved.whose.name();
-            return (format!("delete `{}` ({whose})? {again}", entry.saved.name), Color::Yellow);
+            return (format!("delete `{}` ({whose})? {again}", entry.saved.name), Role::Warning);
         }
         if let Some(why) = &entry.broken {
-            return (format!("broken, and will not run: {why}"), Color::Red);
+            return (format!("broken, and will not run: {why}"), Role::Error);
         }
         // a write takes a second key to be sent
         let runs = if parser::is_write(&entry.saved.query) { "previews it" } else { "runs it" };
         let offers = [offer(&keys.run, runs), offer(&keys.edit, "puts it in the query box"), offer(&keys.delete, "deletes it")];
-        (offers.into_iter().flatten().collect::<Vec<_>>().join(", "), Color::DarkGray)
+        (offers.into_iter().flatten().collect::<Vec<_>>().join(", "), Role::Muted)
     }
 
     /// Draw one query as a line: its name and its text with what matched in bold, whose it is and whether it is broken
@@ -274,7 +276,8 @@ impl SavedList {
     /// * `entry` - The query
     /// * `chosen` - Whether the cursor is on it
     /// * `width` - The columns there are
-    fn row(&self, entry: &Entry, chosen: bool, width: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn row(&self, entry: &Entry, chosen: bool, width: usize, theme: &Theme) -> Line<'static> {
         let broken = if entry.broken.is_some() { "broken" } else { "" };
         let said = format!("  {broken:<6}  {:<7}", entry.saved.whose.name());
         // that it is broken is said even where there is no room to say whose it is
@@ -283,12 +286,12 @@ impl SavedList {
             (false, true) => cut(" broken", false, width),
             (false, false) => String::new(),
         };
-        let base = if chosen { CHOSEN } else { Style::default() };
-        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base);
+        let base = if chosen { theme.on(Role::Text, Role::Chosen) } else { Style::default() };
+        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base, theme);
         let colour = match (entry.broken.is_some(), chosen) {
-            (true, _) => base.fg(Color::Red),
+            (true, _) => base.fg(theme.colour(Role::Error)),
             (false, true) => base,
-            (false, false) => base.fg(Color::DarkGray),
+            (false, false) => base.fg(theme.colour(Role::Muted)),
         };
         spans.push(Span::styled(said, colour));
         Line::from(spans)
