@@ -194,7 +194,8 @@ and two copies of one URL is two places to forget.
   no metrics at all. That is the [todos'](../appendix/todos.md) *metrics surface* and is untouched.
 - **Nothing here is measured.** No capture was taken for this change, so what tracing at each level
   actually costs is stated from F5's figure by analogy and not from a measurement of this code.
-- **`shoalctl` and the tests still install nothing.** The remainder of item 69.
+- **~~`shoalctl` and~~ The tests still install nothing.** The remainder of item 69. `shoalctl` has kept
+  [a log](../operations/shoalctl.md#the-log) since 2026-12-22.
 
 ## Invariants to uphold
 

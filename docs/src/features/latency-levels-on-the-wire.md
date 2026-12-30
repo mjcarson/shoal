@@ -80,7 +80,8 @@ Three things W43 had not seen changed its wire design, each decided with the use
   the word. The client's text entry points (`scan_text`, `aggregate_text`, `list_text`, `ordered_text`) take it, and
   a refusal of the statement after it points into the whole query (`parser::within`). Completion offers `AT` where a
   query starts and the three levels after it.
-- **shoalctl.** A tab has a level, which the shortcut key `l` moves on: each kind's default, critical, standard, bulk.
+- **shoalctl.** A tab has a level, which the shortcut key ~~`l`~~ `Space L` moves on: each kind's default, critical, standard, bulk
+  (`Space L` since ShoalCtlImprovements' keymap was put onto ScanSupport, where `Space l` goes to the log).
   The status bar shows it. A query's own `AT` wins over the tab's.
 - **Spans.** A bundle's root span (`Shoal::request`) and a forward's (`Shoal::forwarded`) carry a `level` field: the
   level named, or a bundle's default.

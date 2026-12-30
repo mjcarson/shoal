@@ -48,6 +48,9 @@ Found by reading shoalctl's scan view for
 - **A scan's view stays far under the old limit anyway.** Since O177 it keeps its latest 10,000 rows
   (`SCAN_VIEW_ROWS`), about 20,000 lines, so a scan's tab never comes near 65,535 lines. The two fixes are
   independent: a `SELECT`'s answer is not capped, and it scrolls to its end by the first.
+- **Since 2026-12-22 rows are no longer lines.** An answer's rows are
+  [a grid of cells](../../operations/shoalctl.md#the-grid), which names each by its number in a `u64` and draws the
+  window its cursor is in. The two parts above are now of a tab's text alone, such as a cluster tab's.
 
 ## Alternatives rejected
 
@@ -64,15 +67,16 @@ Found by reading shoalctl's scan view for
 
 ## Still open
 
-- `scroll` still counts every line of the content, and measures each one's width, at every key, which is linear in the
-  content. A scan's view is bounded by its cap; a `SELECT`'s answer is as long as it is.
-- A line wider than 65,535 columns cannot be scrolled to its end sideways.
+- ~~`scroll` still counts every line of the content, and measures each one's width, at every key, which is linear in the
+  content. A scan's view is bounded by its cap; a `SELECT`'s answer is as long as it is.~~ A grid's scroll counts no
+  rows. Text's still counts its lines at every key, and it is a cluster's frames or a message, never an answer's rows.
+- A line of text wider than 65,535 columns cannot be scrolled to its end sideways.
 
 ## Tests
 
 | Test | What breaks if the fix is reverted |
 | --- | --- |
-| `a_view_past_65535_lines_scrolls_to_its_end` (`shoalctl/tests/scan_view.rs`) | At the end of 60,000 lines, a page that takes the view to 70,000 sends it back to line 4,444 at the next key down, asking a page there |
+| `a_view_past_65535_lines_scrolls_to_its_end` (`shoalctl/tests/scan_view.rs`) | At the end of 60,000 lines, a page that takes the view to 70,000 sends it back to line 4,444 at the next key down, asking a page there. Since 2026-12-22 its 70,000 are a grid's rows, and text of 70,000 lines is scrolled to its last beside them |
 
 ## Related
 

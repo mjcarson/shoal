@@ -1,0 +1,832 @@
+//! Tests for the keymap: what each key does where, what a user's own bindings may change, and that no key
+//! is handled anywhere else
+//!
+//! Most of these drive a whole [`App`] by the events a terminal sends it. Its client is connected to a
+//! listener that answers the handshake and nothing after it, since no test here waits on an answer.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use deepsize2::DeepSizeOf;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::ShoalUnsortedTable;
+use shoal::client::Shoal;
+use shoal::shared::protocol;
+use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
+use shoal::traits::QuerySupport;
+use shoaladm::cluster::ClusterAction;
+use shoalctl::app::{App, Mode};
+use shoalctl::components::{Grid, Shape, TabKind};
+use shoalctl::keymap::{Action, Chord, Context, Keymap, KeymapError, KeysConfig, Preset, Resolved};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A row in the table the query box completes against
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "KeyDb")]
+pub struct Movie {
+    /// The partition key for this movie
+    #[shoal(partition)]
+    pub id: u64,
+    /// The title of this movie
+    #[shoal(filter)]
+    pub title: String,
+}
+
+/// The schema these tests open the UI for
+#[shoal::db(client)]
+pub struct KeyDb {
+    /// The only table in this schema
+    pub movie: PersistentUnsortedTable<Movie, FileSystem>,
+}
+
+/// Accept one connection's handshake, then read what it sends and answer none of it
+///
+/// # Arguments
+///
+/// * `sock` - The connection a client opened
+async fn accept_and_ignore(mut sock: TcpStream) -> std::io::Result<()> {
+    // read the client's hello and accept it, asking nothing of it
+    let mut hello = [0u8; handshake::HANDSHAKE_FRAME_LEN];
+    sock.read_exact(&mut hello).await?;
+    let ack = HelloAck {
+        schema_fingerprint: KeyDbClient::SCHEMA_FINGERPRINT,
+        max_frame_bytes: protocol::DEFAULT_MAX_FRAME_BYTES,
+        reason: RefusalReason::Accepted,
+        mechanism: None,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    sock.write_all(
+        &ack.frame(protocol::DEFAULT_MAX_FRAME_BYTES)
+            .expect("an ack frame"),
+    )
+    .await?;
+    // drain the connection until the client goes away
+    let mut sink = [0u8; 1024];
+    while sock.read(&mut sink).await? > 0 {}
+    Ok(())
+}
+
+/// A client connected to a listener that answers no query
+async fn client() -> Arc<Shoal<KeyDbClient>> {
+    // listen on whatever port the kernel hands out
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind a listener");
+    let addr = listener
+        .local_addr()
+        .expect("a bound listener has an address")
+        .to_string();
+    // take every connection the client's pool opens
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(accept_and_ignore(sock));
+        }
+    });
+    Arc::new(
+        Shoal::<KeyDbClient>::new(&addr)
+            .await
+            .expect("failed to connect"),
+    )
+}
+
+/// Press one key
+///
+/// # Arguments
+///
+/// * `app` - The UI
+/// * `code` - The key
+/// * `modifiers` - What was held down with it
+async fn press(app: &mut App<KeyDbClient>, code: KeyCode, modifiers: KeyModifiers) {
+    app.handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+}
+
+/// Closing a tab shows the one after it, or the one before it if it was the last (item 556)
+#[tokio::test]
+async fn closing_the_first_tab_shows_the_next() {
+    let mut app = App::new(client().await);
+    app.query_focused = false;
+    // three tabs, told apart by their labels
+    app.tabs.add_tab();
+    app.tabs.add_tab();
+    for (tab, label) in app.tabs.tabs.iter_mut().zip(["one", "two", "three"]) {
+        tab.label = label.to_owned();
+    }
+    // the first closed, the second is shown rather than the third
+    app.tabs.set_active(0);
+    press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
+    assert_eq!(
+        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        Some("two")
+    );
+    // the first of two closed, the other is shown
+    press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
+    assert_eq!(
+        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        Some("three")
+    );
+    // and the last of several closed, the one before it is shown
+    app.tabs.add_tab();
+    press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
+    assert_eq!(
+        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        Some("three")
+    );
+}
+
+/// Closing the first of two tabs shows the other (item 556)
+#[tokio::test]
+async fn closing_the_first_of_two_tabs_shows_the_other() {
+    let mut app = App::new(client().await);
+    app.query_focused = false;
+    app.tabs.add_tab();
+    app.tabs.set_active(0);
+    press(&mut app, KeyCode::Char('-'), KeyModifiers::NONE).await;
+    assert_eq!(
+        app.tabs.get_active().map(|tab| tab.label.as_str()),
+        Some("New Tab")
+    );
+}
+
+/// Type characters, each a key press of its own
+///
+/// # Arguments
+///
+/// * `app` - The UI
+/// * `keys` - The characters, in order
+async fn keys(app: &mut App<KeyDbClient>, keys: &str) {
+    for key in keys.chars() {
+        press(app, KeyCode::Char(key), KeyModifiers::NONE).await;
+    }
+}
+
+/// A UI outside its query box, showing three rows of two columns
+///
+/// # Arguments
+///
+/// * `keymap` - The keys it is driven by
+async fn over_rows(keymap: Keymap) -> App<KeyDbClient> {
+    let mut app = App::with_keymap(client().await, keymap);
+    let mut grid = Grid::of_table(&["id", "title"], None);
+    grid.push(
+        (1..=3)
+            .map(|id| vec![id.to_string(), format!("\"t{id}\"")])
+            .collect(),
+    );
+    app.tabs.tabs[0].grid = Some(grid);
+    app.query_focused = false;
+    app
+}
+
+/// Read a user's keys as the config file writes them
+///
+/// # Arguments
+///
+/// * `yaml` - What the file holds for them
+fn config(yaml: &str) -> KeysConfig {
+    serde_yaml::from_str(yaml).expect("the keys are not a config")
+}
+
+/// What one key means in one context of a keymap
+///
+/// # Arguments
+///
+/// * `keymap` - The keymap
+/// * `context` - The context
+/// * `code` - The key
+/// * `modifiers` - What was held down with it
+fn means(keymap: &Keymap, context: Context, code: KeyCode, modifiers: KeyModifiers) -> Resolved {
+    keymap.resolve(&[context], &mut Vec::new(), KeyEvent::new(code, modifiers))
+}
+
+/// The lines of the shortcut overlay as it is drawn, each its keys and its description, if it is drawn
+///
+/// # Arguments
+///
+/// * `app` - The UI to draw
+fn overlay(app: &mut App<KeyDbClient>) -> Vec<(String, String)> {
+    let mut terminal =
+        Terminal::new(TestBackend::new(100, 40)).expect("failed to build a terminal");
+    terminal
+        .draw(|frame| app.render(frame))
+        .expect("failed to draw the UI");
+    let buffer = terminal.backend().buffer().clone();
+    (0..40)
+        .filter_map(|y| {
+            // the overlay is the only thing drawn on its background
+            let line: String = (0..100)
+                .map(|x| &buffer[(x, y)])
+                .filter(|cell| cell.bg == ratatui::style::Color::Rgb(60, 60, 60))
+                .map(|cell| cell.symbol())
+                .collect();
+            // a row between its borders is keys, a gap and a description
+            let line = line
+                .strip_prefix('│')?
+                .strip_suffix('│')?
+                .trim_end()
+                .to_owned();
+            let (keys, description) = line.split_once("  ")?;
+            Some((keys.to_owned(), description.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Every key the UI handled before it had a keymap reaches the action that does what it did
+#[test]
+fn every_key_handled_today_reaches_its_action() {
+    use KeyCode::*;
+    let (none, control, alt) = (KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT);
+    let keymap = Keymap::default();
+    let today = [
+        // the completion menu's
+        (Context::Completion, Tab, none, Action::NextCompletion),
+        (Context::Completion, Down, none, Action::NextCompletion),
+        (
+            Context::Completion,
+            Char('n'),
+            control,
+            Action::NextCompletion,
+        ),
+        (
+            Context::Completion,
+            BackTab,
+            KeyModifiers::SHIFT,
+            Action::PreviousCompletion,
+        ),
+        (Context::Completion, Up, none, Action::PreviousCompletion),
+        (
+            Context::Completion,
+            Char('p'),
+            control,
+            Action::PreviousCompletion,
+        ),
+        (Context::Completion, Enter, none, Action::AcceptCompletion),
+        (
+            Context::Completion,
+            Char('c'),
+            control,
+            Action::CloseCompletions,
+        ),
+        (Context::Completion, Esc, none, Action::CloseCompletions),
+        // the query box's
+        (
+            Context::QueryBox,
+            Char(' '),
+            control,
+            Action::ShowCompletions,
+        ),
+        (
+            Context::QueryBox,
+            Char('c'),
+            control,
+            Action::Cancel,
+        ),
+        (Context::QueryBox, Backspace, none, Action::DeleteBefore),
+        (Context::QueryBox, Delete, none, Action::DeleteAt),
+        (Context::QueryBox, Left, none, Action::CursorLeft),
+        (Context::QueryBox, Right, none, Action::CursorRight),
+        (Context::QueryBox, Home, none, Action::CursorStart),
+        (Context::QueryBox, End, none, Action::CursorEnd),
+        (Context::QueryBox, Enter, none, Action::RunQuery),
+        // a previewed operation's, sent or forgotten
+        (Context::Preview, Enter, none, Action::SendPreviewed),
+        (Context::Preview, Esc, none, Action::ForgetPreview),
+        (Context::ClusterTab, Esc, none, Action::ForgetPreview),
+        // insert mode's
+        (Context::Insert, Esc, none, Action::LeaveInsert),
+        // the grid's
+        (Context::Grid, Char('j'), none, Action::MoveDown),
+        (Context::Grid, Down, none, Action::MoveDown),
+        (Context::Grid, Char('k'), none, Action::MoveUp),
+        (Context::Grid, Up, none, Action::MoveUp),
+        (Context::Grid, Char('h'), none, Action::MoveLeft),
+        (Context::Grid, Left, none, Action::MoveLeft),
+        (Context::Grid, Char('l'), none, Action::MoveRight),
+        (Context::Grid, Right, none, Action::MoveRight),
+        (Context::Grid, Char('v'), none, Action::ToggleSelecting),
+        (Context::Grid, Char('x'), none, Action::SelectRow),
+        (
+            Context::Grid,
+            Char('X'),
+            KeyModifiers::SHIFT,
+            Action::WidenToRows,
+        ),
+        (
+            Context::Grid,
+            Char('C'),
+            KeyModifiers::SHIFT,
+            Action::SelectColumn,
+        ),
+        (Context::Grid, Char('%'), none, Action::SelectAll),
+        (Context::Grid, Char(';'), none, Action::DropSelection),
+        (Context::Grid, Char(';'), alt, Action::SwapEnds),
+        (Context::Grid, Esc, none, Action::ClearSelection),
+        // anywhere outside the query box
+        (Context::Normal, Char('j'), none, Action::ScrollDown),
+        (Context::Normal, Down, none, Action::ScrollDown),
+        (Context::Normal, Char('k'), none, Action::ScrollUp),
+        (Context::Normal, Up, none, Action::ScrollUp),
+        (Context::Normal, Char('h'), none, Action::ScrollLeft),
+        (Context::Normal, Left, none, Action::ScrollLeft),
+        (Context::Normal, Char('l'), none, Action::ScrollRight),
+        (Context::Normal, Right, none, Action::ScrollRight),
+        (Context::Normal, Char('i'), none, Action::EnterInsert),
+        (Context::Normal, Char('q'), none, Action::Quit),
+        (Context::Normal, Char('n'), none, Action::NewTab),
+        (Context::Normal, Char('+'), none, Action::NewTab),
+        (Context::Normal, Char('='), none, Action::NewTab),
+        (Context::Normal, Char('-'), none, Action::CloseTab),
+        (Context::Normal, Char(']'), none, Action::GrowPane),
+        (Context::Normal, Char('['), none, Action::ShrinkPane),
+    ];
+    for (context, code, modifiers, action) in today {
+        let meant = means(&keymap, context, code, modifiers);
+        assert_eq!(
+            meant,
+            Resolved::Action(action),
+            "{code:?} with {modifiers:?} in {}",
+            context.name()
+        );
+    }
+    // the shortcut mode's keys, each after a space, and the space again given up on
+    let shortcuts = [
+        (Char('q'), Action::FocusQuery),
+        (Char('w'), Action::ClearQuery),
+        (Char('c'), Action::OpenClusterTab),
+        (Char('l'), Action::OpenLogTab),
+        (Char('p'), Action::CloseTab),
+        (Esc, Action::CancelKeys),
+    ];
+    for (code, action) in shortcuts {
+        let mut pending: Vec<Chord> = Vec::new();
+        let space = keymap.resolve(
+            &[Context::Normal],
+            &mut pending,
+            KeyEvent::new(Char(' '), none),
+        );
+        assert_eq!(space, Resolved::Pending);
+        let meant = keymap.resolve(&[Context::Normal], &mut pending, KeyEvent::new(code, none));
+        assert_eq!(meant, Resolved::Action(action), "space then {code:?}");
+        assert!(pending.is_empty(), "space then {code:?} left keys pending");
+    }
+    // and any other character is typed, where text is taken
+    assert_eq!(
+        means(&keymap, Context::QueryBox, Char('j'), none),
+        Resolved::Typed('j')
+    );
+    assert_eq!(
+        means(&keymap, Context::QueryBox, Char('J'), KeyModifiers::SHIFT),
+        Resolved::Typed('J')
+    );
+    assert_eq!(
+        means(&keymap, Context::QueryBox, Char('@'), control | alt),
+        Resolved::Typed('@')
+    );
+    assert_eq!(
+        means(&keymap, Context::QueryBox, Char('j'), control),
+        Resolved::Unbound
+    );
+}
+
+/// Every source file under a directory
+///
+/// # Arguments
+///
+/// * `dir` - The directory
+fn sources(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .expect("failed to read a source directory")
+        .flat_map(|entry| {
+            let path = entry.expect("failed to read a source directory").path();
+            match path.is_dir() {
+                true => sources(&path),
+                false => vec![path],
+            }
+        })
+        .collect()
+}
+
+/// No source but the keymap names a key, so nothing can handle one the keymap does not know of
+#[test]
+fn no_key_is_handled_outside_the_keymap() {
+    let all = sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let mut naming = Vec::new();
+    for path in all {
+        let source = std::fs::read_to_string(&path).expect("failed to read a source");
+        // a key is told from another only by its code or its modifiers
+        if ["KeyCode", "KeyModifiers", "key.code", "key.modifiers"]
+            .iter()
+            .any(|name| source.contains(name))
+        {
+            naming.push(
+                path.file_name()
+                    .expect("a source has a name")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    assert_eq!(naming, ["keymap.rs"], "a key is handled outside the keymap");
+}
+
+/// An action has a name of its own and says what it does, and each preset binds every one
+#[test]
+fn every_action_has_a_name_and_a_description() {
+    let names: HashSet<_> = Action::ALL.iter().map(|action| action.name()).collect();
+    assert_eq!(names.len(), Action::ALL.len(), "two actions share a name");
+    for action in Action::ALL {
+        assert!(
+            !action.description().trim().is_empty(),
+            "{} has no description",
+            action.name()
+        );
+        assert_eq!(Action::named(action.name()), Some(*action));
+    }
+    for preset in [Preset::Vim, Preset::Plain] {
+        let keymap = Keymap::new(&KeysConfig {
+            preset: Some(preset),
+            ..KeysConfig::default()
+        })
+        .expect("a preset is refused");
+        let bound: HashSet<_> = Context::ALL
+            .iter()
+            .flat_map(|context| keymap.bindings(*context))
+            .map(|(action, _)| action)
+            .collect();
+        let unbound: Vec<_> = Action::ALL
+            .iter()
+            .filter(|action| !bound.contains(action))
+            .collect();
+        assert!(unbound.is_empty(), "{preset:?} leaves {unbound:?} unbound");
+    }
+}
+
+/// A user's keys take the place of the preset's, for that action and on those keys, in that context alone
+#[tokio::test]
+async fn a_users_binding_replaces_the_presets() {
+    let none = KeyModifiers::NONE;
+    let keymap = Keymap::new(&config(
+        "preset: vim\nbindings:\n  grid:\n    select_row: [V, j]\n  normal:\n    quit: []\n    next_tab: [ctrl-n]\n    scroll_down: [g]\n",
+    ))
+    .expect("the keys were refused");
+    // the new keys do it, and the old one no longer does
+    assert_eq!(
+        means(&keymap, Context::Grid, KeyCode::Char('V'), none),
+        Resolved::Action(Action::SelectRow)
+    );
+    assert_eq!(
+        means(&keymap, Context::Grid, KeyCode::Char('x'), none),
+        Resolved::Unbound
+    );
+    // a key taken from another action leaves it its others
+    assert_eq!(
+        means(&keymap, Context::Grid, KeyCode::Char('j'), none),
+        Resolved::Action(Action::SelectRow)
+    );
+    assert_eq!(
+        means(&keymap, Context::Grid, KeyCode::Down, none),
+        Resolved::Action(Action::MoveDown)
+    );
+    // no keys at all unbinds it
+    assert_eq!(
+        means(&keymap, Context::Normal, KeyCode::Char('q'), none),
+        Resolved::Unbound
+    );
+    // a key that begun one of the preset's bindings takes it whole
+    assert_eq!(
+        means(&keymap, Context::Normal, KeyCode::Char('g'), none),
+        Resolved::Action(Action::ScrollDown)
+    );
+    assert!(
+        keymap
+            .bindings(Context::Normal)
+            .iter()
+            .all(|(action, _)| *action != Action::PreviousTab)
+    );
+    // and the UI does what they say
+    let mut app = over_rows(keymap).await;
+    keys(&mut app, "V").await;
+    let shape = app.tabs.tabs[0]
+        .grid
+        .as_ref()
+        .and_then(|grid| grid.selection())
+        .map(|selection| selection.shape);
+    assert_eq!(shape, Some(Shape::Rows));
+}
+
+/// Two of a user's bindings that cannot both be reached are refused, by the context, the keys and both actions
+#[test]
+fn a_conflict_in_one_context_is_refused_by_name() {
+    /// Why a user's keys are refused
+    fn refused(bindings: &str) -> String {
+        let error: KeymapError = Keymap::new(&config(&format!("bindings: {bindings}")))
+            .expect_err("nothing was refused");
+        error.to_string()
+    }
+    assert_eq!(
+        refused("{grid: {select_row: [V], select_all: [V]}}"),
+        "keys: grid: 'V' is bound to both select_all and select_row"
+    );
+    // the same key by another spelling
+    assert_eq!(
+        refused("{normal: {next_tab: [C-n], quit: [ctrl-n]}}"),
+        "keys: normal: 'ctrl-n' is bound to both next_tab and quit"
+    );
+    // a key that begins another's could never be told from it
+    assert_eq!(
+        refused("{normal: {next_tab: [z n], quit: [z]}}"),
+        "keys: normal: 'z n' (next_tab) and 'z' (quit) cannot both be bound, since one begins the other"
+    );
+    // the same key in two contexts is no conflict
+    Keymap::new(&config(
+        "bindings: {grid: {select_all: [V]}, normal: {quit: [V]}}",
+    ))
+    .expect("two contexts conflicted");
+}
+
+/// A later layer takes a key, or an action's keys, from an earlier one, where two bindings of one layer
+/// would conflict
+#[test]
+fn a_later_layer_takes_an_earlier_ones_keys() {
+    let first = config("preset: plain\nbindings: {grid: {select_row: [V], select_all: [A]}}");
+    let second = config("bindings: {grid: {select_column: [V], select_all: [B]}}");
+    let keymap = Keymap::layered(&[&first, &second]).expect("two layers conflicted");
+    let grid = |c| {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        keymap.resolve(&[Context::Grid], &mut Vec::new(), key)
+    };
+    // the key both gave is the later one's, and so are the keys of the action both bound
+    assert_eq!(grid('V'), Resolved::Action(Action::SelectColumn));
+    assert_eq!(grid('B'), Resolved::Action(Action::SelectAll));
+    assert_eq!(grid('A'), Resolved::Unbound);
+    // the preset is the last one named, which the second layer left alone
+    assert_eq!(grid('x'), Resolved::Unbound);
+    // no layers at all are the default preset
+    assert_eq!(Keymap::layered(&[]), Ok(Keymap::default()));
+}
+
+/// Keys that name nothing, or could never be pressed where they are bound, are refused by name
+#[test]
+fn keys_that_cannot_be_bound_are_refused_by_name() {
+    let refusals = [
+        ("{gird: {quit: [q]}}", "keys: there is no context 'gird'"),
+        (
+            "{grid: {quti: [q]}}",
+            "keys: grid: there is no action 'quti'",
+        ),
+        (
+            "{grid: {quit: [retrun]}}",
+            "keys: grid: quit: 'retrun' cannot be bound: there is no key 'retrun'",
+        ),
+        (
+            "{grid: {quit: ['']}}",
+            "keys: grid: quit: '' cannot be bound: it names no key",
+        ),
+        (
+            "{query_box: {run_query: [r]}}",
+            "keys: query_box: run_query: 'r' cannot be bound: 'r' is typed into the query there",
+        ),
+        (
+            "{grid: {quit: [ctrl-i]}}",
+            "keys: grid: quit: 'ctrl-i' cannot be bound: a terminal sends 'ctrl-i' as 'tab'",
+        ),
+        (
+            "{grid: {quit: [shift-x]}}",
+            "keys: grid: quit: 'shift-x' cannot be bound: 'shift-x' is written as the character shift makes, such as 'X'",
+        ),
+        (
+            "{sequence: {cancel_keys: [g g]}}",
+            "keys: sequence: cancel_keys: 'g g' cannot be bound: only one key can be bound there",
+        ),
+    ];
+    for (bindings, why) in refusals {
+        let error = Keymap::new(&config(&format!("bindings: {bindings}")))
+            .expect_err("nothing was refused");
+        assert_eq!(error.to_string(), why);
+    }
+    // a key of the config's own that there is none of is refused too
+    assert!(serde_yaml::from_str::<KeysConfig>("presets: vim").is_err());
+}
+
+/// `Esc` takes back one thing at a time, the innermost first, until nothing is left
+#[tokio::test]
+async fn esc_leaves_one_thing_at_a_time() {
+    let none = KeyModifiers::NONE;
+    let mut app = over_rows(Keymap::default()).await;
+    // a selection in the grid, then a query being typed over its menu
+    keys(&mut app, "vj q").await;
+    keys(&mut app, "SELECT * FROM Mov").await;
+    assert!(app.query_focused && app.tabs.tabs[0].completion.is_open());
+    // the menu, then the box, then the selection
+    press(&mut app, KeyCode::Esc, none).await;
+    assert!(app.query_focused && !app.tabs.tabs[0].completion.is_open());
+    press(&mut app, KeyCode::Esc, none).await;
+    assert!(!app.query_focused);
+    let shape = |app: &App<KeyDbClient>| {
+        app.tabs.tabs[0]
+            .grid
+            .as_ref()
+            .unwrap()
+            .selection()
+            .unwrap()
+            .shape
+    };
+    assert_eq!(shape(&app), Shape::Block);
+    press(&mut app, KeyCode::Esc, none).await;
+    assert_eq!(shape(&app), Shape::Cell);
+    // insert mode
+    keys(&mut app, "i").await;
+    assert_eq!(app.mode, Mode::Insert);
+    press(&mut app, KeyCode::Esc, none).await;
+    assert_eq!(app.mode, Mode::Normal);
+    // the query typed is still there, and nothing was typed by the keys pressed outside its box
+    assert_eq!(app.tabs.tabs[0].query, "SELECT * FROM Mov");
+}
+
+/// A preview is forgotten by `Esc` before the box is left, and `Enter` sends it only from the box
+#[tokio::test]
+async fn a_preview_is_sent_or_forgotten_from_the_query_box() {
+    let none = KeyModifiers::NONE;
+    let mut app = App::new(client().await);
+    app.query_focused = false;
+    keys(&mut app, " c").await;
+    assert!(app.query_focused, "a cluster tab opens on its command line");
+    let pending = ClusterAction::parse("rebalance").expect("not an operation");
+    let previewed = |app: &App<KeyDbClient>| {
+        app.tabs
+            .get_active()
+            .is_some_and(|tab| tab.cluster.pending.is_some())
+    };
+    // the first enter previews it
+    keys(&mut app, "rebalance").await;
+    press(&mut app, KeyCode::Enter, none).await;
+    assert_eq!(
+        app.tabs
+            .get_active()
+            .and_then(|tab| tab.cluster.pending.clone()),
+        Some(pending)
+    );
+    // which esc forgets, the box still focused
+    press(&mut app, KeyCode::Esc, none).await;
+    assert!(!previewed(&app) && app.query_focused);
+    // previewed again and the box left by a click, enter does nothing
+    press(&mut app, KeyCode::Enter, none).await;
+    app.query_focused = false;
+    press(&mut app, KeyCode::Enter, none).await;
+    assert!(
+        previewed(&app),
+        "an operation was sent from outside the query box"
+    );
+    // back in the box, it sends it
+    app.query_focused = true;
+    press(&mut app, KeyCode::Enter, none).await;
+    assert!(!previewed(&app));
+}
+
+/// `g n` and `g p` move between tabs, wrapping, and a key that finishes no binding does nothing at all
+#[tokio::test]
+async fn gn_and_gp_move_between_tabs() {
+    let mut app = App::new(client().await);
+    app.query_focused = false;
+    keys(&mut app, "nn").await;
+    assert_eq!((app.tabs.tabs.len(), app.tabs.active), (3, 2));
+    keys(&mut app, "gn").await;
+    assert_eq!(app.tabs.active, 0);
+    keys(&mut app, "gp").await;
+    assert_eq!(app.tabs.active, 2);
+    // q quits, but not as the second key of a binding there is none of
+    keys(&mut app, "gq").await;
+    assert!(!app.quitting());
+    // and the key after that is read afresh
+    keys(&mut app, "q").await;
+    assert!(app.quitting());
+}
+
+/// The key press a listed key is, by the name the overlay gives it
+///
+/// # Arguments
+///
+/// * `written` - The key as it is listed
+fn listed_key(written: &str) -> (KeyCode, KeyModifiers) {
+    match written {
+        "tab" => (KeyCode::Tab, KeyModifiers::NONE),
+        "shift-tab" => (KeyCode::BackTab, KeyModifiers::SHIFT),
+        "up" => (KeyCode::Up, KeyModifiers::NONE),
+        "down" => (KeyCode::Down, KeyModifiers::NONE),
+        "enter" => (KeyCode::Enter, KeyModifiers::NONE),
+        "esc" => (KeyCode::Esc, KeyModifiers::NONE),
+        // what is left is one character, with control held or not
+        other => {
+            let (character, modifiers) = match other.strip_prefix("ctrl-") {
+                Some(character) => (character, KeyModifiers::CONTROL),
+                None => (other, KeyModifiers::NONE),
+            };
+            assert_eq!(
+                character.chars().count(),
+                1,
+                "the overlay lists '{other}', which this test cannot press"
+            );
+            (KeyCode::Char(character.chars().next().unwrap()), modifiers)
+        }
+    }
+}
+
+/// Every key the overlay lists does what is written beside it, in both presets
+#[tokio::test]
+async fn every_key_the_overlay_lists_does_what_it_says() {
+    for preset in [Preset::Vim, Preset::Plain] {
+        let keymap = Keymap::new(&KeysConfig {
+            preset: Some(preset),
+            ..KeysConfig::default()
+        })
+        .expect("a preset is refused");
+        let mut app = over_rows(keymap.clone()).await;
+        // nothing is drawn until a binding waits for its next key
+        assert!(overlay(&mut app).is_empty());
+        keys(&mut app, " ").await;
+        let listed = overlay(&mut app);
+        assert!(
+            listed
+                .iter()
+                .any(|(keys, does)| keys == "t" && does == "Open a new tab"),
+            "{listed:?}"
+        );
+        for (written, does) in &listed {
+            for key in written.split(" / ") {
+                // each key is pressed in a UI of its own, from the grid's second row in select mode
+                let mut app = over_rows(keymap.clone()).await;
+                app.tabs.act(Action::ToggleSelecting);
+                app.tabs.act(Action::MoveDown);
+                if does.contains("suggestion") {
+                    // the menu's keys are pressed over an open menu
+                    app.query_focused = true;
+                    keys(&mut app, "SELECT * FROM Mov").await;
+                } else {
+                    // a query to clear, and the rest are pressed after the space
+                    app.tabs.tabs[0].query = "SELECT".to_owned();
+                    keys(&mut app, " ").await;
+                }
+                let (code, modifiers) = listed_key(key);
+                press(&mut app, code, modifiers).await;
+                // closing the only tab leaves none to look at
+                if does == "Close the tab" {
+                    assert!(app.quitting(), "{key} did not close the only tab");
+                    continue;
+                }
+                let tab = &app.tabs.tabs[0];
+                let grid = tab.grid.as_ref().expect("the first tab shows rows");
+                let selection = grid.selection().expect("a grid of rows has a selection");
+                let done = match does.as_str() {
+                    "Focus the query box" => app.query_focused,
+                    "Clear the query box" => tab.query.is_empty(),
+                    "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
+                    "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
+                    "Open the log" => {
+                        app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
+                    }
+                    "Select the row, then the next" | "Widen the selection to whole rows" => {
+                        selection.shape == Shape::Rows
+                    }
+                    "Select the column, then the next" => selection.shape == Shape::Columns,
+                    "Drop the selection to the cursor" => selection.shape == Shape::Cell,
+                    // select mode left, a move drops the block it had grown
+                    "Enter or leave select mode" => {
+                        app.tabs.act(Action::MoveUp);
+                        app.tabs.tabs[0]
+                            .grid
+                            .as_ref()
+                            .unwrap()
+                            .selection()
+                            .unwrap()
+                            .shape
+                            == Shape::Cell
+                    }
+                    // the cursor was on the second row, and is on the one the selection began on
+                    "Swap which end of the selection moves" => grid.cursor() == (1, 0),
+                    // the one table on offer is selected again, the menu wrapping around to it
+                    "Next suggestion" | "Previous suggestion" => {
+                        tab.completion
+                            .selected()
+                            .is_some_and(|item| item.text == "Movie")
+                            && tab.query.ends_with("Mov")
+                    }
+                    "Accept the suggestion" => tab.query == "SELECT * FROM Movie ",
+                    "Close the suggestions" => !tab.completion.is_open(),
+                    "Forget the keys pressed so far" => overlay(&mut app).is_empty(),
+                    other => panic!("the overlay lists '{other}', which this test does not check"),
+                };
+                assert!(
+                    done,
+                    "{key} is listed as '{does}' in {preset:?} and did not do it"
+                );
+            }
+        }
+    }
+}

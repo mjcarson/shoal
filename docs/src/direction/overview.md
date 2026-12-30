@@ -151,7 +151,8 @@ anywhere in this workspace~~ ~~— the bundled example calls it now […] `shoal
 `shoalctl` still install no subscriber, so a benchmark capture's `tracing` section still configures
 nothing~~ — **`shoal-workload` installs one too**, since
 [F34](../features/benchmark-tracing.md), so a capture honors its `tracing:` section and the spans
-reach a collector on every run of one. `shoalctl` and the tests still install nothing
+reach a collector on every run of one. ~~`shoalctl` and~~ The tests still install nothing, and `shoalctl` has kept
+[a log](../operations/shoalctl.md#the-log) since 2026-12-22
 ([item 69](../appendix/known-issues.md)). F16's *measurement* is unaffected either way: it was
 taken under no subscriber and says what these spans cost in that configuration. The scopes work regardless — `hotpath` does not go through
 `tracing` — so the attribution this step was for is available, and making the *spans* reach a

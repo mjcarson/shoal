@@ -42,7 +42,7 @@ all eight had drifted.
 | --- | --- | --- |
 | `shoal-client/src/client.rs`, `is_valid` | `implement a ping/pong type request?` | `is_valid` calls `peer_addr()`, which cannot detect a dead peer. ~~Needs a message-type field the wire format does not have~~ — the format has one since [F10](../features/framing-and-protocol-evolution.md), and `Ping` and `Pong` are message types 7 and 8 with nothing behind them. What is left is a send, a handler, and a deadline: [D6](../direction/connection-pool.md#health-checks-that-work). No longer a flag day. |
 | ~~`shoal-client/src/client.rs`, `ShoalQueryStream::send`~~ | ~~`make it so we don't need to do this`~~ | ~~`ShoalQueryStream::send` overwrites `queries.id` on every bundle. The stream's id should be set at construction.~~ It still overwrites it, now with a fresh identity per bundle rather than the stream's, which is the point: [Resolved #138](resolved/stream-bundle-identity.md). The TODO is gone. |
-| `shoalctl/src/app.rs:465` | `Handle insert mode for editing rows` | Insert mode edits the query bar only; result rows are read-only. Writing would also need SHQL to parse mutations. |
+| ~~`shoalctl/src/app.rs:465`~~ | ~~`Handle insert mode for editing rows`~~ | ~~Insert mode edits the query bar only;~~ The comment went with the handler it sat in when shoalctl's [keymap](../operations/shoalctl.md#keys) replaced it (2026-12-22). Insert mode still does nothing: result rows are read-only. Writing would also need SHQL to parse mutations. |
 
 ## Larger unbuilt work
 
@@ -2493,7 +2493,8 @@ installs one now** and a capture honors its config, since
 [F34](../features/benchmark-tracing.md), which also answered the second of the two decisions the
 item named: a capture keeps getting the subscriber the file asks for, and the level it ran at is
 recorded on the artifact so a comparison across a change to it is named rather than silent.
-`shoalctl` and every test still install nothing, so no test can observe any event the server emits
+~~`shoalctl` and~~ Every test still installs nothing (`shoalctl` has kept [a log](../operations/shoalctl.md#the-log) since
+2026-12-22), so no test can observe any event the server emits
 ([Test Coverage](test-coverage.md)), and the *first* decision — whether a library should install a
 **global** subscriber at all — is still unmade. Filed as [item 69](known-issues.md).
 
@@ -2552,8 +2553,9 @@ What it built, kept for the reasoning:
   site rather than another bump, and that the rkyv field would sit inside the archive every shard
   reads on the hot path.
 
-**Still open beside it: `shoalctl` installs no subscriber**, so an operator running it gets no
-output from the seven client spans that now exist. Three lines, unblocked, and named again below.
+~~**Still open beside it: `shoalctl` installs no subscriber**, so an operator running it gets no
+output from the seven client spans that now exist. Three lines, unblocked, and named again below.~~ It keeps
+[a log](../operations/shoalctl.md#the-log) since 2026-12-22, whose events name the spans they happened in. It exports no span.
 
 **Link a flush to the writes it made durable.** `StreamWriter`'s `fdatasync` tasks, `ArchiveMap`'s
 writers and `FileSystemCompactor` are each their own trace, deliberately: one flush covers every
@@ -4228,8 +4230,8 @@ it, and a token would have to be judged against a total nobody signs.
 
 ## shoalctl's running total, and SHQL's completion of `SCAN`
 
-Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows nothing until it
-ends; a running total redrawn a page at a time would show it moving. And the query box's completion
+Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows ~~nothing~~ only how
+long it has run (since 2026-12-22) until it ends; a running total redrawn a page at a time would show it moving. And the query box's completion
 (`parser/complete.rs`) knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
 
 ## M27: the rest of the order index

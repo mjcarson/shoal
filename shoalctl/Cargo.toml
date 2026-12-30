@@ -19,6 +19,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.11", features = ["v4"] }
 # the command line, and the `--project`/`--db`/`-i` a schema's own program shares with shoaladm
 clap = { version = "4.2", features = ["derive"] }
+# the `shoalctl` section of the config file, and a user's own keys in it
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+# the client's events in a log file (item 69). the writer is non blocking over a file of our own: the crate's rolling
+# one prints to stderr when it cannot rotate, over whatever the UI has drawn
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 
 # the cluster tab's model, connecting to a deployed cluster as its admin, the user config that
 # names a default inventory, and building this program for a schema from its project (F63).
@@ -31,5 +39,5 @@ deepsize2 = { workspace = true }
 kanal = { workspace = true }
 
 [dev-dependencies]
-# the tmdb example's tables read a csv with serde, as the F51 pair did
-serde = { version = "1", features = ["derive"] }
+# the settings' tests write config files they can throw away
+tempfile = "3"

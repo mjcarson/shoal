@@ -269,6 +269,38 @@ fn rejects_an_unknown_field() {
 }
 
 #[test]
+/// A field no `WHERE` may name is refused by the role it has, never as unknown (item 28)
+fn an_update_field_in_a_where_is_refused_by_its_role() {
+    // 'data' is a field of the movie table that only an update may set
+    let message = parse_err("SELECT * FROM Movie WHERE data = 'x'");
+    assert!(message.contains("'data' is an update field of Movie"), "unexpected message: {message}");
+    assert!(!message.contains("Unknown field"), "unexpected message: {message}");
+    // and the fields listed are those a WHERE may name, which it is not one of
+    assert!(message.contains(r#"["id", "title", "watched"]"#), "unexpected message: {message}");
+    // a field the table does not have is still unknown, and is listed the same fields
+    let message = parse_err("SELECT * FROM Movie WHERE nope = 1");
+    assert!(message.contains("Unknown field 'nope'"), "unexpected message: {message}");
+    assert!(message.contains(r#"["id", "title", "watched"]"#), "unexpected message: {message}");
+}
+
+#[test]
+/// A scan refuses an update field by its role too, and lists only the filter fields it may name (item 28)
+fn an_update_field_in_a_scan_is_refused_by_its_role() {
+    // a scan's conditions name filter fields alone
+    let message = ShqlDbClient::parse_scan("SCAN Movie WHERE data = 'x'")
+        .expect_err("a scan by an update field parsed")
+        .to_string();
+    assert!(message.contains("'data' is an update field of Movie"), "unexpected message: {message}");
+    assert!(message.contains(r#"["title", "watched"]"#), "unexpected message: {message}");
+    // a field the table does not have is still unknown
+    let message = ShqlDbClient::parse_scan("SCAN Movie WHERE nope = 1")
+        .expect_err("a scan by no field parsed")
+        .to_string();
+    assert!(message.contains("Unknown field 'nope'"), "unexpected message: {message}");
+    assert!(message.contains(r#"["title", "watched"]"#), "unexpected message: {message}");
+}
+
+#[test]
 /// A literal that cannot deserialize into the field's type is rejected
 fn rejects_a_type_mismatch() {
     // id is a u64 so a string literal cannot be used for it

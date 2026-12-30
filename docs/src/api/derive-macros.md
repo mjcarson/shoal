@@ -175,7 +175,7 @@ Movie
     ├── RkyvSupport
     ├── PartitionKeySupport      — name(), get_partition_key(), ...
     ├── KeyNaming                — a key's name from its values, its row and its archived row (#453)
-    ├── TableSchemaSupport       — field roles and type validators, for SHQL
+    ├── TableSchemaSupport       — field roles and type validators, for SHQL; every column, for a UI
     ├── TableRowFormat           — headers()/row_values(), for shoalctl
     ├── ShoalTableSupport        — filter_set / is_filtered_by / is_filtered_archived_by (O207),
     │                              swap_update / archived_len (#378)
@@ -479,6 +479,7 @@ pub trait TableSchemaSupport {
     fn get_field_validator(field_name: &str) -> Option<TypeValidator>;
     fn get_field_role(field_name: &str) -> Option<FieldRole>;
     fn field_names() -> Vec<&'static str>;
+    fn columns() -> Vec<ColumnInfo>;
 }
 ```
 
@@ -489,6 +490,15 @@ key, or a filter, and does the supplied literal deserialize into its type? Valid
 built with `make_validator::<T>()`, which closes over `serde_json::from_value::<T>`
 (`shoal-core/src/shared/queries/parser.rs:154-160`). This is why table field types must
 implement `serde::DeserializeOwned` for SHQL to work on them.
+
+`columns()` describes the table to a person, where a `FieldRole` is only what a where clause binds a
+field as. Each `ColumnInfo` names a column, in declaration order, with every `ColumnRole` it was
+declared with (`Partition`, `Sort`, `Filter`, `Update`, `Aggregate`, and a declared order's `Place`,
+`Order { descending }` and `Cover`), its type's name and whether it is optional. The type is named as
+the compiler resolved it, without its path and without its `Option`: an `Option<UtcDateTime>` is an
+optional `UtcDateTime`, and an alias is named by what it stands for. A client asks for a table's by
+name, with no engine and no server: `QuerySupport::table_columns("Movie")`. None of it reaches the
+fingerprint.
 
 `SCHEMA_FINGERPRINT` is a different kind of reflection and is the one thing on this trait that
 reaches the wire. It is a `const fn` chain over this table's name and every field's name, declared

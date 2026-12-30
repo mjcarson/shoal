@@ -17,6 +17,7 @@ cd my-database          # a project with `#[shoal::db] pub struct MyDb`
 shoalctl                # builds my-database-MyDb-ctl once, then opens it
 shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
+shoalctl --read-only    # any of them, with every write refused
 ```
 
 With nothing named it opens the inventory the operator is working with - `inventory.yml` in
@@ -147,54 +148,236 @@ path is exactly what it would be without it.
 ```rust
 pub enum AppEvent<S: QuerySupport> {
     Terminal(Event),
-    QueryResult { tab_id: Uuid, table_name: S::TableNames, result: QueryResult<S> },
+    Tick,
+    QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
+    ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
+    Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
 }
 ```
 
-`shoalctl/src/lib.rs:77-103`
+`shoalctl/src/lib.rs`
 
 Terminal input, query results and the cluster tab's frames and outcomes arrive on one channel, so the UI never blocks on a query.
-Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`
-(`app.rs:444`).
+Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
+flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
+~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
+[draw that time again](#what-a-tab-is-running), or while [the log](#the-log) is on screen, whose lines come with no event. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+(`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
 query tabs.
 
+## Settings
+
+The UI's own settings are the `shoalctl` section of the config file it shares with
+[shoaladm](shoaladm.md#the-config), `~/.config/shoal/config.yaml`. The file, the section and everything in it are optional:
+
+```yaml
+default_inventory: /home/me/my-database/inventory.yml
+shoalctl:
+  keys:
+    preset: vim                    # or plain
+    bindings:
+      grid:
+        select_row: [x, V]         # in place of every key the preset gives this action here
+      normal:
+        quit: []                   # no key at all
+  inventories:
+    prod:                          # the cluster's name, as its inventory gives it
+      keys: {preset: plain}
+      read_only: true              # every write refused
+    lab:
+      accent: yellow               # what a session that can write is marked in
+      log_level: debug             # how much of what the client does is logged
+```
+
+| Setting | What it is |
+| --- | --- |
+| `keys.preset` | The [keys](#keys) to start from, `vim` if absent |
+| `keys.bindings` | A context, an action in it, and the keys that action has there |
+| `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
+| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
+| `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `inventories` | Any of the settings above, for one cluster |
+
+**A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
+`shoalctl/src/keymap.rs`. A key given to one action is taken from the preset's other. Two of your own on one key, or one that
+begins the other, are refused.
+
+**An entry of `inventories` is laid over the section, action by action.** Above, `prod` starts from the plain preset and
+still selects a row with `x` and `V`. An entry is found by the `name` in the cluster's inventory file, so it holds
+wherever that file is. **A name that is no cluster's matches nothing, and is not reported**: the config cannot know every
+inventory. `--addr` names no cluster, so a UI opened with it, or with nothing naming a cluster, has the section's own
+settings.
+
+**The whole section is checked before anything is connected to**, the entries of other clusters too. An unknown key or a
+value that means nothing stops the UI, naming it and the file:
+
+```text
+Error: /home/me/.config/shoal/config.yaml has a setting shoalctl cannot take
+
+Caused by:
+    shoalctl: unknown field `kyes`, expected `keys` or `inventories` at line 1 column 12
+```
+
+`shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
+no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), and the log it started
+with [`log::start`](code:shoalctl/src/log.rs::start), to `shoalctl::run_with`.
+
+What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
+~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is.
+
+## What a tab is running
+
+Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
+with a spinner and how long it has waited. Its label in the tab bar has the spinner too, so a tab left running in the
+background is seen:
+
+```text
+┌Results (scanning MovieByKeyword... ⠹ 2.2s)───────────
+```
+
+**`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
+completion menu takes the first `Ctrl-c` to close. It never quits, and does nothing in a tab that runs nothing.
+
+- **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
+  the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
+  and running another query in it do the same. Before this they were noticed only between a scan's pages, so a `SELECT`, an
+  aggregate or a page in flight ran to its end.
+- **What it handed out stays.** A cancelled scan keeps its rows, under `Results (the scan was cancelled after 1.2s)`. Rows
+  of the query before are said to be stale, and a cancelled aggregate shows no total.
+- **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
+  the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
+- **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
+
+The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
+
+## The log
+
+Since 2026-12-22 what the client has to say, a dead connection or a refused frame among it, goes in
+`~/.local/state/shoal/shoalctl.log` (`$XDG_STATE_HOME/shoal/shoalctl.log` when that is set). It was said to nobody before
+([item 69](../appendix/resolved/benchmark-tracing.md#the-second-half-shoalctl-logged-nothing)), and a node that died looked like
+a query that hung. `Space l` opens the latest of it in a tab:
+
+```text
+┌Log (/home/me/.local/state/shoal/shoalctl.log)─────────────────────────────────────────────────────
+│2026-12-22T19:05:23.378586Z ERROR shoal_client::client: msg="a connection to the server stopped be
+```
+
+- **The newest line is last**, and the tab follows it. Scrolled up, it stays on the lines it shows and its title says how
+  many are newer; scrolled back to the end, it follows again. The keys and the wheel that scroll text scroll it.
+- **It has no query box**, and there is one log tab: `Space l` anywhere goes to it.
+- **It shows this session's latest 5,000 lines.** The file has every session's, each line under the id of its process.
+- **The file is put aside at 8 MiB**, as `shoalctl.log.1`, in place of the one put aside before it. It is readable by you
+  alone, since an error can quote a query.
+- **`log_level` is the client's and the UI's.** The crates they use are logged only where they warn. `debug` adds each
+  retry, refused endpoint and cancel. An event is under the spans it happened in, and no span is exported.
+- **Logging never holds up the UI, nor stops it opening.** The file is written on a thread of its own. Where it cannot be
+  written, the tab says why in its title and shows the lines all the same.
+- **A program that installed a `tracing` subscriber of its own keeps it**, and the tab says so: a process has one.
+
+A panic in a task is logged as it happens, as well as printed once the UI exits. `shoalctl/src/log.rs`
+
+## A session that may not write
+
+Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
+for its cluster or for every one. Any other can write. An entry's `read_only: false` lifts the section's for that cluster,
+but **no argument lifts what the config says**: the file is changed instead.
+
+**A session that can write is marked.** Its mode badge, the rule over the status bar and the border of the results are in
+its accent, magenta unless `accent` names another. A read-only one has the colours the UI always had, and its status bar
+says `READ-ONLY`.
+
+**A read-only session refuses a write before it is previewed**, with nothing sent, and names the setting to change:
+
+```text
+this session is read-only, so the operation was not sent: `read_only` is set in /home/me/.config/shoal/config.yaml: shoalctl: inventories: prod
+```
+
+What the UI writes today is a cluster tab's operations. Every one that is previewed is refused, `backup` and
+`repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
+
+**Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
+previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules.
+This guards against a mistake, and is no access control: what a principal may write is the cluster's
+[grants](../features/authorization.md).
+
 ## Keys
 
-From `App::handle_normal_mode_key` (`shoalctl/src/app.rs:336-374`):
+Everything the UI does is an action with a name and a description ([`Action`](code:shoalctl/src/keymap.rs::Action)), and a
+keymap ([`Keymap`](code:shoalctl/src/keymap.rs::Keymap)) binds keys to actions in each context. `shoalctl/src/keymap.rs` is
+the only file that names a key.
 
-| Key | Action |
-| --- | --- |
-| `q` | Quit |
-| `i` | Insert mode (edit the query bar) |
-| `Esc` | Back to normal mode |
-| `h` `j` `k` `l` / arrows | Scroll results |
-| `n` / `+` / `=` | Add a pane |
-| `-` | Remove a pane |
-| `[` / `]` | Resize the focused content pane by 5% |
-| `Space` | Enter shortcut mode |
+**The context is where the key is pressed**, and several may hold at once, the innermost asked first:
 
-Shortcut mode (`app.rs:402-432`):
+- in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- in insert mode, outside the query box: `insert`;
+- anywhere else: `grid` where the tab shows rows, `cluster_tab` where it shows a cluster, then `normal`;
+- `sequence`, while a binding of more than one key waits for its next.
 
-| Key | Action |
-| --- | --- |
-| `q` | Focus the query bar |
-| `w` | Clear the query |
-| `p` | Focus a pane |
-| `c` | Open a cluster tab ([below](#the-cluster-tab)) |
-| `l` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+**A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
+could come next and what each does, drawn from the keymap, with the completion menu's under them. It waits as long as it
+has to. `Esc` gives up on it, and a key that finishes no binding is dropped and does nothing.
 
-The status bar shows the tab's level (`latency: default`, critical in red, bulk in grey). Every query the tab runs is
+There are two presets, and **vim is the one a UI starts with**. ~~`shoalctl` reads no keys from its config yet, so only a
+program that builds its own [`App`] can choose the other or change a key.~~ Since 2026-12-22 the config's
+[settings](#settings) choose the preset and change its keys; a program that builds its own [`App`](code:shoalctl/src/app.rs::App) gives it
+the keys with `App::with_keymap`.
+
+Outside the query box:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `h` `j` `k` `l` / arrows | arrows | Move the cursor over an answer's cells, or scroll text ([below](#the-grid)) |
+| `g n` / `g p` | `Ctrl-PageDown` / `Ctrl-PageUp` | Next or previous tab, wrapping around. `g n` and `g p` are Helix's |
+| `n` / `+` / `=` | `Ctrl-t` | Open a new tab |
+| `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
+| `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc` |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
+| `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
+| `q` | `Ctrl-q` | Quit |
+| `Space q` | `Space q` | Focus the query box |
+| `Space w` | `Space w` | Clear the query box |
+| `Space t` | `Space t` | Open a new tab |
+| `Space p` | `Space p` | Close the tab |
+| `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
+| `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
+| `Space L` | `Space L` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+
+~~`Space l`~~ `Space L` moves the level since ShoalCtlImprovements was put onto ScanSupport (2026-12-30), as `Space l` goes
+to the log. The status bar shows the tab's level (`latency: default`, critical in red, bulk in grey). Every query the tab runs is
 asked at it, a `SELECT` through `client.at(..)` and a scan, listing or ordered scan by its builder's `.latency(..)`; a
 query's own `AT <level>` ([SHQL](../api/shql.md#a-latency-level-at)) wins over the tab's. Critical is refused by name
 unless the principal holds `critical` on what the query names, and Standard on a scan or a listing unless it holds
 `standard` or `critical` there ([Resolved #537](../appendix/resolved/standard-scans-granted.md)).
 
-Query box, when the completion menu is open (`TabState::handle_query_input`,
-`shoalctl/src/components/tab.rs`):
+Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `v` | `Space v` | Enter or leave select mode, where moving grows a block of cells |
+| `x` | `Space r` | Select the row; again, the next row with it |
+| `X` | `Space R` | Widen the selection to whole rows |
+| `C` | `Space o` | Select the column; again, the next column with it. Helix selects no columns, so this is the nearest it has, its copy of a selection down the lines |
+| `%` | `Ctrl-a` | Select every row held |
+| `;` | `Space d` | Drop the selection to the cursor |
+| `Alt-;` | `Space e` | Swap the end of the selection that moves |
+| `Esc` | `Esc` | Leave select mode and drop the selection |
+
+In the query box, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Run the query, or preview a cluster tab's operation, then send it |
+| `Left` / `Right` / `Home` / `End` | Move in the query |
+| `Backspace` / `Delete` | Delete the character before or at the cursor |
+| `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
+| `Esc` | Forget a previewed operation, or else leave the query box |
+
+And while the completion menu is open:
 
 | Key | Action |
 | --- | --- |
@@ -202,7 +385,10 @@ Query box, when the completion menu is open (`TabState::handle_query_input`,
 | `Shift-Tab` / `Up` / `Ctrl-p` | Previous suggestion |
 | `Enter` | Accept the selected suggestion |
 | `Esc` / `Ctrl-c` | Close the menu |
-| `Ctrl-Space` | Open the menu even with nothing typed |
+
+~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
+leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
+alone: `Ctrl-j` types no `j`, and moves nothing.
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -263,7 +449,7 @@ placement, once, in the order typed - [runbook 1](runbooks.md#1-bootstrap)), `de
 **preview** under the model - the identity it
 touches as the model knows it, what will move, and the boundary that cannot be undone - and the
 second `Enter` on the same line sends it against the version the model was built at; `Esc`
-forgets it. `status <op>` and `grants` are sent at once; `grants` draws a line a principal and
+forgets it. A [read-only session](#a-session-that-may-not-write) refuses a mutation instead of previewing it. `status <op>` and `grants` are sent at once; `grants` draws a line a principal and
 table. An applied operation is followed by its record at the
 poll's cadence, its steps or groups drawn under the model until it is done. A mutation needs
 the connection to have authenticated as a principal `cluster.admins` names; otherwise the
@@ -393,8 +579,8 @@ identifier is not, so `from movie` fails while `from Movie` works.
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
-at a time: scroll down to the end of what is drawn for the next page. The tab keeps the latest 10,000 rows, a
-line above them saying how many earlier ones it let go
+at a time: move the cursor down past the last row, or scroll to it, for the next page. The tab keeps the latest
+10,000 rows, the line under them saying how many earlier ones it let go
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
@@ -453,7 +639,8 @@ key, so it will tell you which fields can be paged.
 | `Expected a value for field 'x'` | The literal is malformed — an unterminated string, or a number too large for its type |
 | `Unexpected trailing input` | Something follows the query, including a dangling `AND` or `OR` |
 | `Unknown table 'x'` | No table in the schema has that struct name |
-| `Unknown field 'x'` | The table has no field by that name, or the field is marked neither partition, sort, nor filter |
+| `Unknown field 'x'` | The table has no field by that name |
+| `'x' is an update field of T, which this WHERE cannot name` | The field is marked neither partition, sort, nor filter, so it is refused by the roles it has |
 | `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type |
 | `Missing partition key in WHERE clause` | The query parsed but constrains no partition key |
 
@@ -475,7 +662,7 @@ was typed:
 └──────────────────────────────────────┘
 ┌ Error ───────────────────────────────┐
 │Unknown field 'bogus'. Valid fields    │
-│are: ["id", "title", "watched", "data"]│
+│are: ["id", "title", "watched"]        │
 └──────────────────────────────────────┘
 ```
 
@@ -521,8 +708,35 @@ The generated impl matches the response variant, pulls `TableRowFormat::headers(
 (`shoal-derive/src/structs/client.rs:85-108`). Note it formats **archived** rows — shoalctl
 renders query results without ever deserializing them.
 
-`format_ascii_table` (`app.rs:33`) then lays those out with `unicode-width` for correct column
-alignment on wide characters.
+~~`format_ascii_table` (`app.rs:33`) then lays those out with `unicode-width` for correct column
+alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026-12-22.
+
+### The grid
+
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a `LIST`'s, are cells under a
+cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
+answer with no rows in it, is still scrolled by its lines.
+
+```text
+# │  id │ title        │ tagline │ score
+1 │ 550 │ Fight "Club" │ NULL    │   8.4
+2 │   7 │ None         │ None    │ NULL
+2 rows
+```
+
+- **Only what is on screen is formatted.** The rows are held as the values they came as, and a frame
+  formats the rows and columns it shows, however many are held.
+- **The header and the row numbers stay in view** as the cursor moves down and right. The columns move a
+  whole one at a time.
+- **A string is drawn without its quotes, and a number against the right of its column.** An absent value
+  is a dimmed `NULL`, which a string reading `NULL` or `None` is told from by its colour. A control character is
+  drawn as its picture (`␊`).
+- **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
+  value is still held, and nothing shows it yet.
+- **A row knows its key**: the values of its partition and sort fields, or an object's path. A
+  projection that leaves one out has no key, and neither has an aggregate.
+- **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
+  comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
 ## Known rough edges
 
@@ -550,18 +764,21 @@ The coarsest spans still cover the whole query and so cannot be underlined
 and the query box does not scroll to bring an underlined span that wrapped off screen back into
 view.
 
-`TabState::next` and `TabState::prev` are dead code (`components/tab.rs`).
+~~`TabState::next` and `TabState::prev` are dead code (`components/tab.rs`).~~ They are the next and previous tab actions
+since 2026-12-22 ([keys](#keys)).
 
-`Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
-handle (`tab.rs:153-159`), so the spawn buys nothing and the UI blocks for the round trip.
+~~`Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
+handle, so the spawn buys nothing and the UI blocks for the round trip.~~ A query runs on a task of its own since
+2026-12-22 ([24](../appendix/resolved/shoalctl-panic.md#the-second-half-a-query-held-the-ui-for-its-round-trip)).
 
-`app.rs:436` carries `// TODO: Handle insert mode for editing rows` — insert mode edits the
-query bar only; result rows are read-only.
+Insert mode does nothing: result rows cannot be edited yet, in any session, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-34 tests that drive a tab the way the key handler does and render into a `TestBackend`, so none
-of them needs a server or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
+34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, 6, and `task_panic.rs`, 2, that run its
+event loop, and `log.rs`, 7. None of them needs a server
+or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
 
@@ -581,6 +798,8 @@ rows.
 
 ## Limitations
 
+- The UI does not start where nothing names an inventory, `--addr` or not
+  ([item 555](../appendix/known-issues.md#555-shoalctl-does-not-start-where-nothing-names-an-inventory)).
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is
   built against the schema, by `shoalctl` itself from the project since [F63](../features/shoaladm.md).
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
@@ -588,14 +807,15 @@ rows.
 - Read-only: SHQL parses no writes, so shoalctl cannot insert, update, or delete.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
-  time since [F146](../features/shql-scan.md), on a standalone node. Its paging has not been driven
-  by hand yet. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
+  time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
+  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)). `LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md), its paging driven by hand no more than a scan's, and neither is completed. An
+  [F160](../features/shql-list.md), its paging not driven by hand, and neither is completed. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
-- Dead `next`/`prev` methods.
-- The query round trip blocks the UI despite being spawned.
+- ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
+- ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
+  ([above](#what-a-tab-is-running)).
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails
   keeps drawing its last model and says the poll failed.
 - The cluster tab shows the node the connection reached: `Replication` is that node's own

@@ -17,7 +17,11 @@ use super::Tab;
 /// The content area component
 ///
 /// Displays content based on the currently selected tab.
-pub struct TabContent;
+#[derive(Debug, Clone)]
+pub struct TabContent {
+    /// The colour of the pane's border
+    border: Color,
+}
 
 impl TabContent {
     /// Create a new tab content component
@@ -26,7 +30,20 @@ impl TabContent {
     ///
     /// A new TabContent instance
     pub fn new() -> Self {
-        Self
+        Self {
+            border: Color::Cyan,
+        }
+    }
+
+    /// Give the pane's border a colour of its own, as a session that can write does
+    ///
+    /// # Arguments
+    ///
+    /// * `border` - The colour
+    #[must_use]
+    pub fn bordered(mut self, border: Color) -> Self {
+        self.border = border;
+        self
     }
 
     /// Render the content area to the frame
@@ -47,8 +64,35 @@ impl TabContent {
         &self,
         frame: &mut Frame,
         area: Rect,
-        selected: Option<&Tab<S>>,
+        selected: Option<&mut Tab<S>>,
     ) {
+        if let Some(tab) = selected {
+            // a log tab shows neither rows nor text of its own
+            if let Some(log) = &tab.log {
+                log.draw(frame, area, self.border, tab.scroll_x);
+                return;
+            }
+            // the title says whose the rows are, and what the tab is waiting for
+            let (title, paging) = (tab.title(), tab.paging());
+            // an answer's rows are drawn as a grid of cells
+            if let Some(grid) = &mut tab.grid {
+                grid.draw(frame, area, &title, paging, self.border);
+                return;
+            }
+            self.render_text(frame, area, Some(tab));
+            return;
+        }
+        self.render_text::<S>(frame, area, None);
+    }
+
+    /// Draw a tab's text, or a placeholder where it has none
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `selected` - The currently selected tab, or None if no tabs exist
+    fn render_text<S: QuerySupport + Send + Sync>(&self, frame: &mut Frame, area: Rect, selected: Option<&Tab<S>>) {
         // get the content and scroll offsets
         let (text, scroll_y, scroll_x) = match selected {
             Some(tab) if !tab.content.is_empty() => {
@@ -57,9 +101,11 @@ impl TabContent {
             Some(_) => ("Enter a query and press Enter to see results", 0, 0),
             None => ("No tab selected", 0, 0),
         };
-        // say so when these rows answer a query that is no longer the one in the box
-        let stale = matches!(selected, Some(tab) if tab.error.is_some() && !tab.content.is_empty());
-        let title = if stale { "Results (stale)" } else { "Results" };
+        // say whose this is, and what the tab is waiting for; a tab showing nothing has nothing to be stale
+        let title = match selected {
+            Some(tab) if !tab.content.is_empty() => tab.title(),
+            _ => "Results".to_owned(),
+        };
         // only the lines the pane shows, inside its border: so a line past any count is reached, and no line
         // past those is laid out each frame (item 480)
         let shown = usize::from(area.height.saturating_sub(2));
@@ -70,7 +116,7 @@ impl TabContent {
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(Style::default().fg(self.border)),
             )
             .style(Style::default().fg(Color::White))
             .scroll((0, scroll_x));

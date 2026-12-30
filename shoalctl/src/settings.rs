@@ -1,0 +1,214 @@
+//! The terminal UI's own settings: the `shoalctl` section of the config file it shares with `shoaladm`
+//!
+//! ```yaml
+//! default_inventory: /home/me/db/inventory.yml
+//! shoalctl:
+//!   keys: {preset: vim, bindings: {grid: {select_row: [x, V]}}}
+//!   log_level: info
+//!   inventories:
+//!     prod: {read_only: true}
+//!     lab: {keys: {preset: plain}, accent: yellow}
+//! ```
+//!
+//! An entry of `inventories` is laid over the section for the cluster of that name, the `name` its
+//! inventory gives it. Nothing here is needed: with no file, or no section, every setting is its
+//! default. The whole section is checked when it is read, the entries of clusters that are not being
+//! opened too, and a key or a value that means nothing is refused by name.
+//!
+//! A setting is added to [`Overrides`], where it is an `Option`, and to [`Settings`], where
+//! [`SettingsFile::for_cluster`] resolves it.
+
+use color_eyre::eyre::{WrapErr, eyre};
+use ratatui::style::Color;
+use serde::Deserialize;
+use shoaladm::config::Config;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::guard::{Access, WRITES_ACCENT};
+use crate::keymap::{Keymap, KeysConfig};
+use crate::log::LogLevel;
+
+/// The settings that can be given for every cluster and for one, each absent where it is not given
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Overrides {
+    /// The keys bound to each action
+    keys: Option<KeysConfig>,
+    /// Whether every write is refused
+    read_only: Option<bool>,
+    /// The colour a session that can write is marked in
+    accent: Option<String>,
+    /// How much is logged
+    log_level: Option<LogLevel>,
+}
+
+/// The `shoalctl` section of the config file
+///
+/// The settings of [`Overrides`] are written out again rather than flattened into it, since serde
+/// cannot refuse an unknown key of a struct that flattens another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Section {
+    /// The keys bound to each action
+    keys: Option<KeysConfig>,
+    /// Whether every write is refused
+    read_only: Option<bool>,
+    /// The colour a session that can write is marked in
+    accent: Option<String>,
+    /// How much is logged
+    log_level: Option<LogLevel>,
+    /// What one cluster is given instead, by the cluster's name
+    inventories: Option<BTreeMap<String, Option<Overrides>>>,
+}
+
+/// The config file, of which only the UI's section is read
+///
+/// The other keys are `shoaladm`'s, and [`Config`] refuses any that is unknown.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct File {
+    /// The UI's section
+    shoalctl: Option<Section>,
+}
+
+/// What the UI is opened with
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// The keys bound to each action
+    pub keymap: Keymap,
+    /// Whether the session may write, and the colour it is marked in if so
+    pub access: Access,
+    /// How much is logged
+    pub log_level: LogLevel,
+}
+
+/// The settings a config file gives, for every cluster and for each it names
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsFile {
+    /// The settings of a cluster the file does not name
+    base: Settings,
+    /// The settings of each cluster it does, with the file's own already under them
+    inventories: BTreeMap<String, Settings>,
+}
+
+impl SettingsFile {
+    /// Read the settings of the operator's config file, or the defaults if there is none
+    ///
+    /// # Errors
+    ///
+    /// When the file's location cannot be decided, or [`SettingsFile::read`] refuses it.
+    pub fn load() -> color_eyre::Result<Self> {
+        Self::read(&Config::path()?)
+    }
+
+    /// Read the settings of a config file, or the defaults if there is none
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or holds a key or a value that means nothing, naming both it
+    /// and the file.
+    pub fn read(path: &Path) -> color_eyre::Result<Self> {
+        // shoaladm's half first, which refuses a key that is neither's
+        let config = Config::read(path)?;
+        if config.shoalctl.is_none() {
+            return Ok(Self::default());
+        }
+        // the section is read from the text, since an error then says which line it is on
+        let raw = std::fs::read_to_string(path)
+            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+        let file: File = serde_yaml::from_str(&raw)
+            .wrap_err_with(|| format!("{} has a setting shoalctl cannot take", path.display()))?;
+        let section = file.shoalctl.unwrap_or_default();
+        // the file's own settings, then each cluster's laid over them
+        let own = Overrides {
+            keys: section.keys,
+            read_only: section.read_only,
+            accent: section.accent,
+            log_level: section.log_level,
+        };
+        // each layer goes by where it is written, for a refusal to name
+        let place = format!("{}: shoalctl", path.display());
+        let base = Settings::resolve(&[(&place, &own)]).wrap_err_with(|| place.clone())?;
+        let mut inventories = BTreeMap::new();
+        for (name, overrides) in section.inventories.unwrap_or_default() {
+            let entry = format!("{place}: inventories: {name}");
+            let overrides = overrides.unwrap_or_default();
+            let settings = Settings::resolve(&[(&place, &own), (&entry, &overrides)])
+                .wrap_err_with(|| entry.clone())?;
+            inventories.insert(name, settings);
+        }
+        Ok(Self { base, inventories })
+    }
+
+    /// The settings to open a cluster with
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The cluster's name, if an inventory named one
+    pub fn for_cluster(mut self, name: Option<&str>) -> Settings {
+        name.and_then(|name| self.inventories.remove(name))
+            .unwrap_or(self.base)
+    }
+}
+
+impl Settings {
+    /// These settings for a session `--read-only` was given to
+    ///
+    /// The flag only ever takes writing away: no argument lifts a config's `read_only`.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.access = Access::ReadOnly {
+            by: "`--read-only` was given".to_owned(),
+        };
+        self
+    }
+
+    /// Resolve every setting from the layers that may give it
+    ///
+    /// # Arguments
+    ///
+    /// * `layers` - The layers and where each is written, each over the ones before it
+    ///
+    /// # Errors
+    ///
+    /// When a layer gives a setting a value it cannot have.
+    fn resolve(layers: &[(&str, &Overrides)]) -> color_eyre::Result<Self> {
+        // the keys are laid action by action, rather than the last layer's taken whole
+        let keys: Vec<&KeysConfig> = layers
+            .iter()
+            .filter_map(|(_, layer)| layer.keys.as_ref())
+            .collect();
+        // a colour that means nothing is refused even where it would not be drawn
+        let mut accent = WRITES_ACCENT;
+        for (_, layer) in layers {
+            if let Some(name) = &layer.accent {
+                accent = name
+                    .parse::<Color>()
+                    .map_err(|_| eyre!("accent: `{name}` is not a colour"))?;
+            }
+        }
+        // the last layer that says whether the session may write decides it, and is what a refusal names
+        let decided = layers
+            .iter()
+            .rev()
+            .find_map(|(place, layer)| Some((place, layer.read_only?)));
+        let access = match decided {
+            Some((place, true)) => Access::ReadOnly {
+                by: format!("`read_only` is set in {place}"),
+            },
+            _ => Access::Writes { accent },
+        };
+        // the last layer that says how much is logged decides it
+        let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
+        Ok(Self {
+            keymap: Keymap::layered(&keys)?,
+            access,
+            log_level: log_level.unwrap_or_default(),
+        })
+    }
+}

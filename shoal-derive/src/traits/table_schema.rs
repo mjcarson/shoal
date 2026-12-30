@@ -4,7 +4,36 @@ use quote::quote;
 use std::collections::HashSet;
 use syn::Ident;
 
+use crate::order::{FieldRoles, OrderDir};
 use crate::traits::fingerprint;
+
+/// Build the description of one column: its name, every role it was given and its type
+///
+/// # Arguments
+///
+/// * `field` - The field's roles
+fn column(field: &FieldRoles) -> proc_macro2::TokenStream {
+    let name_str = field.ident.to_string();
+    let ty = &field.ty;
+    // name every role the field was given, its key's first
+    let mut roles = Vec::new();
+    for (given, role) in [
+        (field.partition, quote! { Partition }),
+        (field.sort, quote! { Sort }),
+        (field.place, quote! { Place }),
+        (field.order == Some(OrderDir::Asc), quote! { Order { descending: false } }),
+        (field.order == Some(OrderDir::Desc), quote! { Order { descending: true } }),
+        (field.cover, quote! { Cover }),
+        (field.filter, quote! { Filter }),
+        (field.update, quote! { Update }),
+        (field.aggregate, quote! { Aggregate }),
+    ] {
+        if given {
+            roles.push(quote! { ::shoal::shared::queries::parser::ColumnRole::#role });
+        }
+    }
+    quote! { ::shoal::shared::queries::parser::ColumnInfo::of::<#ty>(#name_str, &[#(#roles),*]) }
+}
 
 /// Extend a token stream with a TableSchemaSupport implementation
 ///
@@ -18,6 +47,7 @@ use crate::traits::fingerprint;
 /// * `filter_fields` - Fields marked as filter keys
 /// * `update_fields` - Fields marked as updatable
 /// * `order` - The row's declared order, if it declares one (F163)
+/// * `roles` - Every field's roles, in declaration order
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
@@ -28,6 +58,7 @@ pub fn add(
     filter_fields: &[(syn::Ident, syn::Type)],
     update_fields: &[(syn::Ident, syn::Type)],
     order: Option<&crate::order::OrderDecl>,
+    roles: &[FieldRoles],
 ) {
     // Build field name strings for field_names()
     let field_name_strs: Vec<_> = all_fields
@@ -83,6 +114,9 @@ pub fn add(
         })
         .collect();
 
+    // describe every column by all of its roles
+    let columns = roles.iter().map(column);
+
     // fold this tables whole shape into the constant the two peers compare in their handshake
     //
     // the update fields are mixed in even though they have no query role, because they shape the
@@ -118,6 +152,10 @@ pub fn add(
 
             fn field_names() -> Vec<&'static str> {
                 vec![#(#field_name_strs),*]
+            }
+
+            fn columns() -> Vec<::shoal::shared::queries::parser::ColumnInfo> {
+                vec![#(#columns),*]
             }
         }
     });

@@ -186,6 +186,7 @@ use winnow::token::{take_till, take_while};
 
 use crate::client::ShqlParseError;
 use crate::shared::levels::LatencyLevel;
+use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
 
@@ -361,6 +362,146 @@ pub struct FieldInfo {
     pub name: &'static str,
     /// The role this field plays in a query, if it has one
     pub role: Option<FieldRole>,
+}
+
+/// One thing a column was declared to do
+///
+/// Every role `#[shoal(..)]` may give a field, where [`FieldRole`] is only what a where clause binds a
+/// field as. A column may have several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnRole {
+    /// A part of the partition key
+    Partition,
+    /// A part of the sort key
+    Sort,
+    /// A filter may name it
+    Filter,
+    /// An update may set it
+    Update,
+    /// A scan's aggregate may name it
+    Aggregate,
+    /// It places its partition, in a declared order
+    Place,
+    /// It orders its placement value's partitions, in a declared order
+    Order {
+        /// Whether the greatest comes first
+        descending: bool,
+    },
+    /// An entry of a declared order's index covers it
+    Cover,
+}
+
+impl std::fmt::Display for ColumnRole {
+    /// Write this role as a user reads it
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // name each role by the word its attribute is spelled with
+        f.write_str(match self {
+            ColumnRole::Partition => "partition",
+            ColumnRole::Sort => "sort",
+            ColumnRole::Filter => "filter",
+            ColumnRole::Update => "update",
+            ColumnRole::Aggregate => "aggregate",
+            ColumnRole::Place => "place",
+            ColumnRole::Order { descending: false } => "order",
+            ColumnRole::Order { descending: true } => "order desc",
+            ColumnRole::Cover => "cover",
+        })
+    }
+}
+
+/// A single column of a table: its name, everything it was declared to do and its type
+///
+/// This is what a client describes a table to a user from. What a where clause may do with a field is
+/// [`FieldInfo`]'s to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    /// The name of this column
+    pub name: &'static str,
+    /// Every role this column was declared with, empty for one with none
+    pub roles: &'static [ColumnRole],
+    /// The name of this column's type without its path, and without its `Option` if it has one
+    pub type_name: String,
+    /// Whether this column may hold no value
+    pub optional: bool,
+}
+
+impl ColumnInfo {
+    /// Describe a column of type `T`
+    ///
+    /// The type is named as the compiler resolved it, so an alias is named by what it stands for.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the column
+    /// * `roles` - Every role the column was declared with
+    #[must_use]
+    pub fn of<T>(name: &'static str, roles: &'static [ColumnRole]) -> Self {
+        // drop the module paths from the type's name
+        let full = complete::short_type_name(any::type_name::<T>());
+        // an option is said apart from the type it holds
+        let held = full.strip_prefix("Option<").and_then(|rest| rest.strip_suffix('>'));
+        ColumnInfo {
+            name,
+            roles,
+            type_name: held.unwrap_or(&full).to_string(),
+            optional: held.is_some(),
+        }
+    }
+
+    /// Whether this column was declared with a role
+    ///
+    /// # Arguments
+    ///
+    /// * `role` - The role to look for
+    #[must_use]
+    pub fn has_role(&self, role: ColumnRole) -> bool {
+        self.roles.contains(&role)
+    }
+}
+
+/// Say why a where clause may not name a field: by the roles it has, or as unknown if it is no field
+///
+/// The fields listed are those the clause may name, never every field of the table
+/// ([item 28](../../../../docs/src/appendix/resolved/unknown-field-names-a-valid-one.md)).
+///
+/// # Arguments
+///
+/// * `table` - The name of the table, as the query spells it
+/// * `field` - The field the clause named
+/// * `usable` - The roles this kind of statement's where clause may name a field by
+#[must_use]
+pub fn refused_field<T: TableSchemaSupport>(table: &str, field: &str, usable: &[FieldRole]) -> String {
+    // the fields this clause may name, by the role the binder reads
+    let valid: Vec<&str> = T::fields()
+        .into_iter()
+        .filter(|info| info.role.is_some_and(|role| usable.contains(&role)))
+        .map(|info| info.name)
+        .collect();
+    // a name that is no field of the table is unknown
+    let Some(column) = T::columns().into_iter().find(|column| column.name == field) else {
+        return format!("Unknown field '{field}'. Valid fields are: {valid:?}");
+    };
+    // and one that is a field is refused by what it was declared to do
+    let roles: Vec<String> = column.roles.iter().map(ToString::to_string).collect();
+    let what = match roles.first() {
+        None => format!("a field of {table} with no role"),
+        Some(first) => {
+            // the roles that start with a vowel's sound
+            let article = if first.starts_with(['a', 'o', 'u']) { "an" } else { "a" };
+            format!("{article} {} field of {table}", roles.join(" and "))
+        }
+    };
+    // a statement that names filters alone says so, as it does of a key
+    let why = if usable == [FieldRole::Filter] {
+        "not a filter field, and this WHERE names no other"
+    } else {
+        "which this WHERE cannot name"
+    };
+    format!("'{field}' is {what}, {why}. Valid fields are: {valid:?}")
 }
 
 /// A numeric literal that cannot be represented by the type it was parsed as

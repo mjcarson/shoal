@@ -57,6 +57,11 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod guard;
+pub mod keymap;
+pub mod log;
+pub mod settings;
+pub mod tasks;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;
@@ -73,15 +78,24 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use log::{Log, LogLines};
+use settings::Settings;
 
 /// Events that can be received by the main event loop
 pub enum AppEvent<S: QuerySupport> {
     /// A terminal event (keyboard, mouse, resize, etc.)
     Terminal(Event),
+    /// Time to draw again how long what is running has run, or the log, sent only while one is shown
+    Tick,
     /// A query result from the background executor
     QueryResult {
+        /// The tab
         tab_id: Uuid,
-        table_name: S::TableNames,
+        /// The query's own flag, which tells its answer from that of a query the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// The name of the table the query reads
+        table: String,
+        /// What came of it
         result: QueryResult<S>,
     },
     /// A page of a scan a tab is showing, or why the scan ended
@@ -104,6 +118,15 @@ pub enum AppEvent<S: QuerySupport> {
         /// The model built from the frames
         model: Result<shoaladm::cluster::ClusterModel, String>,
     },
+    /// The record of the operation a cluster tab follows, read once more
+    Followed {
+        /// The tab
+        tab_id: Uuid,
+        /// The operation
+        op: Uuid,
+        /// The lines to show and whether the record is done, or why it could not be read
+        record: Result<(Vec<String>, bool), String>,
+    },
     /// What an operation a cluster tab submitted came to
     AdminOutcome {
         /// The tab
@@ -124,12 +147,19 @@ pub enum AppEvent<S: QuerySupport> {
 ///
 /// * `terminal` - The terminal backend to render our app on
 /// * `shoal` - The Shoal client to use for queries
+/// * `settings` - The user's settings
+/// * `log` - The lines the log tab shows
 ///
 /// # Returns
 ///
 /// * `Ok(())` - The application exited normally
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
-async fn run_app<S>(terminal: &mut DefaultTerminal, shoal: Arc<Shoal<S>>) -> std::io::Result<()>
+async fn run_app<S>(
+    terminal: &mut DefaultTerminal,
+    shoal: Arc<Shoal<S>>,
+    settings: Settings,
+    log: LogLines,
+) -> std::io::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -150,8 +180,8 @@ where
             >,
         >,
 {
-    // Create our app with the request channel
-    let mut app = App::new(shoal);
+    // Create our app with the request channel and the user's own settings
+    let mut app = App::with_settings(shoal, settings).logged(log);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(())
@@ -159,8 +189,8 @@ where
 
 /// Run the shoalctl TUI application
 ///
-/// This function initializes the terminal, enables mouse capture, runs the main
-/// application loop, and cleans up on exit.
+/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does. A program that
+/// installed no `tracing` subscriber has the UI's own log started for it.
 ///
 /// # Arguments
 ///
@@ -191,18 +221,65 @@ where
             >,
         >,
 {
+    let settings = Settings::default();
+    let log = log::start(settings.log_level);
+    run_with(shoal, settings, &log).await
+}
+
+/// Run the shoalctl TUI application with a user's settings
+///
+/// This function initializes the terminal, enables mouse capture, runs the main
+/// application loop, and cleans up on exit.
+///
+/// # Arguments
+///
+/// * `shoal` - An Arc-wrapped Shoal client for the target database
+/// * `settings` - The user's settings
+/// * `log` - The log to show, which [`log::start`] starts, ideally before `shoal` was connected
+///
+/// # Returns
+///
+/// * `Ok(())` - The application ran and exited successfully
+/// * `Err(_)` - An error occurred during initialization or execution
+pub async fn run_with<S>(shoal: Arc<Shoal<S>>, settings: Settings, log: &Log) -> color_eyre::Result<()>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::TableNames: Send,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as Archive>::Archived: Send
+        + rkyv::Deserialize<
+            S::ResponseKinds,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
     // setup eyre so it can help us have nice errors
     color_eyre::install()?;
     // start capturing and handling mouse clicks
     execute!(stdout(), EnableMouseCapture)?;
     // initialize the terminal
     let mut terminal = ratatui::init();
+    // that restores the terminal on any thread's panic, so keep it to the UI's own
+    tasks::guard_terminal();
     // start our app
-    let result = run_app(&mut terminal, shoal).await;
+    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines())).await;
     // restore the terminal to its original state
     ratatui::restore();
     // stop capturing and handling mouse clicks
     execute!(stdout(), DisableMouseCapture)?;
+    // report whatever panicked while the terminal was not there to report it on
+    for report in tasks::released() {
+        eprintln!("{report}");
+    }
     // handle any errors here instead of returning it so it can be converted
     // to a nice eyre error
     result?;

@@ -60,7 +60,7 @@ impl FromMeta for OrderDir {
     }
 }
 
-/// The roles one field of a row was given, as the declaration's rules read them
+/// The roles one field of a row was given, as the declaration's rules and its columns read them
 pub(crate) struct FieldRoles {
     /// The field's name
     pub ident: Ident,
@@ -76,6 +76,12 @@ pub(crate) struct FieldRoles {
     pub cover: bool,
     /// Whether an update may set it
     pub update: bool,
+    /// Whether it is a sort field
+    pub sort: bool,
+    /// Whether a filter may name it
+    pub filter: bool,
+    /// Whether a scan's aggregate may name it
+    pub aggregate: bool,
 }
 
 /// A declaration that keeps every rule
@@ -744,6 +750,9 @@ mod tests {
             order,
             cover: false,
             update: false,
+            sort: false,
+            filter: false,
+            aggregate: false,
         }
     }
 

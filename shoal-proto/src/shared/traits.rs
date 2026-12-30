@@ -20,7 +20,7 @@ mod sorted;
 mod unsorted;
 
 use crate::client::{Errors, QuerySuceededOpts, ShqlParseError};
-use crate::shared::queries::parser::{FieldInfo, FieldRole, TypeValidator};
+use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, TypeValidator};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
 pub use cover::CoverValue;
@@ -455,6 +455,13 @@ pub trait QuerySupport: 'static + Sized {
     /// * `table` - The name of the table to get fields for
     fn table_fields(table: &str) -> Option<Vec<FieldInfo>>;
 
+    /// Get every column of a table: its name, every role it was declared with and its type
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table to get columns for
+    fn table_columns(table: &str) -> Option<Vec<ColumnInfo>>;
+
     /// Get the type validator for a single field in a table
     ///
     /// # Arguments
@@ -622,6 +629,12 @@ pub trait TableSchemaSupport {
 
     /// Get all valid field names
     fn field_names() -> Vec<&'static str>;
+
+    /// Get every column of this table, in declaration order, with every role it was declared with
+    ///
+    /// What a column is for, where [`TableSchemaSupport::get_field_role`] is only what a where clause
+    /// binds it as. None of it reaches the schema fingerprint.
+    fn columns() -> Vec<ColumnInfo>;
 
     /// Get every field in this table paired with the role it plays in a query
     ///

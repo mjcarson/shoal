@@ -105,8 +105,8 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
-            // the roles a declared order reads, which a sorted table is refused for and an unsorted
-            // one is held to the rules of (F163)
+            // every role of the field, which a client is told and a declared order is judged by: a
+            // sorted table is refused for one and an unsorted one is held to its rules (F163)
             roles.push(order::FieldRoles {
                 ident: ident.clone(),
                 ty: field_attrs.ty.clone(),
@@ -115,6 +115,9 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
                 order: field_attrs.order,
                 cover: field_attrs.cover,
                 update: field_attrs.update,
+                sort: field_attrs.sort,
+                filter: field_attrs.filter,
+                aggregate: field_attrs.aggregate,
             });
             // a field a scan's aggregate may name, by its position among every field (F156)
             if field_attrs.aggregate {
@@ -165,8 +168,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // get our db and table name as a ident
     //let table_name = Ident::new(&attrs.name, name.span());
     let client_name = syn::Ident::new(&format!("{}Client", db_name), name.span());
-    // build the name of our kinds
-    let query_name = syn::Ident::new(&format!("{db_name}QueryKinds"), name.span());
+    // build the name of our response kind
     let response_name = syn::Ident::new(&format!("Archived{db_name}ResponseKinds"), name.span());
     // extend this type
     // generate the core traits for this type
@@ -184,6 +186,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
         &filter_fields,
         &update_fields,
         None,
+        &roles,
     );
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);
@@ -251,8 +254,8 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
         // parse our field attributes
         let field_attrs = ShoalField::from_field(field).expect("Failed to parse field attributes");
         if let Some(ident) = field_attrs.ident.clone() {
-            // the roles a declared order reads, which a sorted table is refused for and an unsorted
-            // one is held to the rules of (F163)
+            // every role of the field, which a client is told and a declared order is judged by: a
+            // sorted table is refused for one and an unsorted one is held to its rules (F163)
             roles.push(order::FieldRoles {
                 ident: ident.clone(),
                 ty: field_attrs.ty.clone(),
@@ -261,6 +264,9 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
                 order: field_attrs.order,
                 cover: field_attrs.cover,
                 update: field_attrs.update,
+                sort: field_attrs.sort,
+                filter: field_attrs.filter,
+                aggregate: field_attrs.aggregate,
             });
             // a field a scan's aggregate may name, by its position among every field (F156)
             if field_attrs.aggregate {
@@ -307,8 +313,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     let db_name = Ident::new(&attrs.db, name.span());
     //let table_name = Ident::new(&attrs.name, name.span());
     let client_name = syn::Ident::new(&format!("{}Client", db_name), name.span());
-    // build the name of our kinds
-    let query_name = syn::Ident::new(&format!("{}QueryKinds", db_name), name.span());
+    // build the name of our response kind
     let response_name = syn::Ident::new(&format!("Archived{}ResponseKinds", db_name), name.span());
     // generate the core traits for this type
     traits::from_shoal::add(&mut output, name, &client_name, &response_name);
@@ -328,6 +333,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
         &filter_fields,
         &update_fields,
         declared.as_ref(),
+        &roles,
     );
     traits::table_row_format::add(&mut output, name, &all_fields);
     traits::rearchive::add(&mut output, name, &mirror_fields);

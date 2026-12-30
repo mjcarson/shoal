@@ -480,8 +480,7 @@ impl AsRef<str> for Suggestion {
 /// # Arguments
 ///
 /// * `name` - The fully qualified type name to shorten
-#[cfg(feature = "shql-complete")]
-fn short_type_name(name: &str) -> String {
+pub(super) fn short_type_name(name: &str) -> String {
     // build the shortened name
     let mut short = String::with_capacity(name.len());
     // the path segment we are currently reading

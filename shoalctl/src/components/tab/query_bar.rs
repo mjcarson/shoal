@@ -4,7 +4,6 @@
 //! box is only as tall as the query needs it to be — a single row until the query is long
 //! enough to wrap.
 
-use kanal::AsyncSender;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -18,33 +17,27 @@ use shoal::shared::levels::LatencyLevel;
 use shoal::traits::QuerySupport;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
-use uuid::Uuid;
 
 use super::Tab;
-use crate::{AppEvent, app::QueryResult};
+use crate::app::QueryResult;
 
 /// The most rows of text the query box will grow to before it starts scrolling
 const MAX_QUERY_ROWS: usize = 5;
 
-/// Execute queries for shoalctl
+/// Execute a query for shoalctl
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client
-/// * `tab_id` - The tab the answer is shown in
-/// * `table_name` - The table the query names
+/// * `shoal` - The client to send through
 /// * `query` - The query
-/// * `app_tx` - Where the answer goes
 /// * `latency` - The latency level it asks for: its statement's own or its tab's, if any
 ///   ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
 pub async fn run<S: QuerySupport>(
     shoal: Arc<Shoal<S>>,
-    tab_id: Uuid,
-    table_name: S::TableNames,
     query: S::QueryKinds,
-    app_tx: AsyncSender<AppEvent<S>>,
     latency: Option<LatencyLevel>,
-) where
+) -> QueryResult<S>
+where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
     S::QueryKinds: Send,
@@ -69,20 +62,12 @@ pub async fn run<S: QuerySupport>(
         Some(level) => shoal.at(level).send_one(query).await,
         None => shoal.send_one(query).await,
     };
-    let result = match sent {
+    match sent {
         Ok(response) => QueryResult::Response(response),
         Err(error) => QueryResult::Error(error),
-    };
-    // send this query result to the app to be rendered
-    app_tx
-        .send(AppEvent::QueryResult {
-            tab_id,
-            table_name,
-            result,
-        })
-        .await
-        .unwrap();
+    }
 }
+
 /// One wrapped row of a query
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryRow {

@@ -83,7 +83,8 @@ its own, so dropping the guard is the only thing that flushes what the batch pro
 does, and ~~the benchmark workloads and `shoalctl` still do not, so a `shoal-workload` run produces
 no structured logs at all~~ — **`shoal-workload` does now**, since
 [F34](../features/benchmark-tracing.md), which is what makes the section above configure anything
-for a capture. `shoalctl` and the tests still install nothing, and a *library* installing a global
+for a capture. ~~`shoalctl` and~~ The tests still install nothing (`shoalctl` has kept [a log](shoalctl.md#the-log) since
+2026-12-22, by a subscriber of its own), and a *library* installing a global
 subscriber is still an open question; that remainder is
 [item 69](../appendix/known-issues.md).
 
@@ -709,8 +710,8 @@ instrumentation away, so the hot path pays nothing in a default release build.
   `shoal-workload`, not `shoalctl`~~ ~~— **partly.** The bundled example calls it […]
   `shoal-workload`, `shoalctl` and the tests still install no subscriber~~ — **the example and
   `shoal-workload` both call it**, so the `tracing` section of a config now configures a benchmark
-  capture as well as the example ([F34](../features/benchmark-tracing.md)). `shoalctl` and the
-  tests still install nothing, and the decision the remainder waits on — whether a *library* should
+  capture as well as the example ([F34](../features/benchmark-tracing.md)). ~~`shoalctl` and~~ The
+  tests still install nothing (`shoalctl` keeps [a log](shoalctl.md#the-log) since 2026-12-22), and the decision the remainder waits on — whether a *library* should
   install a global subscriber at all — is still unmade. Filed as
   [item 69](../appendix/known-issues.md).
 - ~~`PersistentSortedTable` is not `hotpath`-instrumented.~~ It is now, along with the partition

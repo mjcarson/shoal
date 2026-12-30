@@ -65,7 +65,8 @@ the parse error was never drawn: [
 
 The error the parser produced for that query is `Unknown field 'bogus'. Valid fields are: ["id",
 "title", "watched", "data"]`, spanning bytes 26 to 31 — exactly the five characters of `bogus`.
-All of that was known and none of it reached the screen.
+All of that was known and none of it reached the screen. (Since [Resolved #28](unknown-field-names-a-valid-one.md) the
+list leaves out `data`, which no `WHERE` may name.)
 
 ## The fix
 
@@ -196,8 +197,8 @@ when the underline was refused — the two are alternatives, never both.
   [item 49](../known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query).
 - The query box does not scroll to bring an underlined span into view. A query longer than five
   wrapped rows can carry its error on a row that is not on screen, and only the message is seen.
-- The remainder of [item 24](shoalctl-panic.md) is still open: `TabState::next`/`prev` are dead
-  code and `submit_query` spawns a task only to await it immediately.
+- ~~The remainder of [item 24](shoalctl-panic.md) is still open: `TabState::next`/`prev` are dead
+  code and `submit_query` spawns a task only to await it immediately.~~ Both are fixed since 2026-12-22.
 
 ## Tests
 

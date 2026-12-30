@@ -15,6 +15,7 @@ use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::components::{
     CompletionMenu, ErrorBar, QueryError, QueryRow, Tab, TabContent, TabQueryBar, layout_query,
 };
+use shoalctl::keymap::{Context, Keymap, Resolved};
 
 /// An unsorted table with a partition key and a couple of filters
 #[derive(
@@ -156,6 +157,25 @@ fn control(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::CONTROL)
 }
 
+/// Press a key at the query box, returning whether the completion menu took it
+///
+/// # Arguments
+///
+/// * `tab` - The tab whose query box is focused
+/// * `key` - The key that was pressed
+fn menu_takes(tab: &mut Tab<TestDbClient>, key: KeyEvent) -> bool {
+    // the menu's own keys while it is open, then the query box's as the app asks for them
+    let contexts = match tab.completion.is_open() {
+        true => vec![Context::Completion, Context::QueryBox],
+        false => vec![Context::QueryBox],
+    };
+    // an action either of them does to the menu is the menu's, and any other is left undone
+    match Keymap::default().resolve(&contexts, &mut Vec::new(), key) {
+        Resolved::Action(action) if action.name().contains("completion") => tab.edit(action),
+        _ => false,
+    }
+}
+
 /// Pull the cells drawn into a terminal back out as lines of text
 ///
 /// # Arguments
@@ -225,7 +245,7 @@ fn render_query(
 /// * `tab` - The tab whose results should be drawn
 /// * `size` - The width and height of the terminal to draw into
 /// * `area` - The area to draw the results pane in
-fn render_content(tab: &Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Vec<String> {
+fn render_content(tab: &mut Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Vec<String> {
     // draw the results pane into an in memory terminal
     let (width, height) = size;
     let mut terminal =
@@ -612,7 +632,7 @@ fn takes_the_keys_helix_binds() {
         control(KeyCode::Char('n')),
     ] {
         assert!(
-            tab.handle_completion_key(down),
+            menu_takes(&mut tab, down),
             "{:?} should be taken",
             down
         );
@@ -628,16 +648,16 @@ fn takes_the_keys_helix_binds() {
         key(KeyCode::Up),
         control(KeyCode::Char('p')),
     ] {
-        assert!(tab.handle_completion_key(up), "{:?} should be taken", up);
+        assert!(menu_takes(&mut tab, up), "{:?} should be taken", up);
     }
     assert_eq!(
         tab.completion.selected().map(|item| item.text.as_str()),
         Some("Movie")
     );
     // typing is never the menu's business
-    assert!(!tab.handle_completion_key(key(KeyCode::Char('i'))));
-    assert!(!tab.handle_completion_key(key(KeyCode::Backspace)));
-    assert!(!tab.handle_completion_key(key(KeyCode::Left)));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Char('i'))));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Backspace)));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Left)));
 }
 
 #[test]
@@ -645,17 +665,17 @@ fn takes_the_keys_helix_binds() {
 fn enter_is_only_taken_while_the_menu_is_open() {
     let mut tab = typed("SELECT * FROM Mov");
     // with the menu up, enter accepts the selection
-    assert!(tab.handle_completion_key(key(KeyCode::Enter)));
+    assert!(menu_takes(&mut tab, key(KeyCode::Enter)));
     assert_eq!(tab.query, "SELECT * FROM Movie ");
     // a value that could be anything leaves nothing on offer, so enter falls through
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5");
     assert!(!tab.completion.is_open());
-    assert!(!tab.handle_completion_key(key(KeyCode::Enter)));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
     // closing a menu that is up frees enter the same way
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5 ");
     assert!(tab.completion.is_open());
     tab.completion.close();
-    assert!(!tab.handle_completion_key(key(KeyCode::Enter)));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
 }
 
 #[test]
@@ -743,12 +763,12 @@ fn draws_a_wrapped_query() {
 fn control_c_closes_and_control_space_opens() {
     let mut tab = typed("SELECT * FROM Mov");
     // control c puts the menu away
-    assert!(tab.handle_completion_key(control(KeyCode::Char('c'))));
+    assert!(menu_takes(&mut tab, control(KeyCode::Char('c'))));
     assert!(!tab.completion.is_open());
     // enter is free again now that the menu is closed
-    assert!(!tab.handle_completion_key(key(KeyCode::Enter)));
+    assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
     // and control space brings it back
-    assert!(tab.handle_completion_key(control(KeyCode::Char(' '))));
+    assert!(menu_takes(&mut tab, control(KeyCode::Char(' '))));
     assert!(tab.completion.is_open());
     assert_eq!(offered(&tab), vec!["Movie", "MovieByKeyword"]);
 }
@@ -1003,14 +1023,14 @@ fn stale_rows_say_so() {
     let mut tab = errored("SELECT * FROM Movie WHERE bogus = 1");
     tab.content = "| id | title |".to_string();
     // the pane says the rows no longer answer the query in the box
-    let rendered = render_content(&tab, (40, 4), Rect::new(0, 0, 40, 4));
+    let rendered = render_content(&mut tab, (40, 4), Rect::new(0, 0, 40, 4));
     assert!(
         rendered[0].contains("Results (stale)"),
         "stale rows were not labelled: {rendered:#?}"
     );
     // and it goes back to plain results once the query is being fixed
     tab.insert_char('2');
-    let rendered = render_content(&tab, (40, 4), Rect::new(0, 0, 40, 4));
+    let rendered = render_content(&mut tab, (40, 4), Rect::new(0, 0, 40, 4));
     assert!(
         rendered[0].contains("Results") && !rendered[0].contains("stale"),
         "rows stayed labelled stale after the error went: {rendered:#?}"

@@ -340,7 +340,7 @@ A request names its level on the client's builders: `client.at(Level::Critical).
 for an arm and its event. A client without a level sends `00`, its kinds' defaults. As built
 ([F173](../../features/latency-levels-on-the-wire.md)), a scan builder's `.level(..)` was its read level already, so the
 latency level is `.latency(LatencyLevel)`, on `SendOptions`, a scan's, an ordered scan's and a bucket's builders, and
-`client.at(LatencyLevel::Critical)` borrows the client. shoalctl's picker is the key `l`. ~~The bench's `--level` is
+`client.at(LatencyLevel::Critical)` borrows the client. shoalctl's picker is the key ~~`l`~~ `Space L` ([shoalctl's keys](../../operations/shoalctl.md#keys)). ~~The bench's `--level` is
 m40-bench's.~~ As built by [F180](../../features/bench-latency-levels.md), the bench's are `--levels` (a list, each
 level an arm of its own named `at-<level>` before its event), `--event-level` and `--paced-level`, and a node's figures
 count each level's requests and waits apart (`NodeStats::levels`).

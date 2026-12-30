@@ -403,7 +403,7 @@ impl Cluster {
                 Err(error) => errors.push(format!("{name}: {error}")),
             }
         }
-        bail!("no member answered a scan's client: {}", errors.join("; "))
+        bail!("no member answered a scan's client: {}", errors.join("; "));
     }
 
     /// The name each deployed node was given, by its id

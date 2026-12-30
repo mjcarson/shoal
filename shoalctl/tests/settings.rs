@@ -1,0 +1,208 @@
+//! Tests for the UI's settings: what the config file's `shoalctl` section gives every cluster and one of
+//! them, and what of it is refused
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
+use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
+use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
+use shoalctl::log::LogLevel;
+use shoalctl::settings::{Settings, SettingsFile};
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+/// Write a config file somewhere it can be thrown away
+///
+/// # Arguments
+///
+/// * `contents` - What the file holds
+fn config(contents: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, contents).expect("a config written");
+    (dir, path)
+}
+
+/// Read a config file's settings, which are taken
+///
+/// # Arguments
+///
+/// * `contents` - What the file holds
+fn read(contents: &str) -> SettingsFile {
+    let (_dir, path) = config(contents);
+    SettingsFile::read(&path).expect("the settings were refused")
+}
+
+/// What a character does over an answer's rows
+///
+/// # Arguments
+///
+/// * `settings` - The settings the UI is opened with
+/// * `c` - The character pressed
+fn grid(settings: &Settings, c: char) -> Resolved {
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    settings
+        .keymap
+        .resolve(&[Context::Grid], &mut Vec::new(), key)
+}
+
+/// With no file, or one that says nothing of the UI, every setting is its default, for any cluster
+#[test]
+fn no_config_file_is_todays_keymap() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let missing = SettingsFile::read(&dir.path().join("config.yaml")).expect("no file was refused");
+    let files = [
+        missing,
+        read("default_inventory: lab.yml\n"),
+        read("# nothing yet\n"),
+        read("shoalctl:\n"),
+        read("shoalctl: {}\n"),
+        read("shoalctl:\n  keys:\n  inventories:\n"),
+        read("shoalctl:\n  inventories:\n    prod:\n"),
+    ];
+    for file in files {
+        for cluster in [None, Some("prod")] {
+            let settings = file.clone().for_cluster(cluster);
+            assert_eq!(settings, Settings::default());
+            assert_eq!(settings.keymap, Keymap::default());
+        }
+    }
+}
+
+/// A cluster's entry is laid over the file's own settings, and changes no other cluster's
+#[test]
+fn an_inventorys_setting_overrides_the_files_for_it_alone() {
+    let file = read(
+        "default_inventory: lab.yml\n\
+         shoalctl:\n\
+         \x20 keys:\n\
+         \x20   bindings:\n\
+         \x20     grid: {select_row: [V], select_all: [A]}\n\
+         \x20 inventories:\n\
+         \x20   prod:\n\
+         \x20     keys:\n\
+         \x20       preset: plain\n\
+         \x20       bindings:\n\
+         \x20         grid: {select_row: [R]}\n",
+    );
+    // the cluster has its own key for the row, its own preset, and the file's key for the rest
+    let prod = file.clone().for_cluster(Some("prod"));
+    assert_eq!(grid(&prod, 'R'), Resolved::Action(Action::SelectRow));
+    assert_eq!(grid(&prod, 'V'), Resolved::Unbound);
+    assert_eq!(grid(&prod, 'j'), Resolved::Unbound);
+    assert_eq!(grid(&prod, 'A'), Resolved::Action(Action::SelectAll));
+    // any other, and an address, have the file's
+    for cluster in [None, Some("lab")] {
+        let other = file.clone().for_cluster(cluster);
+        assert_eq!(grid(&other, 'R'), Resolved::Unbound);
+        assert_eq!(grid(&other, 'V'), Resolved::Action(Action::SelectRow));
+        assert_eq!(grid(&other, 'j'), Resolved::Action(Action::MoveDown));
+        assert_eq!(grid(&other, 'A'), Resolved::Action(Action::SelectAll));
+    }
+    // and a preset alone is the whole of that preset
+    let plain = read("shoalctl: {keys: {preset: plain}}\n").for_cluster(None);
+    let preset = KeysConfig {
+        preset: Some(Preset::Plain),
+        ..KeysConfig::default()
+    };
+    assert_eq!(Ok(plain.keymap), Keymap::new(&preset));
+}
+
+/// A key or a value that means nothing is refused, naming it and the file, whichever cluster it is for
+#[test]
+fn an_unknown_key_or_bad_value_is_refused_by_name() {
+    let mistakes = [
+        ("{kyes: {}}", "kyes"),
+        ("{keys: {presets: vim}}", "presets"),
+        ("{keys: {preset: emacs}}", "emacs"),
+        ("{keys: {bindings: {gird: {quit: [q]}}}}", "gird"),
+        ("{keys: {bindings: {grid: {quti: [q]}}}}", "quti"),
+        ("{keys: {bindings: {grid: {quit: [retrun]}}}}", "retrun"),
+        ("{read_only: maybe}", "read_only"),
+        ("{accent: mauvish}", "mauvish"),
+        ("{log_level: loud}", "`loud` is not a level"),
+        // a colour is checked where it would not be drawn too
+        ("{read_only: true, accent: mauvish}", "mauvish"),
+        (
+            "{keys: {bindings: {grid: {quit: [V], select_all: [V]}}}}",
+            "'V' is bound to both",
+        ),
+    ];
+    for (mistake, named) in mistakes {
+        // in the file's own settings, and in those of a cluster nothing has opened
+        for (contents, place) in [
+            (format!("shoalctl: {mistake}\n"), "shoalctl"),
+            (
+                format!("shoalctl: {{inventories: {{prod: {mistake}}}}}\n"),
+                "prod",
+            ),
+        ] {
+            let (_dir, path) = config(&contents);
+            let error = SettingsFile::read(&path).expect_err(&contents);
+            let said = format!("{error:#}");
+            assert!(said.contains(named), "{contents}{said}");
+            assert!(said.contains(place), "{contents}{said}");
+            assert!(said.contains(&path.display().to_string()), "{said}");
+        }
+    }
+    // an inventory entry holds settings and no entries of its own
+    let (_dir, path) = config("shoalctl: {inventories: {prod: {inventories: {}}}}\n");
+    let error = SettingsFile::read(&path).expect_err("an entry within an entry");
+    assert!(format!("{error:#}").contains("inventories"));
+    // and a key that is neither tool's is shoaladm's to refuse, by name too
+    let (_dir, path) = config("shoalclt: {}\n");
+    let error = SettingsFile::read(&path).expect_err("a mistyped section");
+    assert!(format!("{error:#}").contains("shoalclt"));
+}
+
+/// A cluster is read-only when its entry says so, or when the file does and its entry does not say
+/// otherwise, and a refusal names the setting that decided it
+#[test]
+fn a_cluster_is_read_only_by_the_setting_named() {
+    let (_dir, path) = config(
+        "shoalctl:\n\
+         \x20 accent: yellow\n\
+         \x20 inventories:\n\
+         \x20   prod: {read_only: true}\n\
+         \x20   lab: {accent: '#ff8800'}\n",
+    );
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    // the entry alone is read-only, and is what is named, with its file
+    let prod = file.clone().for_cluster(Some("prod")).access;
+    assert_eq!(prod.accent(), None);
+    let said = prod.check(WriteKind::Insert).expect_err("an insert was taken").to_string();
+    assert!(said.contains(&format!("`read_only` is set in {}: shoalctl: inventories: prod", path.display())), "{said}");
+    // the others can write, each in its own accent or the file's
+    assert_eq!(file.clone().for_cluster(Some("lab")).access.accent(), Some(Color::Rgb(255, 136, 0)));
+    assert_eq!(file.clone().for_cluster(None).access.accent(), Some(Color::Yellow));
+    // the file's own holds for a cluster whose entry does not say, and one that says may write
+    let (_dir, path) = config(
+        "shoalctl:\n\
+         \x20 read_only: true\n\
+         \x20 inventories:\n\
+         \x20   prod: {accent: red}\n\
+         \x20   lab: {read_only: false}\n",
+    );
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    for cluster in [None, Some("prod"), Some("other")] {
+        let access = file.clone().for_cluster(cluster).access;
+        let by = format!("`read_only` is set in {}: shoalctl", path.display());
+        assert_eq!(access, Access::ReadOnly { by });
+    }
+    let lab = file.for_cluster(Some("lab"));
+    assert_eq!(lab.access, Access::Writes { accent: WRITES_ACCENT });
+    // which the flag takes away again, and is what is named then
+    let said = lab.read_only().access.check(WriteKind::Upload).expect_err("an upload was taken");
+    assert!(said.to_string().contains("--read-only"), "{said}");
+}
+
+/// The log is kept at the level a cluster's entry gives, or the file's, or the default where neither says
+#[test]
+fn a_cluster_is_logged_at_its_own_level() {
+    let level = |name: &str| LogLevel::try_from(name.to_owned()).expect("a level was refused");
+    let file = read("shoalctl: {log_level: warn, inventories: {prod: {log_level: debug}, lab: {}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).log_level, level("debug"));
+    assert_eq!(file.clone().for_cluster(Some("lab")).log_level, level("warn"));
+    assert_eq!(file.for_cluster(None).log_level, level("warn"));
+    // which is what an operator needs to see why a connection ended, with none of the client's own steps
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).log_level, level("info"));
+}

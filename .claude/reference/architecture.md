@@ -413,7 +413,9 @@ go through `shoal`.**
   `project` scans `src/main.rs` then `src/lib.rs` for `#[shoal::db]`, `build` generates a wrapper
   crate under the project's `target/shoal-build/` and runs cargo, `cpu` probes a host and names
   its `-C target-cpu`, `config` reads `~/.config/shoal/config.yaml` and installs programs under
-  `~/.local/shoal/bin`. The binary knows no schema: for a command that connects it builds the
+  `~/.local/shoal/bin`. That file's `shoalctl` section is the UI's: shoaladm carries it unread, and
+  `shoalctl/src/settings.rs` reads it, refusing an unknown key at start. **Never rewrite the file whole over a
+  person's own**: `Config::set_default_inventory` edits its one line. The binary knows no schema: for a command that connects it builds the
   schema's admin program and `exec`s it. Since F66 `bench/` is `shoaladm bench`: the bench's own
   cluster (`owned.rs`, every root moved and checked disjoint), host changes undone on every way out
   (`hosts.rs`), events, `--profile` builds (a wrapper of their own, `build::Flavor`), and the run on
@@ -434,7 +436,13 @@ go through `shoal`.**
   it (`shoal-spike-scan/results/o194/`)
 - **shoalctl** - The terminal UI, a library entered by `shoalctl::cli::main_blocking::<DbClient>()`
   and a binary that builds that program for the project's schema and runs it (F63). Depends on
-  `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine
+  `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine. **Every write it
+  sends goes through `guard::enter`** (`shoalctl/src/guard.rs`), which refuses it in a read-only session and else holds
+  it as a preview until a second `Enter`; a new kind of write is a `WriteKind`. **What a tab runs is started by
+  `tasks::spawn` and its handle kept in `ScanView::task`**, since `ScanView::stop` aborts it to have the client cancel what
+  it is owed; a write's handle is never kept, as a write is never cancelled. **Nothing it runs may print while the UI is
+  up**: `shoalctl/src/log.rs` logs to a `CappedFile` under the state directory and never by `tracing-appender`'s rolling
+  file, which prints when it cannot rotate, and the `Log` is dropped only once the terminal is restored (item 69)
 
 ### Key Abstractions
 

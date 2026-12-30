@@ -39,8 +39,9 @@ reads every row. `parser::is_scan` says whether a statement begins with the keyw
 | --- | --- |
 | Names a table the schema does not have | `Unknown table` |
 | Names a table a bucket generated | Refused by name, with its bucket |
-| Names a field its table does not have | `Unknown field`, with the fields it has |
-| Names a partition key, a sort key or a field with no role | `'x' is not a filter field of T: a SCAN reads its table whole and names filter fields only. To read by a key, SELECT` |
+| Names a field its table does not have | `Unknown field`, with ~~the fields it has~~ its filter fields |
+| Names a field no `WHERE` may, such as an update's | `'x' is an update field of T, not a filter field, and this WHERE names no other`, with its filter fields ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)) |
+| Names a partition key or a sort key ~~or a field with no role~~ | `'x' is not a filter field of T: a SCAN reads its table whole and names filter fields only. To read by a key, SELECT` |
 | Gives a filter field a value it cannot hold | `Type mismatch` |
 | Has anything after its clauses | `Unexpected trailing input` |
 
@@ -75,7 +76,9 @@ A query tab whose line begins with `SCAN` runs a scan instead of a query
 - Scrolling down to the end of what is drawn asks for the next page.
 - A page with no rows is not shown and not waited on: the next is asked at once.
 - Running another query in the tab, or closing it, stops the scan. Its task drops the scan, which
-  cancels the pages it has in flight.
+  cancels the pages it has in flight. ~~The task looked only between its pages, so a page in flight was
+  waited for first.~~ Since 2026-12-22 the task is ended where it waits, and `Ctrl-c` stops it too
+  ([what a tab is running](../operations/shoalctl.md#what-a-tab-is-running)).
 
 A scan that is refused keeps the rows it handed out and shows the refusal under the query.
 
@@ -135,10 +138,12 @@ M25.
   can still be given `.level()` and `.page()` before `start`.
 - **A parsed scan is answered in rows.** Partitions are a typed scan's.
 - ~~**shoalctl keeps every row it has shown in memory**, and redraws the whole table at each page.~~
-  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`) and draws each once as it
-  comes, a line above them saying how many earlier ones it let go, since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page). A reader
-  cannot scroll back past them; running the `SCAN` again reads them again.
-- **shoalctl's paging was not driven by hand here.** It was compiled and its pieces are tested
+  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`) ~~and draws each once as it
+  comes, a line above them~~, the line under them saying how many earlier ones it let go, since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page). A reader
+  cannot scroll back past them; running the `SCAN` again reads them again. Since 2026-12-22 the rows are
+  [a grid of cells](../operations/shoalctl.md#the-grid), and only those on screen are drawn, a frame at a time.
+- ~~**shoalctl's paging was not driven by hand here.**~~ It was driven on 2026-12-22, a standalone node's 6,000 rows to
+  their last. When this was built it was compiled and its pieces are tested
   below; the machine it was built on has no terminal to drive a UI in. The scan it runs is the one
   `shql_scan_names_filters_and_refuses_a_key` runs.
 - **`scan_once_client` records the time the driver waited for a page**, not a page's own round

@@ -3,7 +3,6 @@
 //! This module provides a clickable tab bar that allows users to switch
 //! between different views in the application.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kanal::AsyncSender;
 use ratatui::{
     Frame,
@@ -15,25 +14,34 @@ use ratatui::{
 use shoal::shared::levels::LatencyLevel;
 use shoal::shared::queries::parser;
 use shoal::{client::Shoal, traits::QuerySupport};
-use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::AbortHandle;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::AppEvent;
+use crate::app::QueryResult;
+use crate::guard::{self, Access, Step, WriteKind};
+use crate::keymap::Action;
+use crate::log::LogLines;
+use crate::tasks;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod completion;
 mod content;
 mod error;
+mod grid;
+mod log_view;
 mod query_bar;
-mod table;
+mod running;
 
 pub use completion::{CompletionMenu, CompletionState};
-pub use table::format_ascii_table;
 pub use content::TabContent;
 pub use error::{ErrorBar, QueryError};
+pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use log_view::LogView;
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 
 /// What a tab is for
@@ -44,6 +52,8 @@ pub enum TabKind {
     /// The cluster's state and the operations run on it
     /// ([F50](../../../docs/src/features/cluster-operations.md))
     Cluster,
+    /// The latest lines the UI logged, with no query box
+    Log,
 }
 
 /// What a cluster tab holds beside its content
@@ -57,165 +67,72 @@ pub struct ClusterState {
     pub pending: Option<ClusterAction>,
     /// The operation being followed by its record, if one is
     pub following: Option<(Uuid, Follow)>,
+    /// Whether that record is being read, so a slow node is asked for it once at a time
+    pub reading: bool,
     /// The lines the follow-up last rendered, drawn under the model
     pub outcome: Vec<String>,
     /// Whether the poller should keep going; cleared when the tab closes
     pub alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A scan a query tab is showing, a page at a time
+/// A tab's hold on the scan it is showing, a page at a time
 /// ([F146](../../../docs/src/features/shql-scan.md))
 ///
 /// The scan runs on a task of its own, which asks for one page, sends it to the app, and then
 /// waits until the view has asked for another. The tab says it wants one by raising `wanted`,
-/// and stops the scan by clearing `alive`: the task drops its scan, which cancels the pages it
-/// has in flight.
-///
-/// **It keeps its latest [`SCAN_VIEW_ROWS`] rows, and draws each once**
-/// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)).
-/// A page's rows are drawn as they come, at columns as wide as every row so far needs; a page that widens a
-/// column draws the rows kept again, at most the cap, and the earliest rows are let go past it. So a page
-/// costs the view its own rows and a bounded copy, however long the scan is scrolled.
+/// and stops the scan with [`ScanView::stop`], which ends the task wherever it waits: it drops its scan,
+/// which cancels the pages it has in flight. A `SELECT` is held the same way, with no pages. The rows are the tab's [`Grid`]'s, never this's, since the task holds a clone.
 #[derive(Debug, Clone, Default)]
 pub struct ScanView {
     /// Whether the scan's task should keep going; cleared when the tab closes or runs another
     /// query. It is also what tells one scan's pages from the scan before it
     pub alive: Arc<std::sync::atomic::AtomicBool>,
-    /// How many pages the view has asked for
+    /// How many pages the view has asked for after the first
     pub wanted: Arc<std::sync::atomic::AtomicU64>,
-    /// The name of each column: a table's fields, or an aggregate's headings as its statement spelled them
-    pub headers: Vec<String>,
-    /// The rows it keeps, the latest [`SCAN_VIEW_ROWS`] handed out, as they were handed out
-    pub rows: VecDeque<Vec<String>>,
-    /// Each kept row drawn, its line and the separator under it, at `widths`
-    drawn: VecDeque<String>,
-    /// Each column's width, the row number's first: what every row handed out so far needs, only ever grown
-    widths: Vec<usize>,
-    /// The rows handed out before the first it keeps, let go
-    pub dropped: u64,
-    /// How many times it has drawn a row: a page's own rows, and every row kept again when a page widens a column
-    pub formatted: u64,
+    /// How many pages have been shown
+    pub pages: u64,
     /// Whether the scan has ended
     pub done: bool,
+    /// What ends the task, once it is started
+    pub task: Option<AbortHandle>,
+    /// When what is being waited for was asked: an answer, a total or a page. None while nothing is
+    pub since: Option<Instant>,
 }
 
-/// The most rows a scan's view keeps, its earliest let go as later pages come
-/// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)):
-/// about 20,000 lines, a row and the separator under it, as decided with the user (2026-12-03)
-pub const SCAN_VIEW_ROWS: usize = 10_000;
-
 impl ScanView {
-    /// A view of a scan just started, of columns of these names and no rows yet
-    ///
-    /// # Arguments
-    ///
-    /// * `headers` - The name of each column
+    /// A view of a scan just started, none of its pages shown yet
     #[must_use]
-    pub fn started(headers: Vec<String>) -> Self {
+    pub fn started() -> Self {
         ScanView {
             alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            headers,
+            since: Some(Instant::now()),
             ..ScanView::default()
         }
     }
 
-    /// Take a page of the scan's rows under those before it: each drawn once, every row kept drawn again only
-    /// if the page widens a column, and the earliest let go past [`SCAN_VIEW_ROWS`]
+    /// Stop the scan, if one is running, whatever it is waiting for
     ///
-    /// Returns the lines the view lost above the rows it still shows, which a tab moves its scroll back by so
-    /// the rows on its screen stay where they are.
-    ///
-    /// # Arguments
-    ///
-    /// * `page` - The page's rows, a value a column
-    pub fn push_page(&mut self, page: Vec<Vec<String>>) -> usize {
-        // the widths every row so far and this page need, the row number's by the scan's count
-        let total = self.dropped + (self.rows.len() + page.len()) as u64;
-        let headers: Vec<&str> = self.headers.iter().map(String::as_str).collect();
-        let mut widths = if self.widths.is_empty() { table::widths_of(&headers, &[]) } else { self.widths.clone() };
-        widths[0] = widths[0].max(table::digits(total));
-        for row in &page {
-            for (at, value) in row.iter().enumerate() {
-                if let Some(width) = widths.get_mut(at + 1) {
-                    *width = (*width).max(value.len());
-                }
-            }
-        }
-        // a page that widens a column draws every row kept again, at most the cap of them
-        if widths != self.widths {
-            self.widths = widths;
-            let separator = table::separator(&self.widths);
-            let first = self.dropped;
-            self.drawn = self
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(at, row)| table::row_lines(first + at as u64 + 1, row, &self.widths, &separator))
-                .collect();
-            self.formatted += self.rows.len() as u64;
-        }
-        // each of its own rows drawn once, numbered from the scan's first
-        let separator = table::separator(&self.widths);
-        let mut number = self.dropped + self.rows.len() as u64;
-        for row in page {
-            number += 1;
-            self.drawn.push_back(table::row_lines(number, &row, &self.widths, &separator));
-            self.formatted += 1;
-            self.rows.push_back(row);
-        }
-        // the earliest let go past the cap, two lines each above the rows still shown
-        let noted = self.dropped > 0;
-        let mut lost = 0;
-        while self.rows.len() > SCAN_VIEW_ROWS {
-            self.rows.pop_front();
-            self.drawn.pop_front();
-            self.dropped += 1;
-            lost += 2;
-        }
-        // less the line saying so, which is above them the first time any are let go
-        if !noted && self.dropped > 0 {
-            lost -= 1;
-        }
-        lost
-    }
-
-    /// What a tab showing the scan draws: its head, a line saying how many earlier rows it let go, the rows it
-    /// keeps, and how many it has handed out and whether more would come
-    ///
-    /// Nothing is drawn here but its head and its last line; the rows were drawn as they came.
-    pub fn content(&self) -> String {
-        // the head at the widths its rows were drawn at, or at its headers' alone before any came
-        let headers: Vec<&str> = self.headers.iter().map(String::as_str).collect();
-        let widths = if self.widths.is_empty() { table::widths_of(&headers, &[]) } else { self.widths.clone() };
-        let separator = table::separator(&widths);
-        let drawn: usize = self.drawn.iter().map(String::len).sum();
-        let mut content = String::with_capacity(drawn + 4 * separator.len() + 128);
-        content.push_str(&table::head(&headers, &widths, &separator));
-        // the rows let go, said above those kept
-        if self.dropped > 0 {
-            content.push_str(&format!("-- the first {} rows are no longer kept --\n", self.dropped));
-        }
-        for row in &self.drawn {
-            content.push_str(row);
-        }
-        // and every row it handed out, kept or not
-        let total = self.dropped + self.rows.len() as u64;
-        if self.done {
-            content.push_str(&format!("-- {total} rows, the scan has ended --"));
-        } else {
-            content.push_str(&format!("-- {total} rows so far, scroll down for the next page --"));
-        }
-        content
-    }
-
-    /// Stop the scan, if one is running
-    pub fn stop(&self) {
+    /// Its task is dropped where it waits, and with it the scan or the query it holds, which has its node
+    /// stop too ([F75](../../../docs/src/features/client-cancel.md)).
+    pub fn stop(&mut self) {
+        // whatever it already sent is dropped by this
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.since = None;
+        // a task that has ended is left as it is
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 
-    /// Ask the scan for another page
-    pub fn more(&self) {
-        self.wanted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// Ask the scan for the page after those shown, once however often it is asked for
+    pub fn more(&mut self) {
+        // a scan that is over has no page to ask for
+        if self.running()
+            && self.wanted.fetch_max(self.pages, std::sync::atomic::Ordering::SeqCst) < self.pages
+        {
+            // this is what asked for it, so it is waited for from now
+            self.since = Some(Instant::now());
+        }
     }
 
     /// Whether a scan is running and has more to hand out
@@ -493,11 +410,21 @@ pub struct Tab<S: QuerySupport> {
     pub kind: TabKind,
     /// The cluster this tab shows, on a cluster tab
     pub cluster: ClusterState,
+    /// The view of the log, on a log tab
+    pub log: Option<LogView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
     /// The display label for this tab
     pub label: String,
-    /// The content to display (query results or messages)
+    /// The rows to display, which are drawn in place of `content` while there are any
+    pub grid: Option<Grid>,
+    /// The grid of a scan that has yet to answer, shown once its first page comes
+    opening: Option<Grid>,
+    /// Whether what this tab runs has yet to answer, `content` saying what that is
+    waiting: bool,
+    /// What this tab was running when it was cancelled and how long it had, until it runs something else
+    cancelled: Option<String>,
+    /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
     pub error: Option<QueryError>,
@@ -520,8 +447,186 @@ pub struct Tab<S: QuerySupport> {
 }
 
 impl<S: QuerySupport> Tab<S> {
+    /// Show an answer's rows whole, in place of whatever this tab showed
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table the rows are of
+    /// * `headers` - The name of each column
+    /// * `rows` - The rows, a value a column
+    pub fn show_rows(&mut self, table: &str, headers: &[&str], rows: Vec<Vec<String>>) {
+        // the table's fields say which columns are a row's key
+        let mut grid = Grid::of_table(headers, S::table_fields(table));
+        grid.push(rows);
+        self.grid = Some(grid);
+        // no scan's page may be added to these
+        self.opening = None;
+        self.waiting = false;
+        self.cancelled = None;
+        self.scan = ScanView::default();
+        self.error = None;
+    }
+
+    /// Show text in place of whatever this tab showed
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text
+    pub fn show_text(&mut self, text: String) {
+        self.grid = None;
+        self.opening = None;
+        self.waiting = false;
+        self.cancelled = None;
+        self.scan = ScanView::default();
+        self.content = text;
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.error = None;
+    }
+
+    /// Start showing a scan of a table, or its aggregate's total
+    /// ([F146](../../../docs/src/features/shql-scan.md), [F156](../../../docs/src/features/shard-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The scan, as SHQL bound it
+    pub fn open_scan(&mut self, scan: &shoal::shared::queries::ShqlScan) {
+        // an aggregate's columns are its statement's, a scan's of rows its table's fields
+        let grid = match &scan.aggregate {
+            Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
+            None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name)),
+        };
+        self.open(grid, format!("scanning {}...", scan.table_name));
+    }
+
+    /// Start showing a listing of a bucket ([F160](../../../docs/src/features/shql-list.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The listing, as SHQL bound it
+    pub fn open_list(&mut self, list: &shoal::shared::queries::ShqlList) {
+        self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name));
+    }
+
+    /// Start showing an ordered scan's entries or rows
+    /// ([F169](../../../docs/src/features/shql-ordered-scan.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `ordered` - The scan, as SHQL bound it
+    pub fn open_ordered(&mut self, ordered: &shoal::shared::queries::ShqlOrdered) {
+        let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name));
+        self.open(grid, format!("reading {} in order...", ordered.table_name));
+    }
+
+    /// Start showing a scan, the rows before it left up until its first page
+    ///
+    /// # Arguments
+    ///
+    /// * `grid` - The grid its pages go in
+    /// * `waiting` - What to say until the first comes
+    fn open(&mut self, grid: Grid, waiting: String) {
+        self.wait(waiting);
+        self.opening = Some(grid.capped());
+    }
+
+    /// Start waiting for an answer, the rows before it left up until it comes
+    ///
+    /// # Arguments
+    ///
+    /// * `waiting` - What to say until then
+    fn wait(&mut self, waiting: String) {
+        // a view of its own, so what is left of whatever ran before it is told apart and dropped
+        self.halt();
+        self.scan = ScanView::started();
+        self.waiting = true;
+        self.cancelled = None;
+        self.content = waiting;
+        self.error = None;
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+    }
+
+    /// Stop whatever this tab is running, nothing it has yet to answer waited for any more
+    fn halt(&mut self) {
+        self.scan.stop();
+        self.opening = None;
+        // what was being waited for is no answer to leave up
+        if std::mem::take(&mut self.waiting) {
+            self.content.clear();
+        }
+    }
+
+    /// Stop what this tab is running because it was asked to, saying so and leaving up the rows there are
+    ///
+    /// Nothing is done to a tab that runs nothing. A cluster tab's operation is a write and is not stopped.
+    pub fn cancel(&mut self) {
+        if !self.waiting && !self.scan.running() {
+            return;
+        }
+        // how long it was waited for, which a scan waiting for its reader was not
+        let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
+        let what = match self.waiting {
+            true => self.content.trim_end_matches('.').to_owned(),
+            false => "the scan".to_owned(),
+        };
+        self.halt();
+        let said = format!("{what} was cancelled{after}");
+        // a tab with no rows says it where they would be
+        if self.grid.is_none() {
+            self.content.clone_from(&said);
+        }
+        self.cancelled = Some(said);
+    }
+
+    /// How long this tab has waited for the answer, the total or the page it is running for, if it is
+    ///
+    /// A scan whose reader has yet to ask for its next page is waited for by nobody.
+    #[must_use]
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.scan.since.map(|since| since.elapsed())
+    }
+
+    /// The title of the results: what is being waited for and how long it has been, or what became of it
+    #[must_use]
+    pub fn title(&self) -> String {
+        // rows are an earlier query's until a page of this one's is shown
+        let earlier = self.scan.pages == 0 && self.grid.is_some();
+        match (&self.cancelled, self.elapsed()) {
+            // an error is about the query in the box, which the rows do not answer
+            _ if self.error.is_some() => "Results (stale)".to_owned(),
+            (Some(cancelled), _) if earlier => format!("Results (stale: {cancelled})"),
+            (Some(cancelled), _) => format!("Results ({cancelled})"),
+            (None, Some(ran)) => {
+                let what = self.waiting().unwrap_or("reading the next page...");
+                format!("Results ({what} {} {})", running::spinner(ran), running::time(ran))
+            }
+            (None, None) => "Results".to_owned(),
+        }
+    }
+
+    /// Show why this tab's query, or its scan, came to nothing, under the rows there are
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What to say
+    pub fn show_failure(&mut self, error: &str) {
+        self.halt();
+        self.error = Some(QueryError::plain(format!("Error: {error}")));
+    }
+
+    /// Whether a flag is that of what this tab is running, rather than of what it ran before or stopped
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The flag an answer came with
+    #[must_use]
+    pub fn runs(&self, alive: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        Arc::ptr_eq(alive, &self.scan.alive) && alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Show a page of this tab's scan under the pages before it, the rows on its screen kept where they are as
-    /// its view lets its earliest go, or the refusal that ended the scan under the rows it handed out
+    /// its grid lets its earliest go, or the refusal that ended the scan under the rows it handed out
     /// ([O177](../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
     ///
     /// # Arguments
@@ -530,18 +635,45 @@ impl<S: QuerySupport> Tab<S> {
     /// * `done` - Whether the scan has ended
     pub fn show_scan_page(&mut self, rows: Result<Vec<Vec<String>>, String>, done: bool) {
         self.scan.done = done;
+        // the page waited for is in
+        self.scan.since = None;
         match rows {
             Ok(rows) => {
-                // the lines let go were above those on the screen, so the screen moves back by them
-                let lost = self.scan.push_page(rows);
-                self.scroll_y = self.scroll_y.saturating_sub(lost);
+                // the first page puts its scan's grid in place of whatever was shown before
+                if let Some(opened) = self.opening.take() {
+                    self.grid = Some(opened);
+                }
+                self.waiting = false;
+                if let Some(grid) = &mut self.grid {
+                    grid.push(rows);
+                }
+                self.scan.pages += 1;
                 self.error = None;
             }
             // the rows handed out so far stay, under the refusal that ended the scan
-            Err(error) => self.error = Some(QueryError::plain(format!("Error: {error}"))),
+            Err(error) => self.show_failure(&error),
         }
-        // its head and last line drawn again, around the rows drawn as they came
-        self.content = self.scan.content();
+    }
+
+    /// Whether more rows will come under those in the grid
+    #[must_use]
+    pub fn paging(&self) -> Paging {
+        // the grid is still the answer before while a scan is opening
+        if self.scan.pages == 0 {
+            Paging::Whole
+        } else if self.scan.done {
+            Paging::Ended
+        } else if self.scan.running() {
+            Paging::Running
+        } else {
+            Paging::Stopped
+        }
+    }
+
+    /// What this tab is waiting for the answer or the first page of, if it is
+    #[must_use]
+    pub fn waiting(&self) -> Option<&str> {
+        self.waiting.then_some(self.content.as_str())
     }
 }
 
@@ -574,8 +706,13 @@ where
             id: Uuid::new_v4(),
             kind: TabKind::Query,
             cluster: ClusterState::default(),
+            log: None,
             scan: ScanView::default(),
             label: label.into(),
+            grid: None,
+            opening: None,
+            waiting: false,
+            cancelled: None,
             content: String::new(),
             error: None,
             query: String::new(),
@@ -683,37 +820,64 @@ where
         self.completion.refresh(completions, forced);
     }
 
-    /// Handle a key aimed at the completion menu
-    ///
-    /// These are the keys helix binds its own completion menu to. Enter is only taken when the
-    /// menu is open, which leaves it free to submit the query the rest of the time.
+    /// Type a character into the query, which always gives the menu another chance to open
     ///
     /// # Arguments
     ///
-    /// * `key` - The key that was pressed
+    /// * `c` - The character typed
+    pub fn type_char(&mut self, c: char) {
+        self.insert_char(c);
+        self.completion.undismiss();
+        self.refresh_completions(false);
+    }
+
+    /// Do what an action does to the query or its completion menu, returning whether it does anything
+    /// to them
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// Whether the menu consumed this key
-    pub fn handle_completion_key(&mut self, key: KeyEvent) -> bool {
-        // whether this key was pressed with control held down
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            // ask for completions even when there is no word to trigger on
-            KeyCode::Char(' ') if control => self.refresh_completions(true),
-            // move down the menu
-            KeyCode::Tab | KeyCode::Down => self.completion.move_down(),
-            KeyCode::Char('n') if control => self.completion.move_down(),
-            // move up the menu
-            KeyCode::BackTab | KeyCode::Up => self.completion.move_up(),
-            KeyCode::Char('p') if control => self.completion.move_up(),
-            // close the menu
-            KeyCode::Char('c') if control => self.completion.close(),
-            // accept whatever is selected, but only while the menu is open
-            KeyCode::Enter if self.completion.is_open() => self.accept_completion(),
-            // this key isn't ours
+    /// * `action` - The action to do
+    pub fn edit(&mut self, action: Action) -> bool {
+        match action {
+            // the menu's own actions leave what it offers alone
+            Action::ShowCompletions => {
+                // ask for completions even when there is no word to trigger on
+                self.refresh_completions(true);
+                return true;
+            }
+            Action::NextCompletion => {
+                self.completion.move_down();
+                return true;
+            }
+            Action::PreviousCompletion => {
+                self.completion.move_up();
+                return true;
+            }
+            Action::AcceptCompletion => {
+                self.accept_completion();
+                return true;
+            }
+            Action::CloseCompletions => {
+                self.completion.close();
+                return true;
+            }
+            // delete character before cursor
+            Action::DeleteBefore => self.delete_char_before(),
+            // delete character at cursor
+            Action::DeleteAt => self.delete_char_at(),
+            // move cursor left
+            Action::CursorLeft => self.move_cursor_left(),
+            // move cursor right
+            Action::CursorRight => self.move_cursor_right(),
+            // move cursor to start
+            Action::CursorStart => self.query_cursor = 0,
+            // move cursor to end
+            Action::CursorEnd => self.query_cursor = self.query.len(),
+            // this action is not of the query
             _ => return false,
         }
+        // the cursor or the word at it has changed, and what could be typed there with it
+        self.refresh_completions(false);
         true
     }
 
@@ -737,11 +901,18 @@ where
         self.refresh_completions(false);
     }
 
-    /// Try to submit the current query
-    pub async fn submit_query(
+    /// Try to submit the current query, which runs on a task of its own and posts what comes of it
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where the answer goes
+    /// * `access` - Whether the session may write
+    pub fn submit_query(
         &mut self,
         shoal: &Arc<Shoal<S>>,
-        app_tx: &mut AsyncSender<AppEvent<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
     ) where
         S: 'static,
         S::QueryKinds: Send,
@@ -753,11 +924,11 @@ where
         }
         // a cluster tab's line is an operation, previewed once and sent on the second Enter
         if self.kind == TabKind::Cluster {
-            self.submit_action(shoal, app_tx);
+            self.submit_action(shoal, app_tx, access);
             return;
         }
-        // whatever this tab was scanning, it is scanning no longer
-        self.scan.stop();
+        // whatever this tab was running, it is running no longer
+        self.halt();
         // the level a statement names before itself, `AT CRITICAL ..`, over the tab's own (F173)
         let (named, statement) = match parser::latency_prefix(&self.query) {
             Ok((named, statement)) => (named, statement.to_owned()),
@@ -779,55 +950,38 @@ where
                     return;
                 }
             };
-            // a view of its own, so a page of the scan before it is told apart and dropped
-            self.scan = ScanView::started(
-                shoal::shared::queries::ShqlList::HEADERS.iter().map(ToString::to_string).collect(),
-            );
-            self.content = format!("listing {}...", list.bucket_name);
-            self.error = None;
-            self.scroll_y = 0;
-            tokio::task::spawn(run_list::<S>(
+            self.open_list(&list);
+            let pages = run_list::<S>(
                 shoal.clone(),
                 self.id,
                 list,
                 self.scan.clone(),
                 app_tx.clone(),
                 latency,
-            ));
+            );
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169);
-        // its text keeps its level, which the client's own parse splits off
+        // its task binds the whole text again, whose level the client's own parse splits off
         if parser::is_ordered_scan(&statement) {
-            let (ordered, headers) = match shoal.ordered_text(&self.query) {
+            let ordered = match S::parse_ordered(&statement) {
                 Ok(ordered) => ordered,
-                Err(shoal::Errors::ShqlParse(e)) => {
-                    self.error = Some(QueryError::parse(&e));
-                    return;
-                }
                 Err(e) => {
-                    self.error = Some(QueryError::parse(&shoal::client::ShqlParseError::new(
-                        format!("{e:?}"),
-                        0,
-                        self.query.len(),
-                        &self.query,
-                    )));
+                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
                     return;
                 }
             };
-            drop(ordered);
-            self.scan = ScanView::started(headers.iter().map(ToString::to_string).collect());
-            self.content = "reading in order...".to_owned();
-            self.error = None;
-            self.scroll_y = 0;
-            tokio::task::spawn(run_ordered::<S>(
+            self.open_ordered(&ordered);
+            let pages = run_ordered::<S>(
                 shoal.clone(),
                 self.id,
                 self.query.clone(),
                 self.scan.clone(),
                 app_tx.clone(),
                 latency,
-            ));
+            );
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // a SCAN is a statement of its own, shown a page at a time
@@ -839,23 +993,16 @@ where
                     return;
                 }
             };
-            // a view of its own, so a page of the scan before it is told apart and dropped
-            // an aggregate's columns are its statement's, a scan's of rows its table's fields (F156)
-            self.scan = ScanView::started(match &scan.aggregate {
-                Some(aggregate) => aggregate.headings.clone(),
-                None => scan.headers.iter().map(ToString::to_string).collect(),
-            });
-            self.content = format!("scanning {}...", scan.table_name);
-            self.error = None;
-            self.scroll_y = 0;
-            tokio::task::spawn(run_scan::<S>(
+            self.open_scan(&scan);
+            let pages = run_scan::<S>(
                 shoal.clone(),
                 self.id,
                 scan,
                 self.scan.clone(),
                 app_tx.clone(),
                 latency,
-            ));
+            );
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // try to parse our query
@@ -868,20 +1015,74 @@ where
                 return;
             }
         };
-        // Get the table name from the query
-        let table_name = S::query_table_name(&query);
-        // Get the current tab ID
-        let tab = self.id;
-        // clone our shoal client
-        let shoal = shoal.clone();
-        // clone our event sender channel
-        let app_tx = app_tx.clone();
-        // start a task to execute this query
-        tokio::task::spawn(async move {
-            query_bar::run::<S>(shoal, tab, table_name, query, app_tx, latency).await
-        })
-        .await
-        .unwrap();
+        // run it off the loop, which draws and takes keys meanwhile
+        let table = S::query_table_name(&query).to_string();
+        self.start_query(table, query_bar::run::<S>(shoal.clone(), query, latency), app_tx);
+    }
+
+    /// Run a query on a task of its own, the rows before it left up until it answers
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table the query reads
+    /// * `work` - The query's round trip
+    /// * `app_tx` - Where what comes of it goes
+    pub fn start_query<W>(&mut self, table: String, work: W, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        W: Future<Output = QueryResult<S>> + Send + 'static,
+    {
+        self.wait(format!("reading {table}..."));
+        // what posts the query's answer, whether it is one or a panic
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |result| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx
+                .send(AppEvent::QueryResult {
+                    tab_id,
+                    alive,
+                    table,
+                    result,
+                })
+                .await;
+        };
+        let answered = post.clone();
+        let task = tasks::spawn(
+            async move { answered(work.await).await },
+            move |said| post(QueryResult::Panicked(said)),
+        );
+        self.scan.task = Some(task);
+    }
+
+    /// What ends this tab's scan if the task reading its pages panics
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where the scan's end goes
+    fn lost_pages(
+        &self,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) -> impl FnOnce(String) -> futures::future::BoxFuture<'static, ()> + Send + 'static
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        move |said| {
+            Box::pin(async move {
+                let _ = app_tx
+                    .send(AppEvent::ScanPage {
+                        tab_id,
+                        alive,
+                        rows: Err(said),
+                        done: true,
+                    })
+                    .await;
+            })
+        }
     }
 }
 
@@ -927,7 +1128,12 @@ where
         let shoal = shoal.clone();
         let app_tx = app_tx.clone();
         let id = tab.id;
-        tokio::task::spawn(async move {
+        // a poller that panicked polls no more, which the tab says over the last frames it drew
+        let lost = app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::ClusterFrame { tab_id: id, model: Err(said) }).await;
+        };
+        let polling = async move {
             // the leader's client, once a poll has found it, for the figures only it holds
             let mut leader = None;
             while alive.load(std::sync::atomic::Ordering::SeqCst) {
@@ -948,7 +1154,8 @@ where
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-        });
+        };
+        tasks::spawn(polling, panicked);
         tab
     }
 
@@ -983,7 +1190,8 @@ where
     ///
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the outcome goes
-    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &mut AsyncSender<AppEvent<S>>)
+    /// * `access` - Whether the session may write
+    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -1005,14 +1213,26 @@ where
                 return;
             }
         };
-        // the first Enter on a mutation previews it; the second, on the same line, sends it
-        if action.is_mutation() && self.cluster.pending.as_ref() != Some(&action) {
-            self.cluster.pending = Some(action);
-            self.cluster.outcome.clear();
-            self.redraw_cluster();
-            return;
-        }
-        self.cluster.pending = None;
+        // the first Enter on a mutation previews it, and the second, on the same line, sends it; a read
+        // changes nothing, so it is sent at once and in any session
+        let action = if action.is_mutation() {
+            match guard::enter(access, WriteKind::Operation, &mut self.cluster.pending, action) {
+                Ok(Step::Send(action)) => action,
+                Ok(Step::Previewed) => {
+                    self.cluster.outcome.clear();
+                    self.redraw_cluster();
+                    return;
+                }
+                // the line is left as it was typed, under what refused it
+                Err(refused) => {
+                    self.error = Some(QueryError::plain(refused.to_string()));
+                    return;
+                }
+            }
+        } else {
+            self.cluster.pending = None;
+            action
+        };
         self.query.clear();
         self.query_cursor = 0;
         // a node that cannot decode a kind closes the connection, so a kind the model says the
@@ -1051,7 +1271,18 @@ where
         let is_status = matches!(action, ClusterAction::Status { .. });
         // a retry is followed by the record of the restore it retries
         let followed = action.followed(op);
-        tokio::task::spawn(async move {
+        // an operation whose task panicked may still have been sent, so its panic is all there is to say
+        let lost = app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost
+                .send(AppEvent::AdminOutcome {
+                    tab_id: id,
+                    outcome: Err(said),
+                    follow: None,
+                })
+                .await;
+        };
+        let sending = async move {
             let outcome = send_admin::<S>(&shoal, op, version, kind, follow, is_status).await;
             let follow_up = match &outcome {
                 Ok(_) if follow != Follow::None && !is_status => Some((followed, follow)),
@@ -1064,7 +1295,8 @@ where
                     follow: follow_up,
                 })
                 .await;
-        });
+        };
+        tasks::spawn(sending, panicked);
     }
 }
 
@@ -1251,8 +1483,11 @@ impl TabSelector {
         let mut x = area.x + 1;
         // build each tab span
         for (index, tab) in tabs.tabs.iter().enumerate() {
-            // add padding around the label
-            let label = format!(" {} ", tab.label);
+            // add padding around the label, and a spinner while the tab is running something
+            let label = match tab.elapsed() {
+                Some(ran) => format!(" {} {} ", running::spinner(ran), tab.label),
+                None => format!(" {} ", tab.label),
+            };
             let label_len = label.width() as u16;
             // track this tab's position
             self.tab_positions.push((x, x + label_len, index));
@@ -1404,10 +1639,28 @@ where
         self.active = self.tabs.len() - 1;
     }
 
+    /// Go to the log tab, opening it if there is none
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The lines it shows
+    pub fn show_log(&mut self, lines: &LogLines) {
+        // one is enough, since each would show the same lines
+        if let Some(open) = self.tabs.iter().position(|tab| tab.kind == TabKind::Log) {
+            self.active = open;
+            return;
+        }
+        let mut tab = Tab::new("Log");
+        tab.kind = TabKind::Log;
+        tab.log = Some(LogView::new(lines.clone()));
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // a cluster tab's poller stops with it, and so does a scan a query tab is showing
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.cluster
                 .alive
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1420,16 +1673,9 @@ where
             // we have no more tabs so flag that we should exit
             return true;
         }
-        // get the largest valid tab index
-        let largest = self.tabs.len() - 1;
-        // find the available tab to make active
-        if self.active < largest {
-            // set the tab after us as the new active tab
-            self.active += 1
-        } else {
-            // set the tab before us as the new active tab
-            self.active -= 1
-        }
+        // the tab after the closed one is at its index now, or the one before it if it was the last
+        // (item 556)
+        self.active = self.active.min(self.tabs.len() - 1);
         // we still have tabs so no need to exit
         false
     }
@@ -1437,7 +1683,7 @@ where
     /// Move to the next tab in the tab order
     ///
     /// Wraps around from the last tab to the first.
-    fn next(&mut self) {
+    pub fn next(&mut self) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1447,7 +1693,7 @@ where
     /// Move to the previous tab in the tab order
     ///
     /// Wraps around from the first tab to the last.
-    fn prev(&mut self) {
+    pub fn prev(&mut self) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1456,78 +1702,6 @@ where
         } else {
             self.active - 1
         };
-    }
-
-    /// Handle key input when the query box is focused
-    ///
-    /// The completion menu takes the keys helix binds it to — tab, the arrows, and control n
-    /// and p move through it, and enter accepts whatever is selected. Enter only submits the
-    /// query when the menu is closed.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key that was pressed
-    /// * `shoal` - A client to shoal to submit queries with
-    /// * `app_tx` - The channel to send query results back over
-    pub async fn handle_query_input(
-        &mut self,
-        key: KeyEvent,
-        shoal: &Arc<Shoal<S>>,
-        app_tx: &mut AsyncSender<AppEvent<S>>,
-    ) where
-        S: 'static,
-        S::QueryKinds: Send,
-        S::ResponseKinds: Send,
-    {
-        // get the currently active tab
-        let Some(active_tab) = self.get_active_mut() else {
-            return;
-        };
-        // let the completion menu take the keys it is bound to first
-        if active_tab.handle_completion_key(key) {
-            return;
-        }
-        match key.code {
-            // type characters, which always gives the menu another chance to open
-            KeyCode::Char(c) => {
-                active_tab.insert_char(c);
-                active_tab.completion.undismiss();
-                active_tab.refresh_completions(false);
-            }
-            // delete character before cursor
-            KeyCode::Backspace => {
-                active_tab.delete_char_before();
-                active_tab.refresh_completions(false);
-            }
-            // delete character at cursor
-            KeyCode::Delete => {
-                active_tab.delete_char_at();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor left
-            KeyCode::Left => {
-                active_tab.move_cursor_left();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor right
-            KeyCode::Right => {
-                active_tab.move_cursor_right();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor to start
-            KeyCode::Home => {
-                active_tab.query_cursor = 0;
-                active_tab.refresh_completions(false);
-            }
-            // move cursor to end
-            KeyCode::End => {
-                active_tab.query_cursor = active_tab.query.len();
-                active_tab.refresh_completions(false);
-            }
-            // submit this query, since an open menu would have taken this key already
-            KeyCode::Enter => active_tab.submit_query(shoal, app_tx).await,
-            _ => {}
-        }
     }
 
     /// Rebuild the completions on offer for the active tab's query
@@ -1541,30 +1715,99 @@ where
         }
     }
 
-    /// Scroll the active tab's content, clamped to content bounds
+    /// Do what an action does to the active tab, returning whether it does anything to it
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action to do
+    pub fn act(&mut self, action: Action) -> bool {
+        match action {
+            // move over the cells of an answer's rows
+            Action::MoveDown => self.move_cursor(1, 0),
+            Action::MoveUp => self.move_cursor(-1, 0),
+            Action::MoveLeft => self.move_cursor(0, -1),
+            Action::MoveRight => self.move_cursor(0, 1),
+            // scroll whatever is shown
+            Action::ScrollDown => self.scroll(1, 0),
+            Action::ScrollUp => self.scroll(-1, 0),
+            Action::ScrollLeft => self.scroll(0, -1),
+            Action::ScrollRight => self.scroll(0, 1),
+            // empty the query box
+            Action::ClearQuery => self.clear_query(),
+            // forget the operation a cluster tab is previewing
+            Action::ForgetPreview => {
+                if let Some(tab) = self.get_active_mut()
+                    && tab.cluster.pending.take().is_some()
+                {
+                    tab.redraw_cluster();
+                }
+            }
+            // anything else is of the query, or of the selection if the tab has cells to select
+            _ => {
+                return self.get_active_mut().is_some_and(|tab| {
+                    tab.edit(action) || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                });
+            }
+        }
+        true
+    }
+
+    /// Move the cursor over the active tab's grid
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - The rows to move down by, or up if negative
+    /// * `right` - The columns to move right by, or left if negative
+    fn move_cursor(&mut self, down: i64, right: isize) {
+        // text has no cells to move over
+        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &mut tab.scan))) else {
+            return;
+        };
+        // a scan's next page is asked for as the cursor is moved past the last row there is
+        if grid.move_cursor(down, right) {
+            scan.more();
+        }
+    }
+
+    /// Scroll what the active tab shows, held to its bounds
+    ///
+    /// # Arguments
+    ///
+    /// * `dy` - The lines or rows to scroll down by, or up if negative
+    /// * `dx` - The columns of the screen to scroll text right by, a grid moving one of its own columns
     pub fn scroll(&mut self, dy: i16, dx: i16) {
         let vh = self.viewport_height;
         let vw = self.viewport_width;
-        if let Some(tab) = self.get_active_mut() {
-            if tab.content.is_empty() {
-                return;
-            }
-            // compute content dimensions, its lines however many: a count cut to 16 bits wrapped past
-            // 65,535 and sent the view back up (item 480)
-            let line_count = tab.content.lines().count();
-            let max_line_width = tab.content.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
-            // max scroll is content size minus viewport, floored at 0; a line wider than 16 bits counts as as
-            // wide as they go
-            let max_y = line_count.saturating_sub(usize::from(vh));
-            let max_x = u16::try_from(max_line_width).unwrap_or(u16::MAX).saturating_sub(vw);
-            // apply delta and clamp
-            tab.scroll_y = tab.scroll_y.saturating_add_signed(isize::from(dy)).min(max_y);
+        let Some(tab) = self.get_active_mut() else {
+            return;
+        };
+        // a log's window moves over its lines, and right as far as the widest of those it shows
+        if let Some(log) = &mut tab.log {
+            log.scroll(dy, vh);
+            let max_x = log.width(vh).saturating_sub(vw);
             tab.scroll_x = tab.scroll_x.saturating_add_signed(dx).min(max_x);
-            // a scan's next page is asked for as the view reaches the end of what it has
-            if dy > 0 && tab.scroll_y >= max_y && tab.scan.running() {
+            return;
+        }
+        // a grid moves its window over its rows
+        if let Some(grid) = &mut tab.grid {
+            let at_end = grid.scroll(i64::from(dy), isize::from(dx.signum()));
+            // a scan's next page is asked for as the window reaches the end of what there is
+            if dy > 0 && at_end {
                 tab.scan.more();
             }
+            return;
         }
+        // count the text's lines however many: a count cut to 16 bits wrapped past 65,535 and sent the
+        // view back up (item 480)
+        let line_count = tab.content.lines().count();
+        let max_line_width = tab.content.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
+        // max scroll is content size minus viewport, floored at 0; a line wider than 16 bits counts as as
+        // wide as they go
+        let max_y = line_count.saturating_sub(usize::from(vh));
+        let max_x = u16::try_from(max_line_width).unwrap_or(u16::MAX).saturating_sub(vw);
+        // apply delta and clamp
+        tab.scroll_y = tab.scroll_y.saturating_add_signed(isize::from(dy)).min(max_y);
+        tab.scroll_x = tab.scroll_x.saturating_add_signed(dx).min(max_x);
     }
 
     /// Move the active tab's latency level on: each kind's default, then critical, standard and bulk (F173)

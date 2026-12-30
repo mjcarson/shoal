@@ -505,8 +505,8 @@ every node at once.
 The section is only as live as the binary reading it: `trace::setup` installs a **global**
 subscriber and the application has to call it. The bundled example does, and so does
 `shoal-workload` since [F34](../features/benchmark-tracing.md), which is what makes this section
-configure a benchmark capture. `shoalctl` and the tests still install nothing, so this section is
-inert for them ([item 69](../appendix/known-issues.md)).
+configure a benchmark capture. The tests still install nothing, so this section is
+inert for them. It is for `shoalctl` too, whose [log](../operations/shoalctl.md#the-log) has a level of its own ([item 69](../appendix/known-issues.md)).
 
 `RUST_LOG` overrides `level` **entirely**, per target, and is what makes an export problem
 diagnosable — the OTLP exporter reports every step of a POST at `DEBUG` on its own targets:

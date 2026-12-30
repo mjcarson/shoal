@@ -3972,7 +3972,7 @@ mod tests {
     use crate::server::tables::persistent::sorted::{replay_update, SortedConditionalIntent, SortedIntents};
     use crate::server::tables::persistent::unsorted::{UnsortedConditionalIntent, UnsortedIntents};
     use crate::server::tables::persistent::RowSink;
-    use crate::shared::queries::parser::{FieldRole, TypeValidator};
+    use crate::shared::queries::parser::{ColumnInfo, FieldRole, TypeValidator};
     use crate::shared::queries::{
         ConditionRefusal, SortRange, SortSelect, SortedConditional, SortedExists, SortedGet,
         SortedUpdate, SortedWrite, UnsortedConditional, UnsortedWrite, WriteCondition,
@@ -4140,6 +4140,11 @@ mod tests {
 
         fn field_names() -> Vec<&'static str> {
             vec!["partition_key", "sort_key", "data"]
+        }
+
+        /// No test here asks what this row's columns are
+        fn columns() -> Vec<ColumnInfo> {
+            Vec::new()
         }
     }
 

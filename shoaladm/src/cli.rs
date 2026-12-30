@@ -639,6 +639,11 @@ fn config_command(command: ConfigCommand) -> color_eyre::Result<()> {
                     .map_or("none".to_string(), |inventory| inventory.display().to_string())
             );
             println!("bin_dir: {}", config.bin_dir()?.display());
+            // the UI's settings are its own to judge, so only that there are some is said
+            println!(
+                "shoalctl: {}",
+                if config.shoalctl.is_some() { "set, and read by shoalctl" } else { "none" }
+            );
             Ok(())
         }
         ConfigCommand::DefaultInventory { path: inventory } => {
@@ -646,9 +651,7 @@ fn config_command(command: ConfigCommand) -> color_eyre::Result<()> {
             let inventory = inventory
                 .canonicalize()
                 .map_err(|error| color_eyre::eyre::eyre!("{}: {error}", inventory.display()))?;
-            let mut config = Config::read(&path)?;
-            config.default_inventory = Some(inventory.clone());
-            config.save(&path)?;
+            Config::set_default_inventory(&path, &inventory)?;
             println!("{}: default_inventory is {}", path.display(), inventory.display());
             Ok(())
         }

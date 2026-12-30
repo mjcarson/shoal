@@ -14,6 +14,11 @@
 //! which is what every program built against [`crate::run`] did before it had a command line.
 //! A deployed cluster is connected to as its admin; an address as nobody.
 //!
+//! The same config's `shoalctl` section holds the UI's own settings ([`crate::settings`]), with those
+//! of the cluster the inventory names laid over them. An address is no cluster the config could name,
+//! so it is opened with the section's own. `--read-only` refuses every write whatever they say, and
+//! nothing here lifts a `read_only` they give ([`crate::guard`]).
+//!
 //! A program with commands of its own takes [`TuiArgs`] as one of them and hands it to [`run`],
 //! as the TMDB dataset loader does with its `tui`
 //! ([F54](../../docs/src/features/tmdb-dataset-deployment.md)).
@@ -27,6 +32,9 @@ use shoaladm::config::{self, Config};
 use shoaladm::deploy::Deployment;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use crate::log;
+use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
 pub const DEFAULT_ADDR: &str = "127.0.0.1:12000";
@@ -52,6 +60,9 @@ pub struct TuiArgs {
     /// A deployed cluster to connect to as its admin; the project's inventory.yml or the config's default if not given
     #[clap(long, short)]
     pub inventory: Option<PathBuf>,
+    /// Refuse every write, whatever the config says
+    #[clap(long)]
+    pub read_only: bool,
 }
 
 /// Run a terminal UI for a schema, reading where to connect from the process arguments
@@ -130,7 +141,7 @@ where
 ///
 /// # Errors
 ///
-/// Whatever the UI failed with.
+/// When the config holds a setting the UI cannot take, or whatever the UI failed with.
 pub async fn run<S>(project: &ProjectArgs, args: TuiArgs) -> color_eyre::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
@@ -152,19 +163,31 @@ where
             >,
         >,
 {
-    // an address connects as nobody; anything else is a deployed cluster, connected to as its
-    // admin, or the default address when nothing names one
-    let shoal: Arc<Shoal<S>> = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
-        (Some(addr), _) => connect::<S>(addr).await?,
-        (None, Some(path)) => {
-            // only its state is needed, not the program it was deployed with
-            let deployment = Deployment::attach(&path)?;
+    // a setting that means nothing is refused before anything is connected to
+    let settings = SettingsFile::load()?;
+    // an address is no cluster; anything else is a deployed one, or the default address when nothing names one
+    let deployment = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
+        // only its state is needed, not the program it was deployed with
+        (None, Some(path)) => Some(Deployment::attach(&path)?),
+        _ => None,
+    };
+    // the flag goes over whatever the cluster was given, and only takes writing away
+    let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
+    let mut settings = settings.for_cluster(cluster);
+    if args.read_only {
+        settings = settings.read_only();
+    }
+    // log before anything is connected to, so why a connection failed is in it
+    let log = log::start(settings.log_level);
+    // a deployed cluster is connected to as its admin, and an address as nobody
+    let shoal = match &deployment {
+        Some(deployment) => {
             let record = deployment.state.record()?;
             deployment.any_member::<S>(&record).await?
         }
-        (None, None) => connect::<S>(DEFAULT_ADDR).await?,
+        None => connect::<S>(args.addr.as_deref().unwrap_or(DEFAULT_ADDR)).await?,
     };
-    crate::run(shoal).await
+    crate::run_with(shoal, settings, &log).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none
@@ -236,5 +259,20 @@ mod tests {
         assert!(parse(&["--addr", "10.0.0.1:12000", "-i", "lab.yml"]).is_err());
         assert!(parse(&["tui"]).is_err());
         assert!(parse(&["cluster", "status"]).is_err());
+    }
+
+    /// A session is read-only only when asked, wherever it connects
+    #[test]
+    fn read_only_is_taken_wherever_it_connects() {
+        assert!(!parse(&[]).unwrap().tui.read_only);
+        for args in [
+            &["--read-only"][..],
+            &["--read-only", "--addr", "10.0.0.1:12000"],
+            &["-i", "lab.yml", "--read-only"],
+        ] {
+            assert!(parse(args).unwrap().tui.read_only, "{args:?}");
+        }
+        // it takes no value, so it cannot be used to lift a config's setting
+        assert!(parse(&["--read-only=false"]).is_err());
     }
 }
