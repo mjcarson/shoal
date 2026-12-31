@@ -200,8 +200,9 @@ number~~ Q67 on 2026-12-27, in M40's review (filed as Q64 and renumbered on 2026
 next are R42, P45, ~~Q62, X37~~ ~~Q63~~ ~~Q64~~ ~~Q65~~ ~~Q66~~ ~~Q67~~ Q68, ~~X38~~ ~~X39~~ ~~X42~~ ~~X44~~ ~~X45~~ ~~X46~~ X47 and ~~M40~~ ~~M41~~ M42. `F`, `O` and item numbers
 are the book's own, and ShoalCtlImprovements' F172 to F181, O242 to O245 and items 496 to 502 and 507 to 515 became
 F188 to F197, O260, O256 to O258 and items 555 to 570 as it was put onto ScanSupport, as FileSystemSupport, on
-2026-12-30; the next ~~are F198, O261 and item 571~~ are F199, O262 and item 576, since F198 (2026-12-30), items 571 to 575
-(2026-12-30) and O261 (X24's finding, 2026-12-31) were taken in the filesystem plan. When a plan's work ships, `F` pages say
+2026-12-30; the next ~~are F198, O261 and item 571~~ ~~are F199, O262 and item 576~~ are F199, O262 and item 577, since F198
+(2026-12-30), items 571 to 575 (2026-12-30), O261 (X24's finding, 2026-12-31) and item 576 (X25's, 2026-12-31) were taken
+in the filesystem plan. When a plan's work ships, `F` pages say
 what was built and what it cost, and the `W` pages stay the design record, as the object storage part's
 `S` pages did.
 

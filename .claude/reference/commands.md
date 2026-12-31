@@ -1245,6 +1245,18 @@ target/lab/x25/znver1/release/x24-writer --holder g=127.0.0.1:13510 --geometry 4
     --blocks 1 --stripes 2048 --depth 32 --warmup 5 --window 20 --out read.json
 sync && echo 3 | sudo tee /proc/sys/vm/drop_caches
 target/lab/x25/znver1/release/x25-list --dir /optane/x25/4m64k/chunks --geometry 4m64k --depth 32 --cpu 17 --out list.json
+# the lab run (X25, 2026-12-31): shoal-spike-lane/results/x25-lab.sh, predictions first in
+# x25-predictions.md. Two legs side by side: evo (titan's 970 EVO, /xfs/x25, holders at cpu 1, the writer
+# on 2-7) and optane (europa's Optane, /optane/x25, holders at cpu 17, the writer on 13,14,29,30), three
+# holders a host on 127.0.0.1:13510-13512, one a geometry, under mutual kTLS (examples/x24_certs). Each
+# holder is filled whole (8 GiB), then four rounds of write-through, write-back and reads at depths 1
+# and 32, then cold listings after the holders stop. 77 minutes; never build on europa while it runs.
+# Data in ../shoal-benchmarks/shoal-spike-lane/results/x25, the report written by fetch
+sh shoal-spike-lane/results/x25-lab.sh snapshot && sh shoal-spike-lane/results/x25-lab.sh build
+sh shoal-spike-lane/results/x25-lab.sh certs && sh shoal-spike-lane/results/x25-lab.sh stage && sh shoal-spike-lane/results/x25-lab.sh check
+QUICK=1 ROUNDS=1 OUT=target/lab/x25/quick sh shoal-spike-lane/results/x25-lab.sh start   # about 4 minutes
+sh shoal-spike-lane/results/x25-lab.sh start && sh shoal-spike-lane/results/x25-lab.sh status
+sh shoal-spike-lane/results/x25-lab.sh fetch && sh shoal-spike-lane/results/x25-lab.sh teardown && sh shoal-spike-lane/results/x25-lab.sh verify
 
 ```
 
