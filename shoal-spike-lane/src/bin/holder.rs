@@ -2,10 +2,11 @@
 //!
 //! ```sh
 //! x24-holder --listen 172.16.2.4:13500 --dir /xfs/shoal-x24-holder --cpu 1 \
-//!     --ring-bytes 1073741824 --io-memory 134217728 --in-place-sync each \
+//!     --ring-bytes 1073741824 --io-memory 134217728 --in-place-sync each --geometry 1m4k \
 //!     --cert tls/cert.pem --key tls/key.pem --ca tls/ca.pem
 //! ```
 //!
+//! It cuts every stripe by one geometry, `1m4k` unless given (X25's `4m64k` and `4m4k` besides).
 //! It refuses a directory that holds anything, writes its journal ahead before it listens, and
 //! serves until it is stopped. Its lanes are mutual kTLS when all three of `--cert`, `--key` and
 //! `--ca` are given, and plain TCP when none is.
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use color_eyre::eyre::eyre;
-use shoal_spike_lane::holder::{self, HolderConf, InPlaceSync};
+use shoal_spike_lane::holder::{self, Geometry, HolderConf, InPlaceSync};
 use shoal_spike_lane::lane::tls_options;
 
 /// The allocator every Shoal server program in this workspace runs with
@@ -44,6 +45,9 @@ struct Args {
     /// How an apply round is made durable: `each` syncs every chunk, `batch` shares a flush
     #[clap(long, default_value = "each")]
     in_place_sync: String,
+    /// How every stripe is cut: `1m4k` (1 MiB of 4 KiB units), `4m64k` or `4m4k`
+    #[clap(long, default_value = "1m4k")]
+    geometry: String,
     /// Its certificate, for mutual kTLS lanes, with `--key` and `--ca`
     #[clap(long)]
     cert: Option<PathBuf>,
@@ -62,6 +66,8 @@ fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
     let in_place = InPlaceSync::from_name(&args.in_place_sync)
         .ok_or_else(|| eyre!("--in-place-sync is each or batch, not {}", args.in_place_sync))?;
+    let geometry = Geometry::from_name(&args.geometry)
+        .ok_or_else(|| eyre!("--geometry is 1m4k, 4m64k or 4m4k, not {}", args.geometry))?;
     holder::run(HolderConf {
         listen: args.listen,
         dir: args.dir,
@@ -69,6 +75,7 @@ fn main() -> color_eyre::Result<()> {
         ring_bytes: args.ring_bytes,
         io_memory: args.io_memory,
         in_place,
+        geometry,
         tls: tls_options(args.cert, args.key, args.ca)?,
     })
 }

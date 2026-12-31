@@ -57,11 +57,22 @@
 //! - **No header summary is rewritten**: W19's highest label a chunk, for listings, is not kept.
 //! - The lab run, its predictions and its report are x24-run's.
 //!
+//! # X25's geometries
+//!
+//! [X25](../../docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry) prices how an
+//! attached pool cuts a volume, Q47, on this same holder: a holder runs at one [`wire::Geometry`],
+//! `1m4k` (X24's), `4m64k` (64 KiB units with a label a block, whose applies read the rest of each
+//! unit they lay a block into and whose reads verify whole units) or `4m4k` (a header of seven entry
+//! blocks), and its chunks are that geometry's. The writer fills a volume in order and times reads
+//! as well as writes; [`list`] (the `x25-list` binary) times what a rebuild or a light scrub reads
+//! of a slice's chunks. The lab run, its predictions and its report are x25's, in `results/`.
+//!
 //! Like every spike's code this is thrown away; nothing here is a format the product reads.
 
 pub mod bytes;
 pub mod holder;
 pub mod lane;
+pub mod list;
 pub mod stats;
 pub mod wire;
 pub mod writer;

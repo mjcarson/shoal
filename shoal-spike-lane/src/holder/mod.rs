@@ -21,6 +21,12 @@
 //!   of its own ([`peers`]); it is answered `Forwarded` once every position has answered or
 //!   failed, each with its status and its time from the last payload byte read.
 //!
+//! A holder cuts every stripe by one [`Geometry`], fixed for its life
+//! ([X25](../../../docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry)): a write or a
+//! read past its stripe is refused, its chunks are that geometry's ([`chunk`]), an apply at 64 KiB
+//! units reads the rest of each unit it lays a block into ([`apply`]), and a read verifies whole
+//! units.
+//!
 //! A lane is a connection of its own, the product's mutual kTLS when certificates are given and plain
 //! TCP when they are not, Nagle off either way, and carries one request at a time, as X8's do; the
 //! holder's concurrency is its lanes'. The executor may be pinned to one cpu, and its I/O goes
@@ -55,12 +61,13 @@ use crate::wire::{
     self, ForwardHead, ForwardOut, Header, HolderStats, Kind, Label, Position, PositionStatus, ProbeOut, ReadHead,
     Request, WriteHead, BLOCK, HEADER_LEN, MAX_REQUEST, STRIPE_BYTES,
 };
+pub use crate::wire::Geometry;
 use apply::Record;
 use chunk::{Chunk, ChunkHeader, Entry};
 use journal::{Committer, Ring};
 use peers::Peers;
 
-/// The shortest journal a holder runs with: the longest record, a whole stripe's write and its block
+/// The shortest journal a holder runs with: the longest record, the largest write and its block
 pub const MIN_RING: u64 = BLOCK + STRIPE_BYTES;
 
 /// The file a probe overwrites, apart from everything measured
@@ -123,6 +130,8 @@ pub struct HolderConf {
     pub io_memory: usize,
     /// How an apply round is made durable
     pub in_place: InPlaceSync,
+    /// How it cuts every stripe, for its whole life
+    pub geometry: Geometry,
     /// Its certificate and key and the authority its lanes' peers are signed by, or none for plain
     /// TCP
     pub tls: Option<PeerTlsOptions>,
@@ -173,6 +182,12 @@ struct Counters {
     forward_bytes: Cell<u64>,
     /// Positions of forwards not written
     forward_misses: Cell<u64>,
+    /// Units an apply read before it wrote
+    apply_reads: Cell<u64>,
+    /// The bytes of those reads
+    apply_read_bytes: Cell<u64>,
+    /// The bytes reads asked the device for
+    device_read_bytes: Cell<u64>,
 }
 
 /// Add to a counter
@@ -201,6 +216,8 @@ struct Holder {
     journal: Rc<DmaFile>,
     /// What syncs the journal, for FUA writes and flushes
     committer: Rc<Committer>,
+    /// How it cuts every stripe
+    geometry: Geometry,
     /// Where the chunks are
     chunks_dir: PathBuf,
     /// Every chunk made, by volume and stripe
@@ -276,9 +293,10 @@ pub fn spawn(conf: HolderConf) -> color_eyre::Result<(SocketAddr, ExecutorJoinHa
 pub fn run(conf: HolderConf) -> color_eyre::Result<()> {
     // what it was asked to be, said once it listens
     let said = format!(
-        "a {} byte journal in {}, {} applies, {}, cpu {}",
+        "a {} byte journal in {}, {} stripes, {} applies, {}, cpu {}",
         conf.ring_bytes,
         conf.dir.display(),
+        conf.geometry.name(),
         conf.in_place.name(),
         if conf.tls.is_some() { "kTLS lanes" } else { "plain TCP lanes" },
         conf.cpu.map_or_else(|| "unbound".to_string(), |cpu| cpu.to_string()),
@@ -380,6 +398,7 @@ async fn prepare(conf: &HolderConf) -> color_eyre::Result<(Rc<Holder>, TcpListen
         ring: Ring::new(conf.ring_bytes),
         committer: Committer::start(journal.clone()),
         journal,
+        geometry: conf.geometry,
         chunks_dir: conf.dir.join("chunks"),
         chunks: RefCell::new(HashMap::new()),
         pending: RefCell::new(HashMap::new()),
@@ -554,8 +573,9 @@ impl Holder {
     /// When the head cannot be right or the journal write fails, refused with why, or when the lane
     /// fails under it.
     async fn write(&self, stream: &mut TcpStream, len: u32) -> Result<Vec<u8>, Fault> {
-        // the head and the blocks, then the record journalled
+        // the head and the blocks, within this holder's stripe, then the record journalled
         let (head, buffer) = read_write(stream, len).await?;
+        self.geometry.check_run(head.first, head.blocks).map_err(Fault::Refused)?;
         self.journal_record(head, buffer).await.map_err(Fault::Refused)?;
         Ok(wire::frame(Kind::Written, &[]))
     }
@@ -596,6 +616,7 @@ impl Holder {
         let rest = len - forward.encoded_len() as u32;
         let (head, buffer) = read_write(stream, rest).await?;
         forward.check_body(&head, len).map_err(Fault::Refused)?;
+        self.geometry.check_run(head.first, head.blocks).map_err(Fault::Refused)?;
         // the moment the last payload byte was read, which every position is timed from
         let started = Instant::now();
         // one write frame for every peer, its blocks copied once out of the record's buffer
@@ -750,7 +771,11 @@ impl Holder {
             stripe,
             allocation,
         };
-        let chunk = Rc::new(Chunk::make(&self.chunks_dir, header).await.expect("a chunk is made whole"));
+        let chunk = Rc::new(
+            Chunk::make(&self.chunks_dir, self.geometry, header)
+                .await
+                .expect("a chunk is made whole"),
+        );
         self.chunks.borrow_mut().insert((volume, stripe), chunk.clone());
         bump(&self.counters.chunks_made, 1);
         chunk
@@ -762,6 +787,10 @@ impl Holder {
     ///
     /// * `head` - What the read names
     async fn read(&self, head: ReadHead) -> Vec<u8> {
+        // a run within this holder's stripe, refused by name otherwise
+        if let Err(why) = self.geometry.check_run(head.first, head.blocks) {
+            return wire::frame(Kind::Error, why.as_bytes());
+        }
         let key = (head.volume, head.stripe);
         let count = head.blocks as usize;
         let mut labels = vec![Label::NONE; count];
@@ -841,8 +870,12 @@ impl Holder {
         (chunk, disk)
     }
 
-    /// Read units from a chunk, a device read a run, and keep those that match their entry's
-    /// checksum; answer the blocks to resolve again
+/// Read the units a read's blocks are in from their chunk, a device read a run of neighbouring
+    /// units, and keep each block whose unit matches its entry's checksum; answer the blocks to
+    /// resolve again
+    ///
+    /// At 4 KiB units a block is its unit. At 64 KiB units a block's unit is read and verified whole,
+    /// sixteen blocks for one, which is the read W16 weighs against the preferred geometry.
     ///
     /// # Arguments
     ///
@@ -859,35 +892,52 @@ impl Holder {
         labels: &mut [Label],
         bytes: &mut [u8],
     ) -> Vec<u32> {
-        // each run of neighbouring blocks one device read, every read issued together
-        let blocks: Vec<u32> = disk.iter().map(|(block, _)| *block).collect();
-        let runs = apply::runs(&blocks);
+        let geometry = chunk.geometry;
+        let unit_len = geometry.unit_bytes() as usize;
+        // the units the blocks are in, rising and each once, each run of neighbouring units one
+        // device read, every read issued together
+        let mut units: Vec<u32> = disk.iter().map(|(block, _)| geometry.unit_of(*block)).collect();
+        units.dedup();
+        let runs = apply::runs(&units);
         let reads = join_all(
             runs.iter()
-                .map(|(start, count)| chunk.file.read_at_aligned(chunk::unit_at(*start), *count as usize * BLOCK as usize)),
+                .map(|(start, count)| chunk.file.read_at_aligned(geometry.unit_at(*start), *count as usize * unit_len)),
         )
         .await;
         bump(&self.counters.device_reads, runs.len() as u64);
-        // each block kept if its unit matches the checksum its entry named, else resolved again
-        let mut again = Vec::new();
-        let mut entries = disk.iter();
-        for ((start, count), read) in runs.iter().zip(reads) {
-            for offset in 0..*count as usize {
-                let (block, entry) = entries.next().expect("a block a run's place");
-                debug_assert_eq!(*block, start + offset as u32);
-                let unit = read
-                    .as_ref()
-                    .ok()
-                    .and_then(|read| read.get(offset * BLOCK as usize..(offset + 1) * BLOCK as usize));
-                match unit {
-                    Some(unit) if shoal::shared::checksum::crc64(unit) == entry.crc => {
-                        let index = (block - first) as usize;
-                        labels[index] = entry.label;
-                        bytes[index * BLOCK as usize..(index + 1) * BLOCK as usize].copy_from_slice(unit);
-                        bump(&self.counters.read_chunk, 1);
-                    }
-                    _ => again.push(*block),
+        bump(&self.counters.device_read_bytes, (units.len() * unit_len) as u64);
+        // each unit's bytes by its number, a read that failed leaving its units out
+        let mut held: HashMap<u32, &[u8]> = HashMap::with_capacity(units.len());
+        for ((start, count), read) in runs.iter().zip(&reads) {
+            let Ok(read) = read else { continue };
+            for offset in 0..*count {
+                let at = offset as usize * unit_len;
+                if let Some(unit) = read.get(at..at + unit_len) {
+                    held.insert(start + offset, unit);
                 }
+            }
+        }
+        // each block kept if its unit matches the checksum its entry named, each unit checked once,
+        // else resolved again
+        let mut verified: HashMap<u32, bool> = HashMap::with_capacity(units.len());
+        let mut again = Vec::new();
+        for &(block, entry) in disk {
+            let unit = geometry.unit_of(block);
+            let found = held.get(&unit).copied().filter(|bytes| {
+                *verified
+                    .entry(unit)
+                    .or_insert_with(|| shoal::shared::checksum::crc64(bytes) == entry.crc)
+            });
+            match found {
+                Some(unit_bytes) => {
+                    let at = (block - unit * geometry.unit_blocks()) as usize * BLOCK as usize;
+                    let index = (block - first) as usize;
+                    labels[index] = entry.label;
+                    bytes[index * BLOCK as usize..(index + 1) * BLOCK as usize]
+                        .copy_from_slice(&unit_bytes[at..at + BLOCK as usize]);
+                    bump(&self.counters.read_chunk, 1);
+                }
+                None => again.push(block),
             }
         }
         again
@@ -933,6 +983,11 @@ impl Holder {
             forward_bytes: counters.forward_bytes.get(),
             forward_misses: counters.forward_misses.get(),
             peer_lanes: self.peers.opened(),
+            stripe_blocks: u64::from(self.geometry.stripe_blocks()),
+            unit_blocks: u64::from(self.geometry.unit_blocks()),
+            apply_reads: counters.apply_reads.get(),
+            apply_read_bytes: counters.apply_read_bytes.get(),
+            device_read_bytes: counters.device_read_bytes.get(),
         }
     }
 

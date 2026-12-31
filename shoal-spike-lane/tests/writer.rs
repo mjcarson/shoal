@@ -3,7 +3,8 @@
 //! Each test runs its holders on executors of their own, on fresh directories under the target's
 //! scratch space ([`common`]), and removes them once every apply has settled. The acceptance test
 //! runs the writer's library over mutual kTLS, a leaf each for six holders and the writer, so the
-//! via holder's lanes to its peers are kTLS too; the rest drive the forward over plain TCP.
+//! via holder's lanes to its peers are kTLS too; the rest drive the forward over plain TCP, and X25's
+//! fill, random writes and reads at its two other geometries.
 
 mod common;
 
@@ -12,12 +13,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{certificates, fresh_dir, settled, start};
+use common::{certificates, fresh_dir, settled, start, start_at};
 use shoal_spike_lane::bytes::{fill_blocks, make_block};
 use shoal_spike_lane::holder::InPlaceSync;
 use shoal_spike_lane::lane::{LaneTls, Pool};
-use shoal_spike_lane::wire::{Label, PositionStatus, ReadHead, WriteHead, BLOCK, BLOCKS, HEADER_LEN};
-use shoal_spike_lane::writer::{self, HolderAddr, Mode, Report, Sending, WriterConf};
+use shoal_spike_lane::wire::{Geometry, Label, PositionStatus, ReadHead, WriteHead, BLOCK, BLOCKS, HEADER_LEN};
+use shoal_spike_lane::writer::{self, HolderAddr, Mode, Op, Placing, Report, Sending, WriterConf};
 
 /// The journal every test's holder runs with: room for every write in flight, so no write waits
 const RING: u64 = 8 << 20;
@@ -108,6 +109,9 @@ fn accept_conf(holders: &Holders, sending: Sending, tls: shoal::shared::tls::Pee
         volume: VOLUME,
         stripes: STRIPES,
         blocks: BLOCKS_A_WRITE,
+        geometry: Geometry::OneMib4k,
+        placing: Placing::Random,
+        op: Op::Write,
         warmup: Duration::ZERO,
         window: Duration::from_secs(600),
         writes: Some(WRITES),
@@ -221,6 +225,120 @@ async fn both_ways_of_sending_leave_the_same_labels_at_every_holder() {
     finish(&fan, &pools[..3]).await;
     finish(&forward, &pools[3..]).await;
     std::fs::remove_dir_all(&certs.dir).expect("the certificates are removed");
+}
+
+/// A writer over one holder at a geometry, over plain TCP: `writes` of `blocks` at `depth`,
+/// write-through, read back after
+///
+/// # Arguments
+///
+/// * `holder` - The holder
+/// * `geometry` - Its geometry
+/// * `stripes` - The volume's stripes
+/// * `writer_number` - The run's writer number
+fn one_holder(holder: &HolderAddr, geometry: Geometry, stripes: u64, writer_number: u64) -> WriterConf {
+    WriterConf {
+        holders: vec![holder.clone()],
+        sending: Sending::Fan,
+        via: 0,
+        mode: Mode::Through,
+        flush_every: 0,
+        depth: 8,
+        writer_number,
+        seed: 0x25,
+        volume: VOLUME,
+        stripes,
+        blocks: 1,
+        geometry,
+        placing: Placing::Random,
+        op: Op::Write,
+        warmup: Duration::ZERO,
+        window: Duration::from_secs(600),
+        writes: Some(256),
+        read_back: true,
+        iface: None,
+        tls: None,
+    }
+}
+
+/// At X25's two other geometries a fill writes every block of a volume once, random writes then
+/// read back over it, and reads of it each find a label and its bytes, the holder reading whole
+/// units for them and, at 64 KiB units, before its applies
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_geometry_fills_writes_and_reads_back() {
+    for geometry in [Geometry::FourMib64k, Geometry::FourMib4k] {
+        // one holder at the geometry, and a volume of three stripes
+        let set = {
+            let dir = fresh_dir(&format!("writer-{geometry}"));
+            let addr = start_at(&dir, RING, InPlaceSync::Each, None, geometry);
+            Holders {
+                dirs: vec![dir],
+                named: vec![HolderAddr {
+                    name: geometry.name().to_string(),
+                    addr,
+                }],
+            }
+        };
+        let holder = &set.named[0];
+        let stripes = 3;
+        // the fill: whole runs in order, every block once, write-back, no unit read before its write
+        let per_stripe = u64::from(geometry.stripe_blocks() / BLOCKS);
+        let fill = WriterConf {
+            placing: Placing::Fill,
+            blocks: BLOCKS,
+            mode: Mode::Back,
+            depth: 4,
+            writes: Some(stripes * per_stripe),
+            ..one_holder(holder, geometry, stripes, WRITER)
+        };
+        let filled = writer::run(fill).await.expect("the fill runs");
+        assert!(filled.passed(), "{}", filled.show());
+        let read = filled.read_back.as_ref().expect("read back");
+        assert_eq!(read.written, stripes * u64::from(geometry.stripe_blocks()), "every block once");
+        assert_eq!(counter(&filled, 0, "apply_reads"), 0, "a fill lays whole units");
+        assert_eq!(counter(&filled, 0, "chunks_made"), stripes);
+        // random write-through writes of one block over it, a later writer, read back
+        let random = writer::run(one_holder(holder, geometry, stripes, WRITER + 1)).await.expect("random writes run");
+        assert!(random.passed(), "{}", random.show());
+        assert_eq!((random.writes, random.failures), (256, 0));
+        let reads = counter(&random, 0, "apply_reads");
+        if geometry.unit_blocks() == 1 {
+            assert_eq!(reads, 0, "{geometry} reads nothing before a write");
+            assert_eq!(random.holders[0].device_read_bytes_per_byte, 0.0);
+        } else {
+            assert!(reads > 0, "{geometry} reads a unit before laying a block into it");
+            assert_eq!(counter(&random, 0, "apply_read_bytes"), reads * geometry.unit_bytes());
+        }
+        // reads of the filled volume, each one block, each a label and its bytes
+        let reading = WriterConf {
+            op: Op::Read,
+            read_back: false,
+            ..one_holder(holder, geometry, stripes, WRITER + 2)
+        };
+        let reads = writer::run(reading).await.expect("the reads run");
+        assert!(reads.passed(), "{}", reads.show());
+        assert_eq!((reads.op, reads.completed, reads.failures), ("read", 256, 0));
+        assert!(reads.read_back.is_none());
+        assert_eq!(counter(&reads, 0, "reads"), 256);
+        assert_eq!(counter(&reads, 0, "writes"), 0);
+        // every read a whole unit from the chunk: sixteen blocks' bytes a block at 64 KiB units
+        assert_eq!(counter(&reads, 0, "device_read_bytes"), 256 * geometry.unit_bytes());
+        assert_eq!(reads.holders[0].device_read_bytes_per_byte, f64::from(geometry.unit_blocks()));
+        let pools = lanes(&set).await;
+        finish(&set, &pools).await;
+    }
+}
+
+/// A writer told one geometry refuses holders that report another, before it sends anything
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_refuses_holders_of_another_geometry() {
+    let set = holders(&["one-mib"], |_| None);
+    let conf = one_holder(&set.named[0], Geometry::FourMib4k, 2, WRITER);
+    let error = writer::run(conf).await.err().expect("the run is refused");
+    assert!(format!("{error:#}").contains("not 4m4k's"), "{error:#}");
+    let pools = lanes(&set).await;
+    assert_eq!(pools[0].stats().await.expect("the holder's counters").writes, 0, "nothing was sent");
+    finish(&set, &pools).await;
 }
 
 /// A forward's blocks, made from its stripe and label

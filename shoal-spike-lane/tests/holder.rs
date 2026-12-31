@@ -2,8 +2,8 @@
 //!
 //! Each test runs a holder on an executor of its own, on a fresh directory under the target's
 //! scratch space ([`common`]), and removes the directory once every apply has settled. The
-//! acceptance test runs over mutual kTLS with an authority and two leaves minted by rcgen; the rest
-//! over plain TCP.
+//! acceptance test runs over mutual kTLS with an authority and two leaves minted by rcgen, at X24's
+//! geometry and at X25's two others; the rest over plain TCP.
 
 mod common;
 
@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{certificates, fresh_dir, settled, start};
+use common::{certificates, fresh_dir, settled, start_at};
 use shoal_spike_lane::bytes::{fill_blocks, make_block, mix};
-use shoal_spike_lane::holder::{self, InPlaceSync};
+use shoal_spike_lane::holder::{self, Geometry, InPlaceSync};
 use shoal_spike_lane::lane::{LaneTls, Pool};
+use shoal_spike_lane::list::{self, ListConf};
 use shoal_spike_lane::wire::{made_write_frame, Kind, Label, ReadHead, WriteHead, BLOCKS, FUA};
 
 /// The journal every test's holder runs with: small enough that 32 lanes of writes wrap it and wait
@@ -39,14 +40,24 @@ const STRIPES: u64 = 8;
 /// The acceptance test's flush, every this many writes
 const FLUSH_EVERY: u64 = 64;
 
-/// A holder over plain TCP with one lane to it, applying `each`
+/// A holder over plain TCP with one lane to it, applying `each`, at X24's geometry
 ///
 /// # Arguments
 ///
 /// * `name` - What the test calls its directory
 async fn plain(name: &str) -> (PathBuf, Arc<Pool>) {
+    plain_at(name, Geometry::OneMib4k).await
+}
+
+/// A holder over plain TCP with one lane to it, applying `each`, at a geometry
+///
+/// # Arguments
+///
+/// * `name` - What the test calls its directory
+/// * `geometry` - How it cuts every stripe
+async fn plain_at(name: &str, geometry: Geometry) -> (PathBuf, Arc<Pool>) {
     let dir = fresh_dir(name);
-    let addr = start(&dir, RING, InPlaceSync::Each, None);
+    let addr = start_at(&dir, RING, InPlaceSync::Each, None, geometry);
     let pool = Pool::open("holder", addr, 1, None).await.expect("a lane opens");
     (dir, Arc::new(pool))
 }
@@ -68,16 +79,21 @@ async fn finish(dir: &Path, pool: &Arc<Pool>) {
 /// # Arguments
 ///
 /// * `pool` - The lanes to the holder
+/// * `geometry` - The holder's geometry
 /// * `answered` - The highest label answered for each written block, by stripe and block
 /// * `when` - When this read is, for the messages
-async fn reads_match(pool: &Arc<Pool>, answered: &HashMap<(u64, u32), Label>, when: &str) {
+async fn reads_match(pool: &Arc<Pool>, geometry: Geometry, answered: &HashMap<(u64, u32), Label>, when: &str) {
     for stripe in 0..STRIPES {
-        // a whole stripe in one read
-        let blocks = pool
-            .read(&ReadHead::new(VOLUME, stripe, 0, BLOCKS))
-            .await
-            .expect("a stripe is read");
-        assert_eq!(blocks.len(), BLOCKS as usize);
+        // a whole stripe, in reads of at most a run's blocks
+        let mut blocks = Vec::new();
+        for first in (0..geometry.stripe_blocks()).step_by(BLOCKS as usize) {
+            let piece = pool
+                .read(&ReadHead::new(VOLUME, stripe, first, BLOCKS))
+                .await
+                .expect("a stripe is read");
+            blocks.extend(piece);
+        }
+        assert_eq!(blocks.len(), geometry.stripe_blocks() as usize);
         for (block, (label, bytes)) in blocks.iter().enumerate() {
             let block = block as u32;
             let expected = answered.get(&(stripe, block)).copied().unwrap_or(Label::NONE);
@@ -99,11 +115,13 @@ async fn reads_match(pool: &Arc<Pool>, answered: &HashMap<(u64, u32), Label>, wh
 /// # Arguments
 ///
 /// * `in_place` - How the holder's applies are made durable
-async fn writes_read_back(in_place: InPlaceSync) {
+/// * `geometry` - How the holder cuts every stripe
+async fn writes_read_back(in_place: InPlaceSync, geometry: Geometry) {
     // a holder over mutual kTLS, and a lane a task to it
-    let dir = fresh_dir(&format!("accept-{}", in_place.name()));
-    let certificates = certificates(&fresh_dir(&format!("certs-{}", in_place.name())), &["holder", "writer"]);
-    let addr = start(&dir, RING, in_place, Some(certificates.leaf("holder")));
+    let dir = fresh_dir(&format!("accept-{}-{geometry}", in_place.name()));
+    let certificates =
+        certificates(&fresh_dir(&format!("certs-{}-{geometry}", in_place.name())), &["holder", "writer"]);
+    let addr = start_at(&dir, RING, in_place, Some(certificates.leaf("holder")), geometry);
     let tls = LaneTls::load(&certificates.leaf("writer")).expect("the writer's tls");
     let pool = Arc::new(Pool::open("holder", addr, DEPTH, Some(&tls)).await.expect("the lanes open"));
     // the write numbers, the highest label answered for each block, and the blocks sent
@@ -124,7 +142,7 @@ async fn writes_read_back(in_place: InPlaceSync) {
                     let draw = mix(write ^ 0x5EED);
                     let stripe = draw % STRIPES;
                     let blocks = 1 + ((draw >> 8) as u32 % 16);
-                    let first = (draw >> 16) as u32 % (BLOCKS - blocks + 1);
+                    let first = (draw >> 16) as u32 % (geometry.stripe_blocks() - blocks + 1);
                     let label = Label::new(WRITER, write);
                     let mut head = WriteHead::new(VOLUME, stripe, first, blocks, label);
                     if write % 2 == 0 {
@@ -154,11 +172,11 @@ async fn writes_read_back(in_place: InPlaceSync) {
     }
     let answered = answered.lock().expect("not poisoned").clone();
     // every block read back once every write is answered, whatever the applier has done
-    reads_match(&pool, &answered, "once every write is answered").await;
+    reads_match(&pool, geometry, &answered, "once every write is answered").await;
     // and again once every record is applied and synced
     let stats = settled(&pool).await;
-    reads_match(&pool, &answered, "once every apply is synced").await;
-    eprintln!("{} holder after {WRITES} writes at depth {DEPTH}: {stats:?}", in_place.name());
+    reads_match(&pool, geometry, &answered, "once every apply is synced").await;
+    eprintln!("{} {geometry} holder after {WRITES} writes at depth {DEPTH}: {stats:?}", in_place.name());
     // what the holder did: every write journalled, applied and its chunk made once
     let stripes: HashSet<u64> = answered.keys().map(|(stripe, _)| *stripe).collect();
     assert_eq!(stats.writes, WRITES);
@@ -170,6 +188,16 @@ async fn writes_read_back(in_place: InPlaceSync) {
     assert!(stats.ring_waits > 0, "a ring of {RING} bytes under {DEPTH} lanes wrapped and waited");
     assert!(stats.ring_high_water <= RING);
     assert_eq!(stats.ktls, 1, "the lanes are kTLS");
+    // its geometry, and units read before a write only where a unit is wider than a block
+    let (stripe_blocks, unit_blocks) = (u64::from(geometry.stripe_blocks()), u64::from(geometry.unit_blocks()));
+    assert_eq!((stats.stripe_blocks, stats.unit_blocks), (stripe_blocks, unit_blocks));
+    if geometry.unit_blocks() == 1 {
+        assert_eq!((stats.apply_reads, stats.apply_read_bytes), (0, 0));
+    } else {
+        assert!(stats.apply_reads > 0, "writes of 1 to 16 blocks lay into units they do not fill");
+        assert_eq!(stats.apply_read_bytes, stats.apply_reads * geometry.unit_bytes());
+    }
+    assert_eq!(stats.read_retries, 0, "no read raced an apply into another checksum");
     // and its applies made durable the way it was asked
     match in_place {
         InPlaceSync::Each => {
@@ -190,7 +218,131 @@ async fn writes_read_back(in_place: InPlaceSync) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_write_answered_reads_back_with_the_bytes_that_were_sent() {
     for in_place in [InPlaceSync::Each, InPlaceSync::Batch] {
-        writes_read_back(in_place).await;
+        writes_read_back(in_place, Geometry::OneMib4k).await;
+    }
+}
+
+/// The same at X25's two other geometries: 4 MiB stripes of 64 KiB units, whose applies read the
+/// rest of each unit they lay a block into, and of 4 KiB units, seven entry blocks a chunk
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_geometrys_writes_read_back_with_the_bytes_that_were_sent() {
+    for geometry in [Geometry::FourMib64k, Geometry::FourMib4k] {
+        writes_read_back(InPlaceSync::Each, geometry).await;
+    }
+}
+
+/// A block laid into a 64 KiB unit leaves the unit's other blocks as they were: an apply reads the
+/// unit first when another of its blocks was written and checksums it whole, a unit laid whole or
+/// never written is not read, and a read verifies whole units
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_into_a_64k_unit_keeps_its_neighbours() {
+    let (dir, pool) = plain_at("unit-neighbours", Geometry::FourMib64k).await;
+    // blocks 0 and 1 of unit 0, each applied before the next: the first into zeros, read by nothing,
+    // the second reading the unit block 0 is in
+    let (first, second, whole) = (Label::new(WRITER, 1), Label::new(WRITER, 2), Label::new(WRITER, 3));
+    for (block, label) in [(0, first), (1, second)] {
+        pool.call(&made_write_frame(&WriteHead::new(VOLUME, 0, block, 1, label)), Kind::Written)
+            .await
+            .expect("a write is answered");
+        settled(&pool).await;
+    }
+    // unit 1 laid whole by one write, which reads nothing first
+    pool.call(&made_write_frame(&WriteHead::new(VOLUME, 0, 16, 16, whole)), Kind::Written)
+        .await
+        .expect("a write is answered");
+    let applied = settled(&pool).await;
+    assert_eq!((applied.apply_reads, applied.apply_read_bytes), (1, 65_536));
+    assert_eq!((applied.blocks_laid, applied.blocks_skipped), (18, 0));
+    // each block its own label and bytes, the unit's other blocks absent and zeros
+    let blocks = pool.read(&ReadHead::new(VOLUME, 0, 0, 32)).await.expect("the blocks are read");
+    for (block, (label, bytes)) in blocks.iter().enumerate() {
+        let want = match block {
+            0 => first,
+            1 => second,
+            16..=31 => whole,
+            _ => Label::NONE,
+        };
+        assert_eq!(*label, want, "block {block}");
+        if want.is_none() {
+            assert!(bytes.iter().all(|byte| *byte == 0), "block {block} is zeros");
+        } else {
+            assert!(*bytes == make_block(VOLUME, 0, want, block as u32), "block {block} holds {want}'s bytes");
+        }
+    }
+    // the two units read whole in one device read, each verified once, no retry
+    let read = pool.stats().await.expect("the holder's counters").since(&applied);
+    assert_eq!((read.device_reads, read.device_read_bytes, read.read_retries), (1, 2 * 65_536, 0));
+    assert_eq!((read.read_chunk, read.read_zeros), (18, 14));
+    finish(&dir, &pool).await;
+}
+
+/// A holder refuses a write or a read past its own stripe that the wire lets through, by name
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_refuses_a_run_past_its_stripe() {
+    let (dir, pool) = plain("past-stripe").await;
+    // a read from block 256 of a 1 MiB stripe is answered with why, and the lane goes on
+    let read = pool.read(&ReadHead::new(VOLUME, 0, BLOCKS, 1)).await;
+    let error = read.err().expect("the read is refused");
+    assert!(format!("{error:#}").contains("run past a 1m4k stripe"), "{error:#}");
+    assert_eq!(pool.stats().await.expect("the lane still serves").reads, 0);
+    // a write there is refused with why, and nothing journalled
+    let head = WriteHead::new(VOLUME, 0, 250, 7, Label::new(WRITER, 1));
+    let refused = pool.call(&made_write_frame(&head), Kind::Written).await;
+    let error = refused.err().expect("the write is refused");
+    assert!(format!("{error:#}").contains("run past a 1m4k stripe"), "{error:#}");
+    std::fs::remove_dir_all(&dir).expect("the holder's directory is removed");
+}
+
+/// A listing of a holder's chunks at its geometry finds every chunk it made and every block it
+/// laid, and at any other geometry refuses every chunk
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_counts_what_the_holder_made() {
+    for geometry in Geometry::ALL {
+        let (dir, pool) = plain_at(&format!("list-{geometry}"), geometry).await;
+        // 64 writes of one to four blocks over five stripes, every one applied
+        let mut written = HashMap::<(u64, u32), Label>::new();
+        for write in 1..=64u64 {
+            let draw = mix(write ^ 0x115);
+            let stripe = draw % 5;
+            let blocks = 1 + ((draw >> 8) as u32 % 4);
+            let first = (draw >> 16) as u32 % (geometry.stripe_blocks() - blocks + 1);
+            let label = Label::new(WRITER, write);
+            pool.call(&made_write_frame(&WriteHead::new(VOLUME, stripe, first, blocks, label)), Kind::Written)
+                .await
+                .expect("a write is answered");
+            for block in first..first + blocks {
+                let held = written.entry((stripe, block)).or_insert(label);
+                *held = (*held).max(label);
+            }
+        }
+        let stats = settled(&pool).await;
+        // the listing at the holder's geometry: every chunk, every labelled block, the highest label
+        let conf = ListConf {
+            dir: dir.join("chunks"),
+            geometry,
+            depth: 4,
+            cpu: None,
+            io_memory: 1 << 20,
+        };
+        let listed = {
+            let conf = conf.clone();
+            tokio::task::spawn_blocking(move || list::run(&conf)).await.expect("joined").expect("a listing")
+        };
+        assert_eq!((listed.stripes, listed.refused), (stats.chunks_made, 0), "{geometry}");
+        assert_eq!(listed.labelled_blocks, written.len() as u64, "{geometry}");
+        let highest = written.values().max().copied().expect("a write");
+        assert_eq!(listed.highest_label, highest.to_string(), "{geometry}");
+        assert_eq!(listed.bytes_read, listed.stripes * geometry.units_at());
+        assert_eq!(listed.file_bytes, listed.stripes * geometry.chunk_len());
+        assert!(listed.secs > 0.0 && listed.secs_a_tib > 0.0 && listed.allocated_bytes > 0);
+        // at any other geometry, every chunk refused
+        let other = Geometry::ALL.into_iter().find(|other| *other != geometry).expect("another");
+        let refused = tokio::task::spawn_blocking(move || list::run(&ListConf { geometry: other, ..conf }))
+            .await
+            .expect("joined")
+            .expect("a listing");
+        assert_eq!((refused.stripes, refused.refused), (0, stats.chunks_made), "{geometry} read as {other}");
+        finish(&dir, &pool).await;
     }
 }
 
@@ -310,7 +462,7 @@ fn a_holder_refuses_a_directory_that_holds_anything() {
     std::fs::create_dir_all(&dir).expect("a directory");
     std::fs::write(dir.join("kept"), b"kept").expect("a file in it");
     // refused before any executor starts
-    let refused = holder::spawn(common::conf(&dir, RING, InPlaceSync::Each, None));
+    let refused = holder::spawn(common::conf(&dir, RING, InPlaceSync::Each, None, Geometry::OneMib4k));
     let error = refused.err().expect("the directory is refused");
     assert!(format!("{error:#}").contains("holds something"), "{error:#}");
     // and nothing in it moved

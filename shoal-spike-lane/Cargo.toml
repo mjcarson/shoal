@@ -2,7 +2,7 @@
 name = "shoal-spike-lane"
 version = "0.1.0"
 edition = "2021"
-description = "Spike X24's holder and writer: lane records journalled, answered write-through or write-back, forwarded, applied into lane chunks, numbered, fanned out or forwarded, timed and read back"
+description = "Spikes X24's and X25's holder and writer: lane records journalled, answered write-through or write-back, forwarded, applied into lane chunks at one of three geometries, numbered, fanned out or forwarded, timed, read back and listed"
 license = "MIT"
 publish = false
 
@@ -30,6 +30,11 @@ path = "src/bin/holder.rs"
 [[bin]]
 name = "x24-writer"
 path = "src/bin/writer.rs"
+
+# X25's listing: a holder's chunks read as a rebuild or a light scrub lists them, timed
+[[bin]]
+name = "x25-list"
+path = "src/bin/list.rs"
 
 [dependencies]
 # the product's TLS handshakes over glommio and tokio, kTLS, and the checksum a chunk's entry keeps

@@ -7,6 +7,15 @@
 //!     --cert tls/writer.pem --key tls/writer-key.pem --ca tls/ca.pem --out fwd-back-d32-b1.json
 //! ```
 //!
+//! X25 runs it at a holder's geometry (`--geometry`), fills a volume in order (`--place fill`) and
+//! times reads in place of writes (`--op read`):
+//!
+//! ```sh
+//! x24-writer --holder h=127.0.0.1:13511 --geometry 4m64k --place fill --blocks 256 --stripes 2048 \
+//!     --writes 8192 --mode back --depth 32 --warmup 0 --window 3600 --skip-read-back
+//! x24-writer --holder h=127.0.0.1:13511 --geometry 4m64k --op read --stripes 2048 --depth 32
+//! ```
+//!
 //! It opens `--depth` lanes to every holder, reads each holder's counters, runs that many workers
 //! to the window's end (or to `--writes`), lets the holders' applies settle, reads their counters
 //! again, and reads every block it wrote back from every holder. It prints a summary on stderr and
@@ -20,7 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use color_eyre::eyre::{bail, eyre, WrapErr};
 use shoal_spike_lane::lane::tls_options;
-use shoal_spike_lane::writer::{self, HolderAddr, Mode, Sending, WriterConf};
+use shoal_spike_lane::wire::Geometry;
+use shoal_spike_lane::writer::{self, HolderAddr, Mode, Op, Placing, Sending, WriterConf};
 
 /// The allocator every Shoal program in this workspace runs with
 #[global_allocator]
@@ -62,9 +72,18 @@ struct Args {
     /// How many stripes the writes land in
     #[clap(long, default_value_t = 64)]
     stripes: u64,
-    /// The blocks of every write, 1 to 256 of 4 KiB
+    /// The blocks of every write or read, 1 to 256 of 4 KiB
     #[clap(long, default_value_t = 1)]
     blocks: u32,
+    /// How the holders cut every stripe: `1m4k`, `4m64k` or `4m4k`, which each must report
+    #[clap(long, default_value = "1m4k")]
+    geometry: String,
+    /// Where write numbers land: `random`, drawn from each number, or `fill`, in order over the volume
+    #[clap(long = "place", default_value = "random")]
+    placing: String,
+    /// What the run times: `write`, or `read` of what an earlier run wrote
+    #[clap(long, default_value = "write")]
+    op: String,
     /// Seconds from the first write before answers are counted
     #[clap(long, default_value_t = 5.0)]
     warmup: f64,
@@ -105,13 +124,19 @@ struct Args {
 ///
 /// # Errors
 ///
-/// When a name is not a way of sending or a mode, the via holder is not one of the holders or is
-/// given to a fan, a time is not a number of seconds, or only some TLS paths are given.
+/// When a name is not a way of sending, a mode, a geometry, a placing or an op, the via holder is not
+/// one of the holders or is given to a fan, a time is not a number of seconds, or only some TLS paths
+/// are given.
 fn conf_of(args: &Args) -> color_eyre::Result<WriterConf> {
     // the two ways named, and the via holder by its name
     let sending =
         Sending::from_name(&args.send).ok_or_else(|| eyre!("--send is fan or forward, not {}", args.send))?;
     let mode = Mode::from_name(&args.mode).ok_or_else(|| eyre!("--mode is through or back, not {}", args.mode))?;
+    let geometry = Geometry::from_name(&args.geometry)
+        .ok_or_else(|| eyre!("--geometry is 1m4k, 4m64k or 4m4k, not {}", args.geometry))?;
+    let placing =
+        Placing::from_name(&args.placing).ok_or_else(|| eyre!("--place is random or fill, not {}", args.placing))?;
+    let op = Op::from_name(&args.op).ok_or_else(|| eyre!("--op is write or read, not {}", args.op))?;
     let via = match (&args.via, sending) {
         (Some(_), Sending::Fan) => return Err(eyre!("--via is for --send forward")),
         (Some(name), Sending::Forward) => args
@@ -141,6 +166,9 @@ fn conf_of(args: &Args) -> color_eyre::Result<WriterConf> {
         volume: args.volume,
         stripes: args.stripes,
         blocks: args.blocks,
+        geometry,
+        placing,
+        op,
         warmup: seconds("warmup", args.warmup)?,
         window: seconds("window", args.window)?,
         writes: args.writes,
@@ -179,7 +207,8 @@ fn main() -> color_eyre::Result<()> {
 mod tests {
     use super::{conf_of, Args};
     use clap::{CommandFactory, Parser};
-    use shoal_spike_lane::writer::{Mode, Sending};
+    use shoal_spike_lane::wire::Geometry;
+    use shoal_spike_lane::writer::{Mode, Op, Placing, Sending};
 
     /// Every argument has one name
     #[test]
@@ -204,10 +233,19 @@ mod tests {
         let fan = conf_of(&parse(&["--mode", "through", "--skip-read-back"])).expect("a configuration");
         assert_eq!((fan.sending, fan.via, fan.mode), (Sending::Fan, 0, Mode::Through));
         assert!(fan.writer_number > 1_700_000_000_000 && !fan.read_back);
+        // X24's geometry and writes unless told, X25's by name
+        assert_eq!((fan.geometry, fan.placing, fan.op), (Geometry::OneMib4k, Placing::Random, Op::Write));
+        let filled = conf_of(&parse(&["--geometry", "4m64k", "--place", "fill", "--blocks", "256"])).expect("a fill");
+        assert_eq!((filled.geometry, filled.placing, filled.blocks), (Geometry::FourMib64k, Placing::Fill, 256));
+        let reads = conf_of(&parse(&["--geometry", "4m4k", "--op", "read"])).expect("reads");
+        assert_eq!((reads.geometry, reads.op), (Geometry::FourMib4k, Op::Read));
         // refusals
         assert!(conf_of(&parse(&["--via", "a"])).is_err());
         assert!(conf_of(&parse(&["--send", "forward", "--via", "c"])).is_err());
         assert!(conf_of(&parse(&["--send", "sideways"])).is_err());
+        assert!(conf_of(&parse(&["--geometry", "2m8k"])).is_err());
+        assert!(conf_of(&parse(&["--place", "sideways"])).is_err());
+        assert!(conf_of(&parse(&["--op", "erase"])).is_err());
         assert!(conf_of(&parse(&["--warmup=-1"])).is_err());
         assert!(conf_of(&parse(&["--cert", "x.pem"])).is_err());
         assert!(Args::try_parse_from(["x24-writer", "--holder", "127.0.0.1:13500"]).is_err());

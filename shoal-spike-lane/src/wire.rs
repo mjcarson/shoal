@@ -20,8 +20,13 @@
 //! - `Error`: a request refused, with why.
 //!
 //! Every head is fixed little endian, never an archive, and every count is capped before anything
-//! is sized by it: a frame's length by [`MAX_FRAME`], a write's or a read's blocks by the stripe, a
-//! probe's count by [`MAX_PROBES`], a forward's peers and its answer's positions by [`MAX_PEERS`].
+//! is sized by it: a frame's length by [`MAX_FRAME`], a write's or a read's blocks by [`BLOCKS`] and
+//! [`MAX_STRIPE_BLOCKS`], a probe's count by [`MAX_PROBES`], a forward's peers and its answer's
+//! positions by [`MAX_PEERS`].
+//!
+//! A holder cuts its stripes by one [`Geometry`], W16's three candidates, which
+//! [X25](../../docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry) prices: the frames
+//! carry no geometry, and a holder refuses a run past its own stripe.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -35,14 +40,18 @@ pub const HEADER_LEN: usize = 8;
 /// A block: the unit a lane writes, labels and checksums, and the filesystems' block
 pub const BLOCK: u64 = 4096;
 
-/// The blocks of a stripe, at W16's preferred geometry of 1 MiB stripes of 4 KiB units
+/// The most blocks one write or one read names: a whole stripe at W16's preferred geometry of 1 MiB
+/// stripes of 4 KiB units, and a quarter of a 4 MiB stripe
 pub const BLOCKS: u32 = 256;
 
-/// The bytes of a stripe
+/// The bytes of the largest write or read: a stripe at the preferred geometry
 pub const STRIPE_BYTES: u64 = BLOCK * BLOCKS as u64;
 
-/// The largest body either side accepts: one stripe and a block, which is a whole stripe's write and
-/// its head, or a whole stripe's read and its labels
+/// The most blocks a stripe has at any geometry a holder runs: 4 MiB of 4 KiB blocks
+pub const MAX_STRIPE_BLOCKS: u32 = 1024;
+
+/// The largest body either side accepts: the largest run and a block, which is a write of
+/// [`BLOCKS`] and its head, or a read of as many and its labels
 pub const MAX_FRAME: u32 = (STRIPE_BYTES + BLOCK) as u32;
 
 /// The largest body of a request other than a write
@@ -296,18 +305,153 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Refuse a run of blocks that is empty or runs past its stripe
+/// Refuse a run of blocks that is empty, longer than [`BLOCKS`], or past the largest stripe
+///
+/// A holder refuses a run past its own geometry's stripe besides ([`Geometry::check_run`]).
 ///
 /// # Arguments
 ///
 /// * `first` - The run's first block in its stripe
 /// * `blocks` - How many blocks it has
 fn check_run(first: u32, blocks: u32) -> Result<(), String> {
-    // a count is capped by the stripe before anything is sized by it
-    if blocks == 0 || blocks > BLOCKS || first >= BLOCKS || first + blocks > BLOCKS {
-        return Err(format!("{blocks} blocks from block {first} are not within a stripe of {BLOCKS}"));
+    // a count is capped by the largest run and the largest stripe before anything is sized by it
+    if blocks == 0 || blocks > BLOCKS || first >= MAX_STRIPE_BLOCKS || first + blocks > MAX_STRIPE_BLOCKS {
+        return Err(format!(
+            "{blocks} blocks from block {first} are not a run of 1 to {BLOCKS} within a stripe of {MAX_STRIPE_BLOCKS}"
+        ));
     }
     Ok(())
+}
+
+/// How a holder cuts a stripe: W16's three candidates, which X25 prices
+///
+/// A block is always 4 KiB, the unit a write names, a label covers and a host's filesystem writes;
+/// a unit is the span one checksum covers. A geometry is a holder's for its whole life, as it is a
+/// volume's ([W16](../../docs/src/future-work/volumes/volumes-and-rows.md#geometry)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Geometry {
+    /// 1 MiB stripes of 4 KiB units, W16's preferred and X24's only: no read before a write
+    #[default]
+    OneMib4k,
+    /// 4 MiB stripes of 64 KiB units with a label a block, buckets' default geometry: an apply reads
+    /// the rest of a unit to checksum it, and a read reads the whole unit to verify it
+    FourMib64k,
+    /// 4 MiB stripes of 4 KiB units with a header of several blocks: the fewest stripes
+    FourMib4k,
+}
+
+impl Geometry {
+    /// Every geometry a holder runs, in the order X25 names them
+    pub const ALL: [Geometry; 3] = [Geometry::OneMib4k, Geometry::FourMib64k, Geometry::FourMib4k];
+
+    /// The geometry a name means
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - `1m4k`, `4m64k` or `4m4k`
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|geometry| geometry.name() == name)
+    }
+
+    /// The geometry a holder's counters report, if it is one a holder runs
+    ///
+    /// # Arguments
+    ///
+    /// * `stripe_blocks` - The blocks of a stripe
+    /// * `unit_blocks` - The blocks of a unit
+    #[must_use]
+    pub fn from_blocks(stripe_blocks: u64, unit_blocks: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|geometry| {
+            u64::from(geometry.stripe_blocks()) == stripe_blocks && u64::from(geometry.unit_blocks()) == unit_blocks
+        })
+    }
+
+    /// The geometry's name
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Geometry::OneMib4k => "1m4k",
+            Geometry::FourMib64k => "4m64k",
+            Geometry::FourMib4k => "4m4k",
+        }
+    }
+
+    /// The blocks of a stripe
+    #[must_use]
+    pub fn stripe_blocks(&self) -> u32 {
+        match self {
+            Geometry::OneMib4k => 256,
+            Geometry::FourMib64k | Geometry::FourMib4k => MAX_STRIPE_BLOCKS,
+        }
+    }
+
+    /// The blocks of a unit
+    #[must_use]
+    pub fn unit_blocks(&self) -> u32 {
+        match self {
+            Geometry::OneMib4k | Geometry::FourMib4k => 1,
+            Geometry::FourMib64k => 16,
+        }
+    }
+
+    /// The bytes of a stripe
+    #[must_use]
+    pub fn stripe_bytes(&self) -> u64 {
+        u64::from(self.stripe_blocks()) * BLOCK
+    }
+
+    /// The bytes of a unit
+    #[must_use]
+    pub fn unit_bytes(&self) -> u64 {
+        u64::from(self.unit_blocks()) * BLOCK
+    }
+
+    /// The units of a stripe
+    #[must_use]
+    pub fn units(&self) -> u32 {
+        self.stripe_blocks() / self.unit_blocks()
+    }
+
+    /// The unit a block of a stripe is in
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block in the stripe
+    #[must_use]
+    pub fn unit_of(&self, block: u32) -> u32 {
+        block / self.unit_blocks()
+    }
+
+    /// Refuse a run of blocks past this geometry's stripe
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The run's first block in its stripe
+    /// * `blocks` - How many blocks it has
+    ///
+    /// # Errors
+    ///
+    /// When the run ends past the stripe.
+    pub fn check_run(&self, first: u32, blocks: u32) -> Result<(), String> {
+        // the wire's caps first, then this stripe's end
+        check_run(first, blocks)?;
+        if first + blocks > self.stripe_blocks() {
+            return Err(format!(
+                "{blocks} blocks from block {first} run past a {} stripe of {} blocks",
+                self.name(),
+                self.stripe_blocks()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Geometry {
+    /// The geometry's name
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// What a lane record names before its blocks: W17's write, fixed little endian, 64 bytes
@@ -1128,6 +1272,17 @@ holder_stats! {
     forward_misses,
     /// Lanes this holder opened to its peers, for forwards
     peer_lanes,
+    /// The blocks of the holder's stripe, its geometry's (X25)
+    stripe_blocks,
+    /// The blocks of the holder's unit, its geometry's (X25)
+    unit_blocks,
+    /// Units an apply read before it wrote, to checksum the unit a block was laid into: none at
+    /// 4 KiB units
+    apply_reads,
+    /// The bytes of those reads
+    apply_read_bytes,
+    /// The bytes reads asked the device for, whole units each
+    device_read_bytes,
 }
 
 impl HolderStats {
@@ -1178,6 +1333,8 @@ impl HolderStats {
             pending_now: self.pending_now,
             ktls: self.ktls,
             batched: self.batched,
+            stripe_blocks: self.stripe_blocks,
+            unit_blocks: self.unit_blocks,
             ..Self::from_fields(&fields)
         }
     }
@@ -1307,7 +1464,8 @@ mod tests {
         let fields: Vec<u64> = (1..=HolderStats::NAMES.len() as u64).collect();
         let stats = HolderStats::from_fields(&fields);
         assert_eq!(stats.writes, 1);
-        assert_eq!(stats.peer_lanes, HolderStats::NAMES.len() as u64);
+        assert_eq!(stats.peer_lanes, 32);
+        assert_eq!(stats.device_read_bytes, HolderStats::NAMES.len() as u64);
         assert_eq!(HolderStats::decode(&stats.encode()), Ok(stats));
         let probe = ProbeOut { p50_ns: 81_000, max_ns: 99_000 };
         assert_eq!(ProbeOut::decode(&probe.encode()), Ok(probe));
@@ -1338,8 +1496,8 @@ mod tests {
         assert!(head.check_body((WriteHead::LEN + 3 * BLOCK as usize) as u32).is_err());
         assert!(head.check_body((WriteHead::LEN + 4 * BLOCK as usize + 1) as u32).is_err());
         assert!(decode_read_out(&vec![0u8; 2 * (Label::LEN + BLOCK as usize)], 3).is_err());
-        // blocks past the stripe, or none
-        for (first, blocks) in [(0, 0), (0, BLOCKS + 1), (BLOCKS, 1), (250, 7), (u32::MAX, 2)] {
+        // blocks past the largest stripe, a run past the largest, or none
+        for (first, blocks) in [(0, 0), (0, BLOCKS + 1), (MAX_STRIPE_BLOCKS, 1), (1020, 7), (u32::MAX, 2)] {
             let head = WriteHead::new(1, 2, first, blocks, Label::new(7, 1));
             assert!(WriteHead::decode(&head.encode()).is_err(), "{blocks} from {first}");
             let read = ReadHead::new(1, 2, first, blocks);
@@ -1360,6 +1518,36 @@ mod tests {
         assert!(Request::decode(Kind::Written, &[]).is_err());
         assert!(Request::decode(Kind::Write, &[]).is_err());
         assert!(HolderStats::decode(&[0u8; 8]).is_err());
+    }
+
+    /// Each geometry has its name, its blocks and its units, is found from what a holder reports,
+    /// and refuses a run past its own stripe that the wire lets through
+    #[test]
+    fn geometries_are_named_and_hold_runs_to_their_stripe() {
+        // the three, by name and by their blocks, and nothing else
+        for geometry in Geometry::ALL {
+            assert_eq!(Geometry::from_name(geometry.name()), Some(geometry));
+            let (stripe, unit) = (u64::from(geometry.stripe_blocks()), u64::from(geometry.unit_blocks()));
+            assert_eq!(Geometry::from_blocks(stripe, unit), Some(geometry));
+            assert_eq!(geometry.units() * geometry.unit_blocks(), geometry.stripe_blocks());
+            assert_eq!(geometry.to_string(), geometry.name());
+        }
+        assert_eq!(Geometry::default(), Geometry::OneMib4k);
+        assert_eq!(Geometry::from_name("2m8k"), None);
+        assert_eq!(Geometry::from_blocks(256, 16), None);
+        assert_eq!((Geometry::OneMib4k.stripe_bytes(), Geometry::OneMib4k.unit_bytes()), (1 << 20, 4096));
+        assert_eq!((Geometry::FourMib64k.stripe_bytes(), Geometry::FourMib64k.unit_bytes()), (4 << 20, 65_536));
+        assert_eq!((Geometry::FourMib64k.units(), Geometry::FourMib4k.units()), (64, 1024));
+        assert_eq!((Geometry::FourMib64k.unit_of(15), Geometry::FourMib64k.unit_of(16)), (0, 1));
+        // a run past a 1 MiB stripe decodes, since a 4 MiB stripe holds it, and a 1 MiB holder refuses it
+        let head = WriteHead::new(1, 2, BLOCKS, 1, Label::new(7, 1));
+        assert!(WriteHead::decode(&head.encode()).is_ok());
+        assert!(Geometry::OneMib4k.check_run(BLOCKS, 1).is_err());
+        assert!(Geometry::OneMib4k.check_run(250, 6).is_ok());
+        assert!(Geometry::OneMib4k.check_run(250, 7).is_err());
+        assert!(Geometry::FourMib4k.check_run(MAX_STRIPE_BLOCKS - BLOCKS, BLOCKS).is_ok());
+        assert!(Geometry::FourMib64k.check_run(MAX_STRIPE_BLOCKS - 1, 2).is_err());
+        assert!(Geometry::FourMib4k.check_run(0, BLOCKS + 1).is_err());
     }
 
     /// A forward's head, its frame and its answer come back as they were sent, an IPv4 peer as IPv4

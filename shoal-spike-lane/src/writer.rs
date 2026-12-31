@@ -28,6 +28,14 @@
 //! device bytes a byte reported, and its `ring_waits` warned on when not zero, since then a write
 //! waited on the applies (the note `x24-holders-ring-waits-on-its-applies`). The host's link
 //! counters are read too when an interface is named.
+//!
+//! [X25](../../docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry) adds three things
+//! to price a holder's [`Geometry`]: the writer is told the holders' geometry and refuses a holder
+//! that reports another, so its places fall within their stripes and its read back reads a 4 MiB
+//! stripe in pieces of [`BLOCKS`]; **fill** places write numbers in order over the volume, so a
+//! run of `stripes × stripe blocks ÷ blocks` writes preconditions every block of it once; and the
+//! **read** op times reads in place of writes, each of `blocks` from a place drawn as a write's is,
+//! sent to the holders in turn and checked against the label it answered with.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -46,8 +54,8 @@ use crate::bytes::{make_block, mix};
 use crate::lane::{LaneTls, Pool};
 use crate::stats::{fmt as figure, Samples, Summary};
 use crate::wire::{
-    made_forward_frame, made_write_frame, ForwardHead, ForwardOut, HolderStats, Kind, Label, PositionStatus, ReadHead,
-    WriteHead, BLOCK, BLOCKS, FUA, MAX_PEERS,
+    made_forward_frame, made_write_frame, ForwardHead, ForwardOut, Geometry, HolderStats, Kind, Label, PositionStatus,
+    ReadHead, WriteHead, BLOCK, BLOCKS, FUA, MAX_PEERS,
 };
 
 /// How long the writer waits for every holder's applies to settle before reading its counters
@@ -166,6 +174,74 @@ impl Mode {
     }
 }
 
+/// Where a run's write numbers land
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placing {
+    /// Each at a stripe and a first block drawn from its number ([`place`])
+    Random,
+    /// In order over the volume, each the next `blocks` ([`fill_place`]), wrapping past its end
+    Fill,
+}
+
+impl Placing {
+    /// The placing a name means
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - `random` or `fill`
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "random" => Some(Placing::Random),
+            "fill" => Some(Placing::Fill),
+            _ => None,
+        }
+    }
+
+    /// The placing's name
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Placing::Random => "random",
+            Placing::Fill => "fill",
+        }
+    }
+}
+
+/// What a run times
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// Writes, sent one of two ways and read back after
+    Write,
+    /// Reads of what an earlier run wrote, each from one holder in turn
+    Read,
+}
+
+impl Op {
+    /// The op a name means
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - `write` or `read`
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "write" => Some(Op::Write),
+            "read" => Some(Op::Read),
+            _ => None,
+        }
+    }
+
+    /// The op's name
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Write => "write",
+            Op::Read => "read",
+        }
+    }
+}
+
 /// How a writer is run
 #[derive(Debug, Clone)]
 pub struct WriterConf {
@@ -190,8 +266,14 @@ pub struct WriterConf {
     pub volume: u64,
     /// How many stripes the writes land in
     pub stripes: u64,
-    /// The blocks of every write, 1 to a stripe's 256
+    /// The blocks of every write or read, 1 to [`BLOCKS`]
     pub blocks: u32,
+    /// How the holders cut every stripe, which each must report
+    pub geometry: Geometry,
+    /// Where write numbers land
+    pub placing: Placing,
+    /// What the run times
+    pub op: Op,
     /// How long from the first write before answers are counted
     pub warmup: Duration,
     /// How long answers are counted after the warm-up
@@ -213,7 +295,8 @@ impl WriterConf {
     ///
     /// When there are no holders or two share a name, the blocks are not within a stripe, there are
     /// no stripes or no depth, a forward names too many peers or a via holder that is not one, a
-    /// flush interval is given to write-through, or no write is asked for.
+    /// flush interval is given to write-through, no write is asked for, a fill's writes do not
+    /// tile a stripe, or reads are asked of a forward or a fill.
     pub fn check(&self) -> color_eyre::Result<()> {
         // holders, each named once
         if self.holders.is_empty() {
@@ -224,8 +307,20 @@ impl WriterConf {
             bail!("two holders share a name");
         }
         // a write within a stripe, somewhere to land and something in flight
-        if self.blocks == 0 || self.blocks > BLOCKS {
+        if self.blocks == 0 || self.blocks > BLOCKS || self.blocks > self.geometry.stripe_blocks() {
             bail!("a write of {} blocks is not 1 to {BLOCKS}", self.blocks);
+        }
+        // a fill tiles every stripe with whole writes, and reads go to one holder from a drawn place
+        if self.placing == Placing::Fill && self.geometry.stripe_blocks() % self.blocks != 0 {
+            bail!(
+                "a fill of {}-block writes does not tile a {} stripe of {} blocks",
+                self.blocks,
+                self.geometry,
+                self.geometry.stripe_blocks()
+            );
+        }
+        if self.op == Op::Read && (self.sending == Sending::Forward || self.placing == Placing::Fill) {
+            bail!("reads go to one holder at a time from places drawn as random writes'");
         }
         if self.stripes == 0 || self.depth == 0 {
             bail!("a run needs at least one stripe and a depth of one");
@@ -257,7 +352,10 @@ impl WriterConf {
     #[must_use]
     pub fn head(&self, write: u64) -> WriteHead {
         // its place, its label, and FUA under write-through
-        let (stripe, first) = place(self.seed, self.stripes, self.blocks, write);
+        let (stripe, first) = match self.placing {
+            Placing::Random => place(self.seed, self.stripes, self.geometry.stripe_blocks(), self.blocks, write),
+            Placing::Fill => fill_place(self.stripes, self.geometry.stripe_blocks(), self.blocks, write),
+        };
         let mut head = WriteHead::new(self.volume, stripe, first, self.blocks, Label::new(self.writer_number, write));
         if self.mode == Mode::Through {
             head.flags = FUA;
@@ -290,15 +388,35 @@ impl WriterConf {
 ///
 /// * `seed` - What every write's place is drawn from
 /// * `stripes` - How many stripes the writes land in
+/// * `stripe_blocks` - The blocks of a stripe, the holders' geometry's
 /// * `blocks` - The blocks of a write, 1 to a stripe's
 /// * `write` - The write number
 #[must_use]
-pub fn place(seed: u64, stripes: u64, blocks: u32, write: u64) -> (u64, u32) {
+pub fn place(seed: u64, stripes: u64, stripe_blocks: u32, blocks: u32, write: u64) -> (u64, u32) {
     // one draw: its low bits pick the stripe and its high bits the first block, the run kept within
     // the stripe
     let draw = mix(write ^ seed);
     let stripe = draw % stripes;
-    let first = ((draw >> 32) % u64::from(BLOCKS - blocks + 1)) as u32;
+    let first = ((draw >> 32) % u64::from(stripe_blocks - blocks + 1)) as u32;
+    (stripe, first)
+}
+
+/// Where a fill's write lands: write numbers in order over the volume, each the next run of
+/// `blocks`, stripe after stripe, wrapping past the last
+///
+/// # Arguments
+///
+/// * `stripes` - How many stripes the volume has
+/// * `stripe_blocks` - The blocks of a stripe, which `blocks` divides
+/// * `blocks` - The blocks of a write
+/// * `write` - The write number, from one
+#[must_use]
+pub fn fill_place(stripes: u64, stripe_blocks: u32, blocks: u32, write: u64) -> (u64, u32) {
+    // the writes a stripe takes, then the write's stripe and its run in it
+    let per_stripe = u64::from(stripe_blocks / blocks);
+    let index = write - 1;
+    let stripe = (index / per_stripe) % stripes;
+    let first = (index % per_stripe) as u32 * blocks;
     (stripe, first)
 }
 
@@ -473,6 +591,11 @@ pub struct HolderReport {
     pub bytes_written: u64,
     /// Its journal and chunk bytes over those bytes
     pub device_bytes_per_byte: f64,
+    /// The bytes of the reads it answered over the run: its `reads` by a read's bytes
+    pub bytes_read: u64,
+    /// What it asked its device to read a byte: an apply's unit reads over the bytes written for
+    /// writes, and its reads' units over the bytes read for reads
+    pub device_read_bytes_per_byte: f64,
     /// Writes that waited for its journal's tail, which then timed its applies
     pub ring_waits: u64,
     /// Every counter it reported, over the run (`HolderStats::since`)
@@ -514,6 +637,12 @@ pub struct ReadBack {
 /// What a run did
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// What it timed: `write` or `read`
+    pub op: &'static str,
+    /// How the holders cut every stripe
+    pub geometry: &'static str,
+    /// Where write numbers landed: `random` or `fill`
+    pub placing: &'static str,
     /// How writes reached the holders
     pub sending: &'static str,
     /// When a write was durable
@@ -540,7 +669,7 @@ pub struct Report {
     pub warmup_secs: f64,
     /// The window asked for, in seconds
     pub window_secs: f64,
-    /// The last write number sent: every write from 1 to it was sent
+    /// The last write number sent, or read number for reads: every one from 1 to it was sent
     pub writes: u64,
     /// Every write answered, warm-up and tail included
     pub completed: u64,
@@ -595,32 +724,47 @@ impl Report {
         };
         let via = self.via.as_ref().map(|via| format!(" through {via}")).unwrap_or_default();
         let blocks = if self.blocks == 1 { "1 block".to_string() } else { format!("{} blocks", self.blocks) };
-        out.push(format!(
-            "x24-writer: {}{via}, write-{}{flush}: {} writes of {blocks} ({} bytes) at depth {}, writer {}",
-            self.sending, self.mode, self.writes, self.write_bytes, self.depth, self.writer_number
-        ));
+        if self.op == Op::Read.name() {
+            out.push(format!(
+                "x24-writer: reads of {} stripes: {} reads of {blocks} ({} bytes) at depth {}",
+                self.geometry, self.writes, self.write_bytes, self.depth
+            ));
+        } else {
+            out.push(format!(
+                "x24-writer: {}{via}, write-{}{flush}, {} placed over {} stripes: {} writes of {blocks} ({} bytes) at depth {}, writer {}",
+                self.sending,
+                self.mode,
+                self.placing,
+                self.geometry,
+                self.writes,
+                self.write_bytes,
+                self.depth,
+                self.writer_number
+            ));
+        }
         // what the window counted
         out.push(format!(
-            "  {} counted over {} s: {} writes/s, {} MB/s a holder; {} answered in all",
+            "  {} counted over {} s: {} a second, {} MB/s a holder; {} answered in all",
             self.counted,
             figure(self.secs),
             figure(self.iops),
             figure(self.bytes_per_sec / 1e6),
             self.completed
         ));
-        out.push(format!("  write  {}", self.latency.show()));
+        out.push(format!("  {:<5}  {}", self.op, self.latency.show()));
         if self.flushes > 0 {
             out.push(format!("  flush  {} ({} sent)", self.flush.show(), self.flushes));
         }
         // each holder
         for holder in &self.holders {
             out.push(format!(
-                "  {} (position {}): {}; {} misses; {} device bytes a byte; {} ring waits",
+                "  {} (position {}): {}; {} misses; {} device bytes written and {} read a byte; {} ring waits",
                 holder.name,
                 holder.position,
                 holder.answer.show(),
                 holder.misses,
                 figure(holder.device_bytes_per_byte),
+                figure(holder.device_read_bytes_per_byte),
                 holder.ring_waits
             ));
         }
@@ -672,8 +816,21 @@ pub async fn run(conf: WriterConf) -> color_eyre::Result<Report> {
             .wrap_err_with(|| format!("opening lanes to {holder}"))?;
         pools.push(Arc::new(pool));
     }
-    // what each holder had done, and what the host's link had carried, before the first write
+    // what each holder had done, and what the host's link had carried, before the first write; a
+    // holder that cuts its stripes another way than this run's would refuse its places
     let before = stats_of(&pools).await?;
+    for (holder, stats) in conf.holders.iter().zip(&before) {
+        let theirs = Geometry::from_blocks(stats.stripe_blocks, stats.unit_blocks);
+        if theirs != Some(conf.geometry) {
+            bail!(
+                "{} cuts stripes of {} blocks into units of {}, not {}'s",
+                holder.name,
+                stats.stripe_blocks,
+                stats.unit_blocks,
+                conf.geometry
+            );
+        }
+    }
     let link_before = conf.iface.as_deref().map(link_bytes).transpose()?;
     // the forward's peers, each position's holder, and the window, which starts now
     let positions = conf.positions();
@@ -687,7 +844,12 @@ pub async fn run(conf: WriterConf) -> color_eyre::Result<Report> {
         next: AtomicU64::new(1),
     });
     // every worker to its end, each tally merged
-    let workers: Vec<_> = (0..conf.depth).map(|_| tokio::spawn(drive(run.clone()))).collect();
+    let workers: Vec<_> = (0..conf.depth)
+        .map(|_| match conf.op {
+            Op::Write => tokio::spawn(drive(run.clone())),
+            Op::Read => tokio::spawn(drive_reads(run.clone())),
+        })
+        .collect();
     let mut tally = Tally::new(conf.holders.len());
     for worker in workers {
         tally.merge(worker.await.map_err(|error| eyre!("a worker ended: {error}"))?);
@@ -698,7 +860,7 @@ pub async fn run(conf: WriterConf) -> color_eyre::Result<Report> {
     // every apply settled, then what each holder did over the run
     let mut warnings = Vec::new();
     let after = settled(&pools, &mut warnings).await?;
-    let read_back = if conf.read_back {
+    let read_back = if conf.read_back && conf.op == Op::Write {
         Some(read_back(&conf, &pools, last).await)
     } else {
         None
@@ -764,6 +926,66 @@ async fn drive(run: Arc<Run>) -> Tally {
         // write-back's flush, by the worker whose number is a multiple of the interval, once answered
         if conf.mode == Mode::Back && conf.flush_every != 0 && write % conf.flush_every == 0 {
             flush(&run, &mut tally).await;
+        }
+    }
+    tally
+}
+
+/// Drive one reader: take the next read number, read its blocks from the holder whose turn it is,
+/// check each against the label it was answered with, and count it, until the window ends or the
+/// reads run out
+///
+/// A block read must hold a label, since a read run follows a fill, and that label's bytes.
+///
+/// # Arguments
+///
+/// * `run` - What the workers share
+async fn drive_reads(run: Arc<Run>) -> Tally {
+    let conf = &run.conf;
+    let mut tally = Tally::new(conf.holders.len());
+    loop {
+        // the window's end or the last read ends a worker, so a number taken is always sent
+        if Instant::now() >= run.window.end {
+            break;
+        }
+        let read = run.next.fetch_add(1, Ordering::Relaxed);
+        if conf.writes.is_some_and(|reads| read > reads) {
+            break;
+        }
+        // its place drawn as a random write's, and its holder in turn
+        let (stripe, first) = place(conf.seed, conf.stripes, conf.geometry.stripe_blocks(), conf.blocks, read);
+        let holder = ((read - 1) % conf.holders.len() as u64) as usize;
+        let head = ReadHead::new(conf.volume, stripe, first, conf.blocks);
+        let started = Instant::now();
+        let answered = run.pools[holder].read(&head).await;
+        let done = Instant::now();
+        tally.completed += 1;
+        // every block labelled and holding its label's bytes, or the read is a failure
+        let wrong = match answered {
+            Ok(blocks) => blocks.iter().enumerate().find_map(|(offset, (label, bytes))| {
+                let block = first + offset as u32;
+                if label.is_none() {
+                    Some(format!("stripe {stripe} block {block} holds no label: the volume was not filled there"))
+                } else if *bytes != make_block(conf.volume, stripe, *label, block) {
+                    Some(format!("stripe {stripe} block {block} holds {label} with other bytes"))
+                } else {
+                    None
+                }
+            }),
+            Err(error) => Some(format!("{error:#}")),
+        };
+        match wrong {
+            Some(why) => {
+                tally.failures += 1;
+                tally.error(format!("read {read} at {}: {why}", conf.holders[holder].name));
+            }
+            None if run.window.holds(done) => {
+                tally.latency.push(done - started);
+                tally.positions[holder].push(done - started);
+                tally.counted += 1;
+                tally.last_counted = Some(done);
+            }
+            None => (),
         }
     }
     tally
@@ -956,15 +1178,25 @@ async fn check_holder(
     let floor = Label::new(conf.writer_number, 1);
     let mut checked = 0;
     let mut mismatches = Vec::new();
+    let stripe_blocks = conf.geometry.stripe_blocks();
     for &stripe in stripes {
-        // the whole stripe in one read
-        let blocks = match pool.read(&ReadHead::new(conf.volume, stripe, 0, BLOCKS)).await {
-            Ok(blocks) => blocks,
-            Err(error) => {
-                mismatches.push(format!("{}'s read of stripe {stripe} failed: {error:#}", pool.name));
-                continue;
+        // the whole stripe, in reads of at most a run's blocks
+        let mut blocks = Vec::with_capacity(stripe_blocks as usize);
+        let mut failed = false;
+        for first in (0..stripe_blocks).step_by(BLOCKS as usize) {
+            let count = BLOCKS.min(stripe_blocks - first);
+            match pool.read(&ReadHead::new(conf.volume, stripe, first, count)).await {
+                Ok(piece) => blocks.extend(piece),
+                Err(error) => {
+                    mismatches.push(format!("{}'s read of stripe {stripe} from {first} failed: {error:#}", pool.name));
+                    failed = true;
+                    break;
+                }
             }
-        };
+        }
+        if failed {
+            continue;
+        }
         for (block, (label, bytes)) in blocks.iter().enumerate() {
             let block = block as u32;
             checked += 1;
@@ -1032,6 +1264,11 @@ fn report(
             let did = after[index].since(&before[index]);
             let bytes_written = did.writes * conf.write_bytes();
             let device = (did.journal_bytes + did.chunk_bytes) as f64;
+            let bytes_read = did.reads * conf.write_bytes();
+            let (device_read, asked) = match conf.op {
+                Op::Write => (did.apply_read_bytes, bytes_written),
+                Op::Read => (did.device_read_bytes, bytes_read),
+            };
             if did.ring_waits != 0 {
                 warnings.push(format!(
                     "{} waited for its journal's tail {} times: its writes timed its applies, so quote it apart",
@@ -1046,6 +1283,8 @@ fn report(
                 misses: tally.misses[index],
                 bytes_written,
                 device_bytes_per_byte: if bytes_written == 0 { 0.0 } else { device / bytes_written as f64 },
+                bytes_read,
+                device_read_bytes_per_byte: if asked == 0 { 0.0 } else { device_read as f64 / asked as f64 },
                 ring_waits: did.ring_waits,
                 stats: HolderStats::NAMES
                     .iter()
@@ -1068,6 +1307,9 @@ fn report(
         }
     });
     Report {
+        op: conf.op.name(),
+        geometry: conf.geometry.name(),
+        placing: conf.placing.name(),
         sending: conf.sending.name(),
         mode: conf.mode.name(),
         via: (conf.sending == Sending::Forward).then(|| conf.holders[conf.via].name.clone()),
@@ -1124,6 +1366,9 @@ mod tests {
             volume: 1,
             stripes: 4,
             blocks: 4,
+            geometry: Geometry::OneMib4k,
+            placing: Placing::Random,
+            op: Op::Write,
             warmup: Duration::ZERO,
             window: Duration::from_secs(60),
             writes: Some(512),
@@ -1136,23 +1381,28 @@ mod tests {
     /// A write's place is within its stripe and the stripes, and the same each time it is drawn
     #[test]
     fn a_writes_place_is_its_numbers_alone() {
-        for blocks in [1, 4, 255, BLOCKS] {
-            for write in 1..=2_000 {
-                let (stripe, first) = place(0x5EED, 8, blocks, write);
-                assert!(stripe < 8, "write {write}");
-                assert!(first + blocks <= BLOCKS, "write {write} of {blocks} from {first}");
-                assert_eq!(place(0x5EED, 8, blocks, write), (stripe, first), "drawn again");
+        for stripe_blocks in [BLOCKS, 1024] {
+            for blocks in [1, 4, 255, BLOCKS] {
+                for write in 1..=2_000 {
+                    let (stripe, first) = place(0x5EED, 8, stripe_blocks, blocks, write);
+                    assert!(stripe < 8, "write {write}");
+                    assert!(first + blocks <= stripe_blocks, "write {write} of {blocks} from {first}");
+                    assert_eq!(place(0x5EED, 8, stripe_blocks, blocks, write), (stripe, first), "drawn again");
+                }
             }
         }
-        // a whole stripe's write starts at its first block, and another seed moves the writes
-        assert_eq!(place(1, 8, BLOCKS, 9).1, 0);
-        let moved = (1..=64).filter(|write| place(1, 1 << 20, 1, *write) != place(2, 1 << 20, 1, *write));
+        // a whole stripe's write starts at its first block, a 4 MiB stripe's writes reach past its
+        // first quarter, and another seed moves the writes
+        assert_eq!(place(1, 8, BLOCKS, BLOCKS, 9).1, 0);
+        assert!((1..=64).any(|write| place(1, 8, 1024, 1, write).1 >= BLOCKS));
+        let moved =
+            (1..=64).filter(|write| place(1, 1 << 20, BLOCKS, 1, *write) != place(2, 1 << 20, BLOCKS, 1, *write));
         assert!(moved.count() > 60);
         // a head carries its label, and FUA only under write-through
         let back = conf(Sending::Fan);
         let head = back.head(5);
         assert_eq!(head.label, Label::new(7, 5));
-        assert_eq!((head.stripe, head.first), place(0x5EED, 4, 4, 5));
+        assert_eq!((head.stripe, head.first), place(0x5EED, 4, BLOCKS, 4, 5));
         assert!(!head.fua());
         let through = WriterConf {
             mode: Mode::Through,
@@ -1160,6 +1410,46 @@ mod tests {
             ..back
         };
         assert!(through.head(5).fua());
+    }
+
+    /// A fill covers every block of the volume exactly once, in order, at each geometry, and wraps
+    /// past the last stripe
+    #[test]
+    fn a_fill_covers_every_block_once() {
+        for geometry in Geometry::ALL {
+            for blocks in [1, 16, BLOCKS] {
+                let fill = WriterConf {
+                    geometry,
+                    blocks,
+                    placing: Placing::Fill,
+                    stripes: 3,
+                    ..conf(Sending::Fan)
+                };
+                assert!(fill.check().is_ok(), "{geometry} of {blocks}");
+                // every write of one pass, each block taken by one write
+                let writes = 3 * u64::from(geometry.stripe_blocks() / blocks);
+                let mut covered = BTreeMap::new();
+                for write in 1..=writes {
+                    let head = fill.head(write);
+                    for block in head.first..head.first + head.blocks {
+                        assert!(covered.insert((head.stripe, block), write).is_none(), "{geometry} block twice");
+                    }
+                }
+                assert_eq!(covered.len() as u64, 3 * u64::from(geometry.stripe_blocks()));
+                // the replay of a fill is every block at the write that covered it
+                let replay = expected(&fill, writes);
+                assert_eq!(replay.len(), covered.len());
+                for (block, label) in replay {
+                    assert_eq!(label.write, covered[&block], "{geometry} {block:?}");
+                }
+                // in order: the first write opens the first stripe and the last closes the last
+                assert_eq!((fill.head(1).stripe, fill.head(1).first), (0, 0));
+                let last = fill.head(writes);
+                assert_eq!((last.stripe, last.first + last.blocks), (2, geometry.stripe_blocks()));
+                // and past the volume's end it wraps to its start
+                assert_eq!((fill.head(writes + 1).stripe, fill.head(writes + 1).first), (0, 0));
+            }
+        }
     }
 
     /// The replay gives every block the highest label among the writes covering it, and nothing
@@ -1206,6 +1496,10 @@ mod tests {
         let fan = conf(Sending::Fan);
         assert!(fan.check().is_ok());
         assert_eq!(fan.positions(), vec![0, 1, 2]);
+        assert!(WriterConf { op: Op::Read, ..fan.clone() }.check().is_ok());
+        assert!(WriterConf { geometry: Geometry::FourMib64k, placing: Placing::Fill, blocks: BLOCKS, ..fan.clone() }
+            .check()
+            .is_ok());
         let forward = conf(Sending::Forward);
         assert!(forward.check().is_ok());
         assert_eq!(forward.positions(), vec![1, 0, 2]);
@@ -1229,6 +1523,9 @@ mod tests {
             WriterConf { stripes: 0, ..fan.clone() },
             WriterConf { depth: 0, ..fan.clone() },
             WriterConf { writes: Some(0), ..fan.clone() },
+            WriterConf { placing: Placing::Fill, blocks: 3, ..fan.clone() },
+            WriterConf { op: Op::Read, ..forward.clone() },
+            WriterConf { op: Op::Read, placing: Placing::Fill, ..fan.clone() },
             through,
             far,
             crowded,

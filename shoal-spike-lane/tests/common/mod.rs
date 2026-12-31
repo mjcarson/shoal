@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shoal::shared::tls::PeerTlsOptions;
-use shoal_spike_lane::holder::{self, HolderConf, InPlaceSync};
+use shoal_spike_lane::holder::{self, Geometry, HolderConf, InPlaceSync};
 use shoal_spike_lane::lane::Pool;
 use shoal_spike_lane::wire::HolderStats;
 
@@ -42,7 +42,14 @@ pub fn fresh_dir(name: &str) -> PathBuf {
 /// * `ring_bytes` - Its journal's length
 /// * `in_place` - How its applies are made durable
 /// * `tls` - Its TLS, or none for plain TCP
-pub fn conf(dir: &Path, ring_bytes: u64, in_place: InPlaceSync, tls: Option<PeerTlsOptions>) -> HolderConf {
+/// * `geometry` - How it cuts every stripe
+pub fn conf(
+    dir: &Path,
+    ring_bytes: u64,
+    in_place: InPlaceSync,
+    tls: Option<PeerTlsOptions>,
+    geometry: Geometry,
+) -> HolderConf {
     HolderConf {
         listen: "127.0.0.1:0".parse().expect("an address"),
         dir: dir.to_path_buf(),
@@ -50,6 +57,7 @@ pub fn conf(dir: &Path, ring_bytes: u64, in_place: InPlaceSync, tls: Option<Peer
         ring_bytes,
         io_memory: IO_MEMORY,
         in_place,
+        geometry,
         tls,
     }
 }
@@ -63,8 +71,29 @@ pub fn conf(dir: &Path, ring_bytes: u64, in_place: InPlaceSync, tls: Option<Peer
 /// * `in_place` - How its applies are made durable
 /// * `tls` - Its TLS, or none for plain TCP
 pub fn start(dir: &Path, ring_bytes: u64, in_place: InPlaceSync, tls: Option<PeerTlsOptions>) -> SocketAddr {
+    // X24's geometry, 1 MiB stripes of 4 KiB units
+    start_at(dir, ring_bytes, in_place, tls, Geometry::OneMib4k)
+}
+
+/// Start a holder in process at a geometry, answering where it listens
+///
+/// # Arguments
+///
+/// * `dir` - Its directory
+/// * `ring_bytes` - Its journal's length
+/// * `in_place` - How its applies are made durable
+/// * `tls` - Its TLS, or none for plain TCP
+/// * `geometry` - How it cuts every stripe
+pub fn start_at(
+    dir: &Path,
+    ring_bytes: u64,
+    in_place: InPlaceSync,
+    tls: Option<PeerTlsOptions>,
+    geometry: Geometry,
+) -> SocketAddr {
     // its executor runs on until the test binary ends
-    let (addr, _executor) = holder::spawn(conf(dir, ring_bytes, in_place, tls)).expect("the holder starts");
+    let (addr, _executor) =
+        holder::spawn(conf(dir, ring_bytes, in_place, tls, geometry)).expect("the holder starts");
     addr
 }
 
