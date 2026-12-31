@@ -1,11 +1,17 @@
 //! The volume model (X23): a seed replays to the same history, every actor acts across the seeds,
-//! and the crate adds no dependency for it
+//! the history says what every slice holds, the safe policy breaks nothing across the seeds but the
+//! holes filed as X23's found nodes, and the crate adds no dependency for it
 //!
-//! The model's oracles (P27 to P34) are `x23-oracles`'s, its unsafe settings and saved schedules
-//! `x23-schedules`'s, and its search `x23-search`'s; these tests hold what every one of them
-//! stands on: that a schedule is a reproducible run of every actor.
+//! Each oracle failing a history written to break its property is `volume_oracles.rs`'s; the
+//! unsafe settings and saved schedules are `x23-schedules`'s, and the search `x23-search`'s. These
+//! tests hold what every one of them stands on: that a schedule is a reproducible run of every actor,
+//! judged by oracles that pass the rules as written.
+
+use std::collections::BTreeMap;
 
 use shoal_model::volume::coverage::VolumeCoverage;
+use shoal_model::volume::history::{Fact, Held};
+use shoal_model::volume::ids::{SliceId, StripeRef};
 use shoal_model::volume::layout::VolumeLayout;
 use shoal_model::volume::policy::VolumePolicy;
 use shoal_model::volume::row::Durability;
@@ -68,6 +74,171 @@ fn every_actor_acts_across_the_seeds() {
         println!("{layout:?}: {:?}", total.counts());
         assert!(total.missing().is_empty(), "{layout:?} never reached {:?}", total.missing());
     }
+}
+
+/// The last `Holds` the history records of each slice and stripe is what the slice holds when the run
+/// ends, written and durable, so the oracles judge what the slices did
+#[test]
+fn the_history_holds_what_every_slice_holds() {
+    for params in configurations() {
+        for seed in 0..SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let world = VolumeWorld::replay_world(&schedule);
+            // the last record of each slice and stripe
+            let mut last: BTreeMap<(SliceId, StripeRef), (Held, Held)> = BTreeMap::new();
+            for (_, fact) in &world.history.facts {
+                if let Fact::Holds { slice, stripe, written, durable } = fact {
+                    last.insert((*slice, *stripe), (written.clone(), durable.clone()));
+                }
+            }
+            // every slice's every stripe, the ones never recorded held empty
+            for (slice, state) in &world.slices {
+                for volume in params.layout.volume_ids() {
+                    for stripe in params.layout.stripe_ids() {
+                        let stripe = StripeRef::new(volume, stripe);
+                        let written = state.effective(stripe);
+                        let durable = state.durable(stripe);
+                        let recorded = last
+                            .get(&(*slice, stripe))
+                            .cloned()
+                            .unwrap_or_else(|| (Held::empty(), Held::empty()));
+                        assert_eq!(recorded.0, Held { alloc: written.alloc, blocks: written.blocks }, "{name} slice {} {stripe}", slice.0);
+                        assert_eq!(recorded.1, Held { alloc: durable.alloc, blocks: durable.blocks }, "{name} slice {} {stripe}", slice.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the safe policy is known to break across the coverage seeds, by the found node that holds
+/// each hole, every entry a run and a property, or a run and the progress bound it broke
+///
+/// The safe policy as the pages write it is not yet safe: the oracles found holes in the pages'
+/// rules (`x23-oracles`, 2026-12-31), each filed as a node of X23 and noted on W26's page. An entry
+/// leaves this list in the change that fixes its hole; a break not on it, or an entry that no longer
+/// breaks, fails the test. Attribution is by switching each hole's rule off in turn, or by a trace.
+const KNOWN: &[(&str, &[(&str, &str)])] = &[
+    // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
+    (
+        "x23-resent-clear",
+        &[
+            ("ThreeOnThree-WriteThrough-3", "P30"),
+            ("ThreeOnThree-WriteThrough-14", "P28"),
+            ("ThreeOnThree-WriteBack-3", "P30"),
+            ("ThreeOnFive-WriteThrough-6", "P33"),
+            ("TwoVolumes-WriteThrough-11", "P30"),
+        ],
+    ),
+    // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks
+    (
+        "x23-view-keeps-lifted-marks",
+        &[
+            ("ThreeOnThree-WriteThrough-5", "P28"),
+            ("ThreeOnThree-WriteThrough-11", "P30"),
+            ("ThreeOnThree-WriteBack-1", "P28"),
+            ("ThreeOnThree-WriteBack-2", "P30"),
+            ("ThreeOnThree-WriteBack-11", "P30"),
+            ("ThreeOnThree-WriteBack-11", "P33"),
+            ("ThreeOnFive-WriteThrough-6", "P28"),
+            ("ThreeOnFive-WriteThrough-9", "P28"),
+            ("TwoVolumes-WriteThrough-2", "P28"),
+        ],
+    ),
+    // marks proposed from stale views leave a group with no current position, and nothing rebuilds it
+    ("x23-marks-from-stale-views", &[("TwoVolumes-WriteThrough-1", "progress-write")]),
+    // a write carries only the newest boundary, so a slice that missed an older one keeps no copy for it
+    (
+        "x23-older-boundaries",
+        &[
+            ("ThreeOnThree-WriteThrough-3", "P33"),
+            ("ThreeOnThree-WriteThrough-6", "P33"),
+            ("ThreeOnThree-WriteBack-0", "P33"),
+            ("TwoVolumes-WriteBack-15", "P33"),
+        ],
+    ),
+    // a rebuild commits a slice whose bar is below its group's, and a touch that left it out never raises it
+    ("x23-rebuild-below-bar", &[("ThreeOnThree-WriteThrough-0", "P27")]),
+    // a rebuild commits before its target holds, durably, a write its mark excused and the copy missed
+    (
+        "x23-rebuild-races-excused-writes",
+        &[
+            ("TwoVolumes-WriteThrough-4", "P28"),
+            ("TwoVolumes-WriteThrough-6", "P28"),
+            ("TwoVolumes-WriteThrough-10", "P28"),
+        ],
+    ),
+    // breaks no hole above explains yet, to be traced
+    (
+        "x23-safe-triage",
+        &[
+            ("ThreeOnThree-WriteThrough-6", "P30"),
+            ("ThreeOnThree-WriteThrough-8", "P28"),
+            ("ThreeOnThree-WriteBack-9", "progress-write"),
+            ("ThreeOnThree-WriteBack-12", "P28"),
+            ("ThreeOnThree-WriteBack-12", "P30"),
+            ("ThreeOnThree-WriteBack-12", "P33"),
+            ("ThreeOnThree-WriteBack-13", "P33"),
+            ("ThreeOnFive-WriteThrough-4", "P33"),
+            ("ThreeOnFive-WriteThrough-9", "P33"),
+            ("ThreeOnFive-WriteThrough-12", "P28"),
+            ("ThreeOnFive-WriteBack-9", "P28"),
+            ("ThreeOnFive-WriteBack-9", "P30"),
+            ("TwoVolumes-WriteThrough-11", "progress-write"),
+            ("TwoVolumes-WriteBack-1", "P28"),
+            ("TwoVolumes-WriteBack-3", "P30"),
+            ("TwoVolumes-WriteBack-4", "progress-write"),
+            ("TwoVolumes-WriteBack-8", "P28"),
+        ],
+    ),
+];
+
+/// The safe policy breaks no property and no progress bound across a block of seeds of every
+/// configuration but those `KNOWN` names, and still breaks each of those
+#[test]
+fn the_oracles_pass_the_safe_policys_seeds() {
+    // every break, by its run and what it broke, with the oracle's words
+    let mut broken: BTreeMap<(String, String), String> = BTreeMap::new();
+    for params in configurations() {
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let verdict = VolumeWorld::replay(&schedule).judge(&params);
+            // every violation and every bound broken, named by its run
+            for violation in &verdict.violations {
+                broken.insert((name.clone(), format!("{:?}", violation.property)), violation.to_string());
+            }
+            if let Some(progress) = &verdict.progress {
+                let detail = format!("progress {} {}: {}", progress.bound, progress.limit, progress.detail);
+                broken.insert((name.clone(), format!("progress-{}", progress.bound)), detail);
+            }
+        }
+    }
+    // what is known, with the node that holds it
+    let known: BTreeMap<(String, String), &str> = KNOWN
+        .iter()
+        .flat_map(|(node, entries)| {
+            entries.iter().map(move |(run, what)| ((run.to_string(), what.to_string()), *node))
+        })
+        .collect();
+    // a break nobody filed, and a known one that no longer breaks
+    let unknown: Vec<String> = broken
+        .iter()
+        .filter(|(key, _)| !known.contains_key(*key))
+        .map(|((run, _), detail)| format!("{run}: {detail}"))
+        .collect();
+    let fixed: Vec<String> = known
+        .iter()
+        .filter(|(key, _)| !broken.contains_key(*key))
+        .map(|((run, what), node)| format!("{run}: {what} ({node})"))
+        .collect();
+    assert!(
+        unknown.is_empty() && fixed.is_empty(),
+        "the safe policy broke what no node holds:\n{}\nand no longer breaks:\n{}",
+        unknown.join("\n"),
+        fixed.join("\n")
+    );
 }
 
 /// The model is pure: serde and serde_json are the crate's only dependencies, with no build or dev

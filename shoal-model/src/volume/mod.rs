@@ -26,6 +26,19 @@
 //!   fit is skipped and counted.
 //! - [`schedule`]: the generator, the builder and saved schedules, under `schedules/volume/`.
 //!
+//! # What it checks
+//!
+//! - [`truth`]: the ground truth, rebuilt from a history alone: every row and group from the
+//!   commands they committed, what every slice holds from its `Holds` facts.
+//! - [`oracle`]: an oracle for each of P27 to P34 over a history, and [`oracle::judge`], which runs
+//!   them all.
+//! - [`progress`]: with the network healed and every node up, every write is answered, every
+//!   takeover completes and every mark is lifted within a bound.
+//!
+//! The safe policy is the pages' rules as written, and across the seeds it still breaks P27, P28,
+//! P30 and P33, and the progress bound: each break is held in `tests/volume_model.rs` by the found
+//! node of X23 whose hole explains it, or by its triage node.
+//!
 //! Bytes are not modelled: a block's content is its label. Clones, the light scrub, the
 //! forwarding of large writes and FUA are not modelled either (decided 2026-12-30).
 
@@ -37,9 +50,12 @@ pub mod history;
 pub mod holder;
 pub mod ids;
 pub mod layout;
+pub mod oracle;
 pub mod pairs;
 pub mod policy;
+pub mod progress;
 pub mod row;
 pub mod schedule;
+pub mod truth;
 pub mod world;
 pub mod writer;

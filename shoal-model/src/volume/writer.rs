@@ -155,6 +155,17 @@ pub struct Touch {
     pub copied: u32,
 }
 
+impl Touch {
+    /// Whether a timeout may mark its silent positions: it is undecided, waits on some listing, and
+    /// holds one that can be a source, from a position that did not restart; marking the last such
+    /// position would leave the group nothing current to touch or rebuild from
+    pub fn times_out(&self) -> bool {
+        self.target.is_none()
+            && self.asked.keys().any(|slice| !self.listings.contains_key(slice))
+            && self.listings.values().any(|listing| listing.restarted.is_none())
+    }
+}
+
 /// A FLUSH out at the slices written since the last
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlushState {
@@ -239,6 +250,8 @@ pub struct Writer {
     pub allocs: BTreeMap<StripeIx, AllocCount>,
     /// Each tract's newest label it wrote
     pub written: BTreeMap<Tract, Label>,
+    /// Each block's newest write it gave a label, a discard counting for every block of its stripe
+    pub latest: BTreeMap<(StripeIx, BlockIx), Label>,
     /// The host's detach, once asked
     pub detach: Option<OpId>,
     /// Every host and operator operation not yet answered
@@ -513,6 +526,7 @@ impl VolumeWorld {
             touches: BTreeMap::new(),
             touch_slices: BTreeSet::new(),
             writes: BTreeMap::new(),
+            latest: BTreeMap::new(),
             acked_prefix: 0,
             acked_above: BTreeSet::new(),
             pending: Vec::new(),
@@ -1276,11 +1290,15 @@ impl VolumeWorld {
         if !self.ready_to_serve(writer, stripe) {
             return false;
         }
+        // the buffer serves the block only while its last write is still in flight: an older write
+        // still out never answers for a newer one already acknowledged
+        let last = writer.latest.get(&(stripe, block)).copied();
         let buffered = writer
             .writes
             .values()
             .filter(|w| w.stripe == stripe && (w.discard || w.blocks.contains(&block)))
             .max_by_key(|w| w.label)
+            .filter(|w| Some(w.label) == last)
             .map(|w| if w.discard { Label::ABSENT } else { w.label });
         if let Some(label) = buffered {
             self.coverage.reads_from_buffer += 1;
@@ -1426,8 +1444,10 @@ impl VolumeWorld {
                 asked.insert(slice, pos);
             }
         }
-        // with no current position there is nothing to touch from until one is rebuilt
+        // with no current position there is nothing to touch from until one is rebuilt or the group
+        // recovered, which tells the writer nothing: it reads the group again, as a resend does
         if asked.is_empty() {
+            self.read_group(writer, writer.layout.group_of(pg));
             return;
         }
         for slice in asked.keys() {
@@ -1502,14 +1522,16 @@ impl VolumeWorld {
             return false;
         };
         let silent: Vec<Pos> = match writer.touches.get(&stripe) {
-            Some(touch) if touch.target.is_none() && !touch.listings.is_empty() && writer.active() => touch
+            Some(touch) if touch.times_out() && writer.active() => {
+                touch
                 .asked
                 .iter()
                 .filter(|(slice, _)| !touch.listings.contains_key(slice))
                 .map(|(_, pos)| *pos)
                 .collect::<BTreeSet<Pos>>()
                 .into_iter()
-                .collect(),
+                .collect()
+            }
             _ => Vec::new(),
         };
         if silent.is_empty() {
@@ -1766,6 +1788,11 @@ impl VolumeWorld {
             self.send(writer.endpoint(), Endpoint::Slice(slice), body.clone());
         }
         writer.written.insert(writer.layout.tract_of(stripe), label);
+        // the block's last write, which a read is served from the buffer for only while it is in flight
+        let touched_blocks = if discard { writer.layout.block_ids() } else { blocks.clone() };
+        for block in touched_blocks {
+            writer.latest.insert((stripe, block), label);
+        }
         writer.writes.insert(
             label.write,
             InFlight {

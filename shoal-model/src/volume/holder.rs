@@ -309,6 +309,26 @@ impl Slice {
     ///
     /// * `stripe` - The stripe
     pub fn effective(&self, stripe: StripeRef) -> Chunk {
+        self.laid(stripe, false)
+    }
+
+    /// A stripe's chunk as a crash would leave it: the applied chunk with only the synced records not
+    /// yet applied laid over it, in arrival order
+    ///
+    /// # Arguments
+    ///
+    /// * `stripe` - The stripe
+    pub fn durable(&self, stripe: StripeRef) -> Chunk {
+        self.laid(stripe, true)
+    }
+
+    /// A stripe's applied chunk with the records not yet applied laid over it, in arrival order
+    ///
+    /// # Arguments
+    ///
+    /// * `stripe` - The stripe
+    /// * `synced_only` - Whether to lay only the records the committer has synced
+    fn laid(&self, stripe: StripeRef, synced_only: bool) -> Chunk {
         let mut chunk = self
             .chunks
             .get(&stripe)
@@ -316,6 +336,10 @@ impl Slice {
             .unwrap_or_else(|| Chunk::empty(AllocCount(0)));
         let mut known = self.boundaries.get(&stripe.volume).cloned().unwrap_or_default();
         for record in &self.journal {
+            // a crash keeps only what was synced
+            if synced_only && !record.synced {
+                continue;
+            }
             // every record of the volume teaches its boundary, whatever stripe it writes
             if record.stripe.volume == stripe.volume {
                 if let Some((snapshot, boundary)) = record.boundary {
@@ -461,6 +485,12 @@ impl Slice {
                 }
                 // a write at a count below the stripe's was superseded by a later whole discard
                 if *alloc < self.effective(target).alloc {
+                    out.facts.push(Fact::Superseded {
+                        slice: self.id,
+                        stripe: target,
+                        label: *label,
+                        alloc: *alloc,
+                    });
                     out.sends.push((
                         from,
                         Body::LaneAnswer {
@@ -582,15 +612,27 @@ impl Slice {
                 blocks,
                 copies,
             } => {
+                // a copy naming a writer past the bar waits behind that writer's own deferred writes,
+                // so it is never answered while a write the writer sent the target is still held back
+                if *current > self.bar(*volume) {
+                    self.deferred.push((*volume, from, body.clone()));
+                    if self.verifying.insert(*volume) {
+                        out.sends.push((Endpoint::Row(*volume), Body::RowRead));
+                    }
+                    return;
+                }
                 let target = StripeRef::new(*volume, *stripe);
                 // a copy goes through the committer: what the journal holds is synced and applied first
                 self.sync(out);
                 self.apply_records(Some(target));
+                // the current writer is the newest the slice knows: a copier that read the row before
+                // a takeover never lowers a write the slice took from its successor
+                let current = (*current).max(self.bars.get(volume).copied().unwrap_or_default());
                 let chunk = self
                     .chunks
                     .entry(target)
                     .or_insert_with(|| Chunk::empty(AllocCount(0)));
-                chunk.copy_over(*alloc, *current, blocks, copies);
+                chunk.copy_over(*alloc, current, blocks, copies);
                 out.facts.push(Fact::Copied {
                     slice: self.id,
                     stripe: target,
@@ -682,6 +724,7 @@ impl Slice {
             Body::LaneWrite { label, .. } => label.writer,
             Body::LaneRead { writer, .. } => *writer,
             Body::List { writer, .. } => writer.unwrap_or_default(),
+            Body::Copy { current, .. } => *current,
             _ => WriterNo(0),
         }
     }

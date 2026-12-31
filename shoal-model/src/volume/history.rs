@@ -18,6 +18,7 @@ use crate::volume::ids::{
     AllocCount, BlockIx, Epoch, GroupIx, Label, PgIx, Place, Pos, SliceId, SnapshotIx, StripeIx,
     StripeRef, VolumeIx, WriterId, WriterNo,
 };
+use crate::volume::layout::BLOCKS;
 use crate::volume::row::RowCommand;
 
 /// What an operation asked for
@@ -204,6 +205,25 @@ pub struct OpRecord {
     pub outcome: Option<Outcome>,
 }
 
+/// What a slice holds of one stripe: its allocation count and every block's label
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// The allocation count
+    pub alloc: AllocCount,
+    /// Every block's label, absent for one never written
+    pub blocks: Vec<Label>,
+}
+
+impl Held {
+    /// A stripe a slice never held: every block absent at the first count
+    pub fn empty() -> Self {
+        Self {
+            alloc: AllocCount(0),
+            blocks: vec![Label::ABSENT; usize::from(BLOCKS)],
+        }
+    }
+}
+
 /// Something an actor did that the oracles judge by
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "fact", rename_all = "snake_case")]
@@ -223,6 +243,31 @@ pub enum Fact {
         /// Whether it discarded the stripe
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         discard: bool,
+    },
+    /// A slice answered a lane write `Superseded`: it is past the write's allocation count
+    Superseded {
+        /// The slice
+        slice: SliceId,
+        /// The stripe
+        stripe: StripeRef,
+        /// The write's label
+        label: Label,
+        /// The allocation count it carried
+        alloc: AllocCount,
+    },
+    /// What a slice holds of a stripe, recorded at the end of every step that changed it
+    ///
+    /// The oracles judge what slices hold by these alone, never by laying the records themselves,
+    /// so a slice that merges wrongly shows as positions that differ.
+    Holds {
+        /// The slice
+        slice: SliceId,
+        /// The stripe
+        stripe: StripeRef,
+        /// What a read sees: the chunk with every record laid over it
+        written: Held,
+        /// What a crash would leave: the chunk with the synced records alone laid over it
+        durable: Held,
     },
     /// A slice refused a lane write by name
     WriteRefused {

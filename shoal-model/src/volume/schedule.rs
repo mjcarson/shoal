@@ -161,7 +161,24 @@ pub struct VolumeParams {
     pub max_moves: u8,
     /// The weights
     pub weights: VolumeWeights,
+    /// How many steps past the calm, or past its own start, a write, a takeover or a mark has to be
+    /// answered, completed or lifted in ([`crate::volume::progress`])
+    #[serde(default = "default_progress_bound")]
+    pub progress_bound: u32,
 }
+
+/// The progress bound of a schedule saved before it was a parameter
+fn default_progress_bound() -> u32 {
+    PROGRESS_BOUND
+}
+
+/// How many steps the progress check allows past the calm, or past a piece of work's own start
+///
+/// Measured on the safe policy's sixteen seeds of each layout and durability at 2,000 steps
+/// (2026-12-31): every write, discard and mark that finished did so within 532 steps of the calm
+/// but one write, at 738. A run stops once nothing is enabled, most of them stuck or not near step
+/// 1,700, and a deadline past a run's end is never judged, so the bound is kept short of that: 600.
+pub const PROGRESS_BOUND: u32 = 600;
 
 impl VolumeParams {
     /// The parameters the tests use: a fault phase and then a calm one
@@ -174,7 +191,7 @@ impl VolumeParams {
         Self {
             layout,
             durability,
-            steps: 1500,
+            steps: 2000,
             calm_from: 1000,
             ops: 60,
             max_active: 3,
@@ -184,6 +201,7 @@ impl VolumeParams {
             max_snapshots: 2,
             max_moves: 2,
             weights: VolumeWeights::default(),
+            progress_bound: PROGRESS_BOUND,
         }
     }
 
@@ -365,8 +383,7 @@ impl VolumeWorld {
                 }
             }
             for (stripe, touch) in &writer.touches {
-                let waiting = touch.asked.keys().any(|s| !touch.listings.contains_key(s));
-                if touch.target.is_none() && !touch.listings.is_empty() && waiting {
+                if touch.times_out() {
                     enabled.touch_waits.push((*id, *stripe));
                 }
             }

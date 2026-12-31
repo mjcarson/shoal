@@ -59,6 +59,27 @@ pub enum Property {
     P17,
     /// A strong read observes every write acknowledged before it began (C6)
     Linearizable,
+    /// Barred writers, cut a stripe at a time: no write of a superseded writer is accepted at a
+    /// current position of a stripe its successor touched, nor anywhere once its takeover completes
+    P27,
+    /// Durable at acknowledgement: every current position holds a write, at least `k + f` of them,
+    /// and it survives every crash within the redundancy
+    P28,
+    /// One write a block, never older than a write the reader's writer acknowledged or read
+    P29,
+    /// Quiet stripes agree: a stripe with nothing in flight in a clean tract holds the same labels at
+    /// every current position
+    P30,
+    /// The successor sees every acknowledged write, and only blocks some writer wrote
+    P31,
+    /// Writes follow their placement group: a write acknowledged during a move is on the arrival
+    P32,
+    /// Snapshots are cuts: a complete snapshot holds the newest write at or below its boundary and
+    /// never changes
+    P33,
+    /// Discard and reallocation: a discarded block reads zeros, and a stripe written after a discard
+    /// never shows its former blocks
+    P34,
 }
 
 impl fmt::Display for Property {

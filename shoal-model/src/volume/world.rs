@@ -18,9 +18,9 @@ use crate::volume::coverage::VolumeCoverage;
 use crate::volume::drivers::{Driver, SnapReader};
 use crate::volume::event::{Body, Endpoint, Message, VolumeEvent};
 use crate::volume::group::{GroupCommand, TabletGroup};
-use crate::volume::history::{Fact, VolumeHistory};
+use crate::volume::history::{Fact, Held, VolumeHistory};
 use crate::volume::holder::{Node, Slice, SliceOut};
-use crate::volume::ids::{GroupIx, HostId, Place, SliceId, VolumeIx};
+use crate::volume::ids::{GroupIx, HostId, Place, SliceId, StripeRef, VolumeIx};
 use crate::volume::layout::VolumeLayout;
 use crate::volume::policy::VolumePolicy;
 use crate::volume::row::{Durability, RowCommand, RowGroup};
@@ -93,6 +93,10 @@ pub struct VolumeWorld {
     pub skipped: u32,
     /// Messages to send at the end of this step
     pub outbox: Vec<Message>,
+    /// What each slice was last recorded holding of each stripe, written and durable
+    pub held: BTreeMap<(SliceId, StripeRef), (Held, Held)>,
+    /// The slices this step handed something to, whose holdings are recorded at its end
+    pub touched: BTreeSet<SliceId>,
 }
 
 /// What replaying a volume schedule produced
@@ -175,6 +179,8 @@ impl VolumeWorld {
             coverage: VolumeCoverage::default(),
             skipped: 0,
             outbox: Vec::new(),
+            held: BTreeMap::new(),
+            touched: BTreeSet::new(),
         }
     }
 
@@ -340,6 +346,8 @@ impl VolumeWorld {
         if !applied {
             self.skipped += 1;
         }
+        // what every slice the step touched now holds is a fact, where it changed
+        self.record_holds();
         // what the step sent goes on the network
         for msg in std::mem::take(&mut self.outbox) {
             if self.net.known.insert(msg.clone()) {
@@ -349,6 +357,40 @@ impl VolumeWorld {
         }
         self.step += 1;
         applied
+    }
+
+    /// Record what every slice this step touched holds of each stripe, where it changed since the
+    /// last record
+    fn record_holds(&mut self) {
+        let layout = self.layout();
+        // every stripe of every volume, since a slice may hold any of them
+        let stripes: Vec<StripeRef> = layout
+            .volume_ids()
+            .into_iter()
+            .flat_map(|volume| layout.stripe_ids().into_iter().map(move |stripe| StripeRef::new(volume, stripe)))
+            .collect();
+        for slice in std::mem::take(&mut self.touched) {
+            for stripe in &stripes {
+                // what a read sees, and what a crash would leave
+                let state = &self.slices[&slice];
+                let written = state.effective(*stripe);
+                let durable = state.durable(*stripe);
+                let now = (
+                    Held { alloc: written.alloc, blocks: written.blocks },
+                    Held { alloc: durable.alloc, blocks: durable.blocks },
+                );
+                // a stripe never recorded is held empty
+                let before = self
+                    .held
+                    .get(&(slice, *stripe))
+                    .cloned()
+                    .unwrap_or_else(|| (Held::empty(), Held::empty()));
+                if now != before {
+                    self.held.insert((slice, *stripe), now.clone());
+                    self.fact(Fact::Holds { slice, stripe: *stripe, written: now.0, durable: now.1 });
+                }
+            }
+        }
     }
 
     /// Deliver a message, if it was sent and can cross the network now
@@ -477,6 +519,7 @@ impl VolumeWorld {
             .get_mut(&slice)
             .expect("every slice exists")
             .receive(msg.from, &msg.body, &mut out);
+        self.touched.insert(slice);
         self.slice_out(slice, out);
     }
 
@@ -538,6 +581,7 @@ impl VolumeWorld {
         }
         let mut out = SliceOut::default();
         state.sync(&mut out);
+        self.touched.insert(slice);
         self.slice_out(slice, out);
         true
     }
@@ -554,6 +598,7 @@ impl VolumeWorld {
             return false;
         }
         state.apply_records(None);
+        self.touched.insert(slice);
         true
     }
 
@@ -572,6 +617,7 @@ impl VolumeWorld {
         state.up = false;
         for slice in state.slices.clone() {
             self.slices.get_mut(&slice).expect("every slice exists").crash();
+            self.touched.insert(slice);
         }
         self.coverage.crashes += 1;
         self.fact(Fact::Crashed { node });

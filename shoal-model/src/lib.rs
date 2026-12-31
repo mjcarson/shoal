@@ -34,8 +34,10 @@
 //! table's groups as atomic objects, slices that journal and apply by label, writers with their
 //! bars, marks and tracts, and the placement groups' rebuild and move. It shares only the seeded
 //! generator and the identifiers of an operation and a node, and will save its schedules under
-//! `schedules/volume/`; its oracles, P27 to P34 of `docs/src/future-work/volumes/contract.md`,
-//! are still to come.
+//! `schedules/volume/`. Its oracles judge a history against P27 to P34 of
+//! `docs/src/future-work/volumes/contract.md` from what every slice was recorded to hold, with a
+//! progress check beside them; across the seeds its safe policy, the pages' rules as written, still
+//! breaks what the holes filed under X23 explain.
 //!
 //! [`bytes`] is the byte ledger S16 asks the fixture for (M11): a test records every range of an
 //! object it writes, with a checksum of each granule and the outcome it was told, and every read

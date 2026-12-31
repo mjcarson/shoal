@@ -397,12 +397,36 @@ impl VolumeWorld {
                     self.driver_done(driver.clone(), Outcome::Declined(Declined::NotRebuilt));
                     return false;
                 }
-                let all_restarted = state.pos_ids().iter().all(|p| state.marks.get(p).is_some_and(|m| m.restarted));
-                if all_restarted {
-                    // a write-back group that restarted whole is recovered from all its positions
+                let restarted: Vec<Pos> =
+                    state.pos_ids().into_iter().filter(|p| state.marks.get(p).is_some_and(|m| m.restarted)).collect();
+                let none_current = state.pos_ids().iter().all(|p| !state.current(*p));
+                if none_current && !restarted.is_empty() {
+                    // a write-back group left nothing current by restarts is recovered from every
+                    // position current at the last completed flush: those marked for a restart, and
+                    // any marked missed only past the newest flush their marks name; a position marked
+                    // before that flush takes no part (W17)
+                    let mut flushed: BTreeMap<VolumeIx, Label> = BTreeMap::new();
+                    for pos in &restarted {
+                        for (volume, label) in &state.marks[pos].since {
+                            let newest = flushed.entry(*volume).or_default();
+                            *newest = (*newest).max(*label);
+                        }
+                    }
+                    let takes_part = |pos: &Pos| match state.marks.get(pos) {
+                        Some(mark) if !mark.restarted => mark
+                            .since
+                            .iter()
+                            .all(|(volume, label)| *label > flushed.get(volume).copied().unwrap_or_default()),
+                        _ => true,
+                    };
                     driver.recover = true;
-                    driver.sources = state.positions.iter().copied().collect();
-                    driver.targets = driver.sources.clone();
+                    driver.sources = state
+                        .pos_ids()
+                        .into_iter()
+                        .filter(|pos| takes_part(pos))
+                        .map(|pos| state.positions[usize::from(pos.0)])
+                        .collect();
+                    driver.targets = restarted.iter().map(|pos| state.positions[usize::from(pos.0)]).collect();
                 } else {
                     driver.sources = state
                         .pos_ids()
@@ -564,7 +588,13 @@ impl VolumeWorld {
         let cmd = match driver.task {
             Task::Rebuild { .. } if driver.recover => GroupCommand::RecoverAll {
                 pg: driver.pg,
-                positions: state.pos_ids().into_iter().map(|p| (p, state.versions[usize::from(p.0)])).collect(),
+                // the recovery lifts the restart marks; a position marked missed stays to be rebuilt
+                positions: state
+                    .pos_ids()
+                    .into_iter()
+                    .filter(|p| state.marks.get(p).is_some_and(|m| m.restarted))
+                    .map(|p| (p, state.versions[usize::from(p.0)]))
+                    .collect(),
                 epoch: state.epoch,
             },
             Task::Rebuild { pos } => GroupCommand::RebuildCommit {
