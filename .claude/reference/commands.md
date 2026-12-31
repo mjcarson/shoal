@@ -12,7 +12,7 @@ Paths are from the repository's root. Add a new command here under its area, nev
 5. Object reads, lanes, WAL modes and sockets (F96 to F113)
 6. Conditional writes, cancels, connections, storage faults, the WAL and the control plane
 7. Spikes: Q1/Q13, X4, X5, X2, X21 and M27's order index
-8. Spikes: X6, X7, X10, M12's buckets, X3, X8 and X24
+8. Spikes: X6, X7, X10, M12's buckets, X3, X8, X24 and X25
 9. Scans spikes and lab runs: X16 to X19, M23's exit and its items, X44, O156, X20 and O161
 10. Spikes: the object load (X9's successor) and X11 to X15
 11. Deploying, the TMDB example and shoaladm bench
@@ -1048,7 +1048,7 @@ python3 -I shoal-spike-scan/results/i434-report.py --records shoal-spike-scan/re
 
 ```
 
-## 8. Spikes: X6, X7, X10, M12's buckets, X3, X8 and X24
+## 8. Spikes: X6, X7, X10, M12's buckets, X3, X8, X24 and X25
 
 ```bash
 # the X6 spike: S6's device store measured on a filesystem as a slice's executor drives it - a
@@ -1187,7 +1187,7 @@ target/lab/x8/znver1/release/x8 report shoal-spike-small/results/x8.json        
 # a miss or a mismatch exits non-zero after the report (stderr, and JSON at --out). The lab run is
 # x24-run (below); the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
 CARGO_TARGET_DIR=target/lab/x24/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo build --release -p shoal-spike-lane --bins --examples
-reef test -p shoal-spike-lane                                    # 34 tests, every holder in process under target/
+reef test -p shoal-spike-lane                                    # ~~34~~ 44 tests (X25), every holder in process under target/
 target/lab/x24/znver1/release/x24-holder --listen 127.0.0.1:13500 --dir /optane/x24-holder-<date> \
     --ring-bytes 67108864 --io-memory 16777216               # add --in-place-sync batch, or --cert --key --ca
 target/lab/x24/znver1/release/examples/holder_check --addr 127.0.0.1:13500   # a write, flush and read back
@@ -1220,6 +1220,31 @@ sh shoal-spike-lane/results/x24-lab.sh stop           # ends it early, the hosts
 sh shoal-spike-lane/results/x24-lab.sh fetch          # x24-report.md, copied into shoal-spike-lane/results
 sh shoal-spike-lane/results/x24-lab.sh teardown && sh shoal-spike-lane/results/x24-lab.sh verify
 python3 -I shoal-spike-lane/results/x24-report.py ../shoal-benchmarks/shoal-spike-lane/results/x24   # medians, ranges, verdicts
+
+# the X25 spike (a volume pool's geometry, 2026-12-31) on the same crate: x24-holder --geometry 1m4k
+# (X24's, the default: 1 MiB stripes of 4 KiB units, two entry blocks), 4m64k (4 MiB stripes of
+# 64 KiB units, a label a block and a crc64 a unit, five entry blocks; an apply reads each unit it
+# lays a block into and does not lay whole once another of its blocks was written, and a read reads
+# and verifies whole units) or 4m4k (4 MiB stripes of 4 KiB units, seven entry blocks). A run still
+# names at most 256 blocks (MAX_FRAME unchanged), so a 4 MiB stripe is read in four; a holder refuses
+# a run past its own stripe and a chunk of another geometry. Its stats name its geometry and count
+# apply_reads, apply_read_bytes and device_read_bytes. x24-writer --geometry must match every holder's
+# (refused before anything is sent); --place fill writes the volume in order, every block once (whole
+# stripes, so --blocks divides the stripe: precondition with --blocks 256); --op read times random
+# --blocks reads at --depth, each block's label set and bytes its label's (a filled volume only;
+# fan alone, never fill). x25-list times a chunks directory's listing as W20's rebuild, backfill and
+# light scrub read it: each chunk's header and entry blocks in one O_DIRECT read, --depth at a time on
+# one executor (--cpu), seconds a stripe and a TiB, bytes read, labels found and st_blocks against
+# length; run it on a directory no holder writes, after drop_caches, for a cold listing. The design is
+# docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry
+target/lab/x25/znver1/release/x24-holder --listen 127.0.0.1:13510 --dir /optane/x25/4m64k --geometry 4m64k \
+    --ring-bytes 67108864 --io-memory 16777216
+target/lab/x25/znver1/release/x24-writer --holder g=127.0.0.1:13510 --geometry 4m64k --place fill \
+    --blocks 256 --stripes 2048 --mode back --depth 8 --writes 8192 --skip-read-back   # 8 GiB, every block once
+target/lab/x25/znver1/release/x24-writer --holder g=127.0.0.1:13510 --geometry 4m64k --op read \
+    --blocks 1 --stripes 2048 --depth 32 --warmup 5 --window 20 --out read.json
+sync && echo 3 | sudo tee /proc/sys/vm/drop_caches
+target/lab/x25/znver1/release/x25-list --dir /optane/x25/4m64k/chunks --geometry 4m64k --depth 32 --cpu 17 --out list.json
 
 ```
 

@@ -382,7 +382,16 @@ go through `shoal`.**
   under one writer number, each placed by its number alone, fanned out to every holder or forwarded
   through one, write-through or write-back with a flush every N, latencies by position in an
   hdrhistogram (`src/stats.rs`), each holder's counters and the host's link read around the run,
-  and every block read back from every holder against the run replayed. The frames
+  and every block read back from every holder against the run replayed. Since 2026-12-31 X25
+  ([a volume pool's geometry](docs/src/future-work/volumes/spikes.md#x25-a-volume-pools-geometry))
+  runs it at three geometries (`wire::Geometry`, a holder's `--geometry`): `1m4k` (the above),
+  `4m64k` (64 units of 64 KiB, a chunk's entries format 2, the 16 labels and the crc64 of a unit, 264 B,
+  15 to an entry block; an apply reads each unit it lays into and does not lay whole, a read verifies
+  whole units) and `4m4k` (1,024 units of 4 KiB, seven entry blocks). A chunk's header names its
+  format, unit and units, and a holder refuses another's; `BLOCKS` (256) stays the most a run names
+  and `MAX_STRIPE_BLOCKS` (1,024) the farthest. The writer fills a volume in order and times reads
+  (`--place fill`, `--op read`), and `x25-list` (`src/list.rs`) times a chunks directory's listing,
+  every chunk's header and entry blocks in one direct read. The frames
   (`src/wire.rs`) are the spike's, not the product's. A workspace member, since it adds no crate to
   the lockfile; thrown away like every spike's code
 - **shoal-spike-scan** - The X16 spike ([the walk beside the foreground](docs/src/future-work/scans/walk-beside-the-foreground.md)):
