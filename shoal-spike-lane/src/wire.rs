@@ -12,13 +12,19 @@
 //! - `Read`: blocks of one stripe ([`ReadHead`]), answered `ReadOut`: each block's label, then
 //!   each block's bytes;
 //! - `Stats` and `Probe`: the holder's counters ([`HolderStats`]), and its device's sync floor;
+//! - `Forward`: a write and the peers it goes on to ([`ForwardHead`]), journalled by the holder
+//!   that takes it and sent on to each peer as a `Write` frame, answered `Forwarded` once every
+//!   position has answered or failed ([`ForwardOut`]), as
+//!   [W17's forwarding](../../docs/src/future-work/volumes/writer-lane.md#forwarding-large-writes-optional)
+//!   has a holder do it;
 //! - `Error`: a request refused, with why.
 //!
 //! Every head is fixed little endian, never an archive, and every count is capped before anything
 //! is sized by it: a frame's length by [`MAX_FRAME`], a write's or a read's blocks by the stripe, a
-//! probe's count by [`MAX_PROBES`].
+//! probe's count by [`MAX_PROBES`], a forward's peers and its answer's positions by [`MAX_PEERS`].
 
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 /// The version byte every frame carries, far past any version Shoal's wire has had (39 today)
 pub const VERSION: u8 = 0xA4;
@@ -47,6 +53,12 @@ pub const PORT: u16 = 13_500;
 
 /// The most overwrites and syncs one probe takes
 pub const MAX_PROBES: u32 = 10_000;
+
+/// The most peers one forward names: a slice of eight holders, the forwarding one and seven more
+///
+/// A whole stripe's forward to seven peers is its head (8 bytes and 24 a peer), the write's head and
+/// its blocks, 240 bytes past a stripe, so it still fits [`MAX_FRAME`].
+pub const MAX_PEERS: u32 = 7;
 
 /// A write's flag: answer only once the journal's sync covers it, write-through for this write
 pub const FUA: u32 = 1;
@@ -80,6 +92,10 @@ pub enum Kind {
     ProbeOut = 10,
     /// A request refused, with why
     Error = 11,
+    /// A write to journal here and send on to the peers it names
+    Forward = 12,
+    /// Each position's answer to a forward: this holder's, then each peer's in the order named
+    Forwarded = 13,
 }
 
 impl Kind {
@@ -103,6 +119,8 @@ impl Kind {
             9 => Kind::Probe,
             10 => Kind::ProbeOut,
             11 => Kind::Error,
+            12 => Kind::Forward,
+            13 => Kind::Forwarded,
             _ => return None,
         })
     }
@@ -593,6 +611,336 @@ impl Request {
     }
 }
 
+/// One peer's entry in a forward's head: its address as IPv6, an IPv4 address mapped into it, its
+/// port, then reserved bytes
+///
+/// # Arguments
+///
+/// * `addr` - The peer's address
+fn encode_peer(addr: &SocketAddr) -> [u8; ForwardHead::PEER_LEN] {
+    let mut out = [0u8; ForwardHead::PEER_LEN];
+    // every address as sixteen bytes, so an entry has one length whatever its family
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) => v6,
+    };
+    out[..16].copy_from_slice(&ip.octets());
+    out[16..18].copy_from_slice(&addr.port().to_le_bytes());
+    out
+}
+
+/// A peer's address from its entry, refusing port zero, which nothing can be dialled at
+///
+/// # Arguments
+///
+/// * `bytes` - The entry's bytes
+fn decode_peer(bytes: &[u8]) -> Result<SocketAddr, String> {
+    let mut cursor = Cursor::new(bytes);
+    let ip = Ipv6Addr::from(cursor.take::<16>()?);
+    let port = u16::from_le_bytes(cursor.take::<2>()?);
+    // a peer is dialled, so its port is never zero
+    if port == 0 {
+        return Err(format!("a peer at {ip} names port 0"));
+    }
+    // an IPv4 address mapped into IPv6 is dialled as IPv4, as the writer named it
+    let ip = ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4);
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// What a forward names before its write: the peers the holder that takes it sends the write on to
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0..4 | peers, at most [`MAX_PEERS`] |
+/// | 4..8 | reserved, zero |
+/// | 8.. | an entry a peer, 24 bytes: its address (16, IPv6 or IPv4 mapped), its port (2), reserved (6) |
+///
+/// The frame's body is this head, then the write's [`WriteHead`] and its blocks, exactly as a
+/// `Write` frame's body ([`ForwardHead::check_body`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardHead {
+    /// The peers the write goes on to, in the order their positions are answered
+    pub peers: Vec<SocketAddr>,
+}
+
+impl ForwardHead {
+    /// The length of the head before its entries
+    pub const FIXED_LEN: usize = 8;
+
+    /// The length of one peer's entry
+    pub const PEER_LEN: usize = 24;
+
+    /// A forward's head naming peers
+    ///
+    /// # Arguments
+    ///
+    /// * `peers` - The peers, in the order their positions are answered
+    #[must_use]
+    pub fn new(peers: Vec<SocketAddr>) -> Self {
+        ForwardHead { peers }
+    }
+
+    /// The head's length on the wire, its entries included
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        Self::FIXED_LEN + Self::PEER_LEN * self.peers.len()
+    }
+
+    /// The head as its bytes
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        // the count and the reserved word, then an entry a peer
+        let count = u32::try_from(self.peers.len()).expect("a forward's peers fit a u32");
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        for peer in &self.peers {
+            out.extend_from_slice(&encode_peer(peer));
+        }
+        out
+    }
+
+    /// How many entries a head's fixed bytes say follow, capped before anything is sized by it
+    ///
+    /// # Arguments
+    ///
+    /// * `fixed` - The head's first eight bytes
+    ///
+    /// # Errors
+    ///
+    /// When the count is past [`MAX_PEERS`].
+    pub fn peer_count(fixed: &[u8; Self::FIXED_LEN]) -> Result<usize, String> {
+        let count = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
+        // the count sizes the entries read next, so it is capped first
+        if count > MAX_PEERS {
+            return Err(format!("a forward to {count} peers is past {MAX_PEERS}"));
+        }
+        Ok(count as usize)
+    }
+
+    /// A head from its bytes, its fixed part and exactly the entries it counts
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The head's bytes
+    ///
+    /// # Errors
+    ///
+    /// When the head is short or longer than its entries, counts past [`MAX_PEERS`], or names
+    /// a peer at port zero.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        // the fixed part, and the count it names capped
+        let fixed: [u8; Self::FIXED_LEN] = bytes
+            .get(..Self::FIXED_LEN)
+            .ok_or_else(|| format!("a forward's head of {} bytes is short", bytes.len()))?
+            .try_into()
+            .expect("eight bytes");
+        let count = Self::peer_count(&fixed)?;
+        // exactly the entries it counts, nothing short and nothing after
+        let expected = Self::FIXED_LEN + count * Self::PEER_LEN;
+        if bytes.len() != expected {
+            return Err(format!("a forward's head of {} bytes names {count} peers, {expected} bytes", bytes.len()));
+        }
+        let peers = bytes[Self::FIXED_LEN..]
+            .chunks_exact(Self::PEER_LEN)
+            .map(decode_peer)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ForwardHead { peers })
+    }
+
+    /// Refuse a forward frame whose length is not this head, a write's head and its blocks
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - The write's head
+    /// * `len` - The frame's body length
+    ///
+    /// # Errors
+    ///
+    /// When the length does not match.
+    pub fn check_body(&self, head: &WriteHead, len: u32) -> Result<(), String> {
+        // this head, the write's head and exactly the blocks it names
+        let expected = self.encoded_len() + WriteHead::LEN + head.payload_len();
+        if len as usize != expected {
+            return Err(format!(
+                "a forward frame of {len} bytes names {} peers and {} blocks, {expected} bytes",
+                self.peers.len(),
+                head.blocks
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What became of a forward at one position
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PositionStatus {
+    /// Journalled, and synced first when the write was marked FUA
+    Written = 1,
+    /// The position answered with an error, or something other than `Written`
+    Refused = 2,
+    /// The peer could not be dialled, or its lane failed before it answered
+    Unreachable = 3,
+}
+
+impl PositionStatus {
+    /// The status a word names
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The word
+    #[must_use]
+    pub fn from_u32(word: u32) -> Option<Self> {
+        // every status a forward answers, and nothing else
+        Some(match word {
+            1 => PositionStatus::Written,
+            2 => PositionStatus::Refused,
+            3 => PositionStatus::Unreachable,
+            _ => return None,
+        })
+    }
+
+    /// The status's name, as a report writes it
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            PositionStatus::Written => "written",
+            PositionStatus::Refused => "refused",
+            PositionStatus::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// One position's answer to a forward
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    /// What became of the write there
+    pub status: PositionStatus,
+    /// From the forward's last payload byte read to this position's answer, or its failure, in
+    /// nanoseconds by the forwarding holder's clock
+    pub took_ns: u64,
+}
+
+/// A forward's answer: a position for the forwarding holder, then one a peer in the order named
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0..4 | positions, at most [`MAX_PEERS`] and one |
+/// | 4..8 | reserved, zero |
+/// | 8.. | 16 bytes a position: its status (4, [`PositionStatus`]), reserved (4), `took_ns` (8) |
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardOut {
+    /// Position 0 is the forwarding holder, then the peers in the order the forward named them
+    pub positions: Vec<Position>,
+}
+
+impl ForwardOut {
+    /// The length of the answer before its positions
+    pub const FIXED_LEN: usize = 8;
+
+    /// The length of one position
+    pub const POSITION_LEN: usize = 16;
+
+    /// The answer as its bytes
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::FIXED_LEN + Self::POSITION_LEN * self.positions.len());
+        // the count and the reserved word, then each position
+        let count = u32::try_from(self.positions.len()).expect("a forward's positions fit a u32");
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        for position in &self.positions {
+            out.extend_from_slice(&(position.status as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&position.took_ns.to_le_bytes());
+        }
+        out
+    }
+
+    /// An answer from its bytes, holding as many positions as the forward named
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The answer's body
+    /// * `expected` - The positions the forward named: its peers and one
+    ///
+    /// # Errors
+    ///
+    /// When the count is past the cap or is not the one expected, the body is not exactly its
+    /// positions, or a status is one no forward answers.
+    pub fn decode(body: &[u8], expected: usize) -> Result<Self, String> {
+        let mut cursor = Cursor::new(body);
+        let count = cursor.u32()?;
+        let _reserved = cursor.u32()?;
+        // the count sizes the positions, so it is capped and matched before anything else
+        if count > MAX_PEERS + 1 {
+            return Err(format!("a forward's answer of {count} positions is past {}", MAX_PEERS + 1));
+        }
+        if count as usize != expected {
+            return Err(format!("a forward's answer of {count} positions where {expected} were named"));
+        }
+        let len = Self::FIXED_LEN + Self::POSITION_LEN * count as usize;
+        if body.len() != len {
+            return Err(format!("a forward's answer of {} bytes holds {count} positions, {len} bytes", body.len()));
+        }
+        // each position's status, known, and its time
+        let mut positions = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let word = cursor.u32()?;
+            let status = PositionStatus::from_u32(word).ok_or_else(|| format!("a position's status {word}"))?;
+            let _reserved = cursor.u32()?;
+            positions.push(Position {
+                status,
+                took_ns: cursor.u64()?,
+            });
+        }
+        Ok(ForwardOut { positions })
+    }
+}
+
+/// A forward as one whole frame: its head, then the write's head and its blocks
+///
+/// # Arguments
+///
+/// * `forward` - The peers it names
+/// * `head` - The write's head
+/// * `payload` - Its blocks, exactly as many bytes as the head names
+#[must_use]
+pub fn forward_frame(forward: &ForwardHead, head: &WriteHead, payload: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(payload.len(), head.payload_len(), "the payload is the blocks the head names");
+    let body = forward.encoded_len() + WriteHead::LEN + payload.len();
+    let mut out = Vec::with_capacity(HEADER_LEN + body);
+    // the header, the peers, the write's head, then its blocks
+    out.extend_from_slice(&Header::new(Kind::Forward, body).encode());
+    out.extend_from_slice(&forward.encode());
+    out.extend_from_slice(&head.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A forward as one whole frame, its blocks made into the frame from its stripe and its label, as
+/// [`made_write_frame`] makes a write's
+///
+/// # Arguments
+///
+/// * `forward` - The peers it names
+/// * `head` - The write's head
+#[must_use]
+pub fn made_forward_frame(forward: &ForwardHead, head: &WriteHead) -> Vec<u8> {
+    let len = head.payload_len();
+    let body = forward.encoded_len() + WriteHead::LEN + len;
+    let mut out = Vec::with_capacity(HEADER_LEN + body);
+    // the header, the peers and the write's head, then the blocks made in place behind them
+    out.extend_from_slice(&Header::new(Kind::Forward, body).encode());
+    out.extend_from_slice(&forward.encode());
+    out.extend_from_slice(&head.encode());
+    let start = out.len();
+    out.resize(start + len, 0);
+    crate::bytes::fill_blocks(head.volume, head.stripe, head.label, head.first, &mut out[start..]);
+    out
+}
+
 /// A write as one whole frame: its head, then its blocks
 ///
 /// # Arguments
@@ -769,6 +1117,17 @@ holder_stats! {
     ktls,
     /// Whether applies share one flush: one or zero
     batched,
+    /// Forwards answered: writes this holder journalled and sent on to the peers they named
+    forwards,
+    /// Copies of forwarded writes sent whole on a lane to a peer
+    forward_copies,
+    /// Bytes of those copies, frames whole: what forwarding put on this holder's link
+    forward_bytes,
+    /// Positions of forwards not written: a peer that refused or could not be reached, or this
+    /// holder's own journal write failing
+    forward_misses,
+    /// Lanes this holder opened to its peers, for forwards
+    peer_lanes,
 }
 
 impl HolderStats {
@@ -948,7 +1307,7 @@ mod tests {
         let fields: Vec<u64> = (1..=HolderStats::NAMES.len() as u64).collect();
         let stats = HolderStats::from_fields(&fields);
         assert_eq!(stats.writes, 1);
-        assert_eq!(stats.batched, HolderStats::NAMES.len() as u64);
+        assert_eq!(stats.peer_lanes, HolderStats::NAMES.len() as u64);
         assert_eq!(HolderStats::decode(&stats.encode()), Ok(stats));
         let probe = ProbeOut { p50_ns: 81_000, max_ns: 99_000 };
         assert_eq!(ProbeOut::decode(&probe.encode()), Ok(probe));
@@ -1001,6 +1360,100 @@ mod tests {
         assert!(Request::decode(Kind::Written, &[]).is_err());
         assert!(Request::decode(Kind::Write, &[]).is_err());
         assert!(HolderStats::decode(&[0u8; 8]).is_err());
+    }
+
+    /// A forward's head, its frame and its answer come back as they were sent, an IPv4 peer as IPv4
+    /// and an IPv6 peer as IPv6
+    #[test]
+    fn forward_frames_round_trip() {
+        // a head naming the most peers, of both families
+        let mut peers: Vec<SocketAddr> = (0..MAX_PEERS - 1)
+            .map(|index| format!("172.16.2.{}:{}", index + 4, PORT + index as u16).parse().expect("an address"))
+            .collect();
+        peers.push("[fd00::5]:13507".parse().expect("an address"));
+        let forward = ForwardHead::new(peers.clone());
+        let bytes = forward.encode();
+        assert_eq!(bytes.len(), forward.encoded_len());
+        assert_eq!(bytes.len(), ForwardHead::FIXED_LEN + ForwardHead::PEER_LEN * MAX_PEERS as usize);
+        assert_eq!(ForwardHead::peer_count(bytes[..8].try_into().expect("eight")), Ok(MAX_PEERS as usize));
+        assert_eq!(ForwardHead::decode(&bytes), Ok(forward.clone()));
+        assert!(ForwardHead::decode(&bytes).expect("a head").peers[0].is_ipv4());
+        // a whole stripe's forward to every peer still fits a frame, made in place or copied
+        let head = WriteHead {
+            flags: FUA,
+            ..WriteHead::new(2, 77, 0, BLOCKS, Label::new(7, 1042))
+        };
+        let frame = made_forward_frame(&forward, &head);
+        let (header, body) = split(&frame);
+        assert_eq!(header.kind, Kind::Forward);
+        assert!(header.len <= MAX_FRAME, "{} past {MAX_FRAME}", header.len);
+        let decoded = ForwardHead::decode(&body[..forward.encoded_len()]).expect("the forward's head");
+        assert_eq!(decoded, forward);
+        let write = &body[forward.encoded_len()..];
+        assert_eq!(WriteHead::decode(&write[..WriteHead::LEN]), Ok(head));
+        assert_eq!(decoded.check_body(&head, header.len), Ok(()));
+        assert_eq!(forward_frame(&forward, &head, &write[WriteHead::LEN..]), frame, "made in place or copied");
+        assert_eq!(&made_write_frame(&head)[HEADER_LEN..], write, "the write a forward carries is a write's body");
+        // an answer of every status
+        let out = ForwardOut {
+            positions: vec![
+                Position { status: PositionStatus::Written, took_ns: 41_000 },
+                Position { status: PositionStatus::Refused, took_ns: 1 },
+                Position { status: PositionStatus::Unreachable, took_ns: u64::MAX },
+            ],
+        };
+        assert_eq!(ForwardOut::decode(&out.encode(), 3), Ok(out));
+        let empty = ForwardHead::new(Vec::new());
+        assert_eq!(ForwardHead::decode(&empty.encode()), Ok(empty));
+    }
+
+    /// A forward naming peers past the cap, a head or answer whose length does not match its count,
+    /// a peer at port zero, or an answer of an unknown status or another count, is refused before
+    /// anything is sized by it
+    #[test]
+    fn bad_forwards_are_refused() {
+        let peer: SocketAddr = "127.0.0.1:13501".parse().expect("an address");
+        let forward = ForwardHead::new(vec![peer; 2]);
+        let bytes = forward.encode();
+        // a count past the cap, though the bytes behind it would hold it
+        let mut past = ForwardHead::new(vec![peer; MAX_PEERS as usize + 1]).encode();
+        assert!(ForwardHead::peer_count(past[..8].try_into().expect("eight")).is_err());
+        assert!(ForwardHead::decode(&past).is_err());
+        past[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(ForwardHead::decode(&past).is_err());
+        // entries short of the count, or bytes past them
+        assert!(ForwardHead::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(ForwardHead::decode(&bytes[..4]).is_err());
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(ForwardHead::decode(&long).is_err());
+        // a peer at port zero
+        let zero = ForwardHead::new(vec!["127.0.0.1:0".parse().expect("an address")]);
+        assert!(ForwardHead::decode(&zero.encode()).is_err());
+        // a frame whose length is not the head, the write's head and its blocks
+        let head = WriteHead::new(1, 2, 0, 4, Label::new(7, 1));
+        let len = (forward.encoded_len() + WriteHead::LEN + head.payload_len()) as u32;
+        assert!(forward.check_body(&head, len).is_ok());
+        assert!(forward.check_body(&head, len - 1).is_err());
+        assert!(forward.check_body(&head, len + BLOCK as u32).is_err());
+        assert!(forward.check_body(&head, (WriteHead::LEN + head.payload_len()) as u32).is_err());
+        // an answer past the cap, of another count, of the wrong length or of an unknown status
+        let out = ForwardOut {
+            positions: vec![Position { status: PositionStatus::Written, took_ns: 5 }; 3],
+        };
+        let answer = out.encode();
+        assert!(ForwardOut::decode(&answer, 2).is_err());
+        assert!(ForwardOut::decode(&answer[..answer.len() - 1], 3).is_err());
+        let mut past = answer.clone();
+        past[..4].copy_from_slice(&(MAX_PEERS + 2).to_le_bytes());
+        assert!(ForwardOut::decode(&past, (MAX_PEERS + 2) as usize).is_err());
+        let mut unknown = answer.clone();
+        unknown[8..12].copy_from_slice(&9u32.to_le_bytes());
+        assert!(ForwardOut::decode(&unknown, 3).is_err());
+        assert!(ForwardOut::decode(&[], 0).is_err());
+        // a forward and its answer are not requests
+        assert!(Request::decode(Kind::Forward, &[]).is_err());
+        assert!(Request::decode(Kind::Forwarded, &[]).is_err());
     }
 
     /// Labels order writer number first, then write number, and `(0, 0)` is below every write

@@ -6,9 +6,11 @@
 //! a TCP connection, Nagle off, and when certificates are given its handshake rustls's and its
 //! records the kernel's (`shoal::client::tls::connect`), presenting a leaf the holder checks against
 //! the authority it was issued by. A holder gets a pool of lanes, enough that no request waits for
-//! one while another is busy. x24-writer, X27 and X35 drive the holder through [`Pool`].
+//! one while another is busy. x24-writer, X27 and X35 drive the holder through [`Pool`], and a
+//! writer forwards through one holder with [`Pool::forward`].
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use color_eyre::eyre::{bail, eyre, WrapErr};
@@ -19,9 +21,38 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
 use crate::wire::{
-    decode_read_out, write_frame, Header, HolderStats, Kind, Label, ProbeOut, ReadHead, Request, WriteHead, FUA,
-    HEADER_LEN,
+    decode_read_out, forward_frame, write_frame, ForwardHead, ForwardOut, Header, HolderStats, Kind, Label, Position,
+    ProbeOut, ReadHead, Request, WriteHead, FUA, HEADER_LEN,
 };
+
+/// A program's lanes' TLS from its three paths: all of them, or none for plain TCP
+///
+/// # Arguments
+///
+/// * `cert` - Its certificate
+/// * `key` - Its key
+/// * `ca` - The authority its peers are signed by
+///
+/// # Errors
+///
+/// When some of the three are given and not all.
+pub fn tls_options(
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    ca: Option<PathBuf>,
+) -> color_eyre::Result<Option<PeerTlsOptions>> {
+    // every path or none: half a TLS setup is refused rather than run as plain TCP
+    match (cert, key, ca) {
+        (Some(cert), Some(key), Some(ca)) => Ok(Some(PeerTlsOptions {
+            cert,
+            key,
+            ca,
+            bind_identity: false,
+        })),
+        (None, None, None) => Ok(None),
+        _ => Err(eyre!("--cert, --key and --ca are given together or not at all")),
+    }
+}
 
 /// What a writer presents to the holders and trusts them by
 #[derive(Clone)]
@@ -217,6 +248,40 @@ impl Pool {
         let head = WriteHead { flags, ..*head };
         self.call(&write_frame(&head, payload), Kind::Written).await?;
         Ok(())
+    }
+
+    /// Write blocks here and have this holder send them on to its peers: one position for this
+    /// holder, then one a peer in the order named
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - What the write names; its FUA flag is set from `fua`, and every peer gets it
+    /// * `payload` - Its blocks, exactly as many bytes as the head names
+    /// * `fua` - Whether each position answers only once its journal's sync covers the write
+    /// * `peers` - The holders this one sends the write on to
+    ///
+    /// # Errors
+    ///
+    /// When the payload is not the head's blocks, the forward names too many peers, or this holder
+    /// refuses or cannot be reached. A peer's refusal or failure is answered in its position.
+    pub async fn forward(
+        self: &Arc<Self>,
+        head: &WriteHead,
+        payload: &[u8],
+        fua: bool,
+        peers: &[SocketAddr],
+    ) -> color_eyre::Result<Vec<Position>> {
+        // the payload is exactly the head's blocks, and the flag is the caller's
+        if payload.len() != head.payload_len() {
+            bail!("{} bytes of payload for {} blocks", payload.len(), head.blocks);
+        }
+        let flags = if fua { head.flags | FUA } else { head.flags & !FUA };
+        let head = WriteHead { flags, ..*head };
+        let forward = ForwardHead::new(peers.to_vec());
+        // one frame to this holder, answered with every position
+        let body = self.call(&forward_frame(&forward, &head, payload), Kind::Forwarded).await?;
+        let out = ForwardOut::decode(&body, peers.len() + 1).map_err(|error| eyre!("{}'s forward: {error}", self.name))?;
+        Ok(out.positions)
     }
 
     /// Sync the holder's journal, so every write it answered before is durable

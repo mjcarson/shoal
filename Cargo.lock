@@ -5950,10 +5950,12 @@ dependencies = [
  "color-eyre",
  "futures",
  "glommio",
+ "hdrhistogram",
  "libc",
  "mimalloc",
  "rcgen",
  "rustls",
+ "serde",
  "shoal",
  "tokio",
 ]

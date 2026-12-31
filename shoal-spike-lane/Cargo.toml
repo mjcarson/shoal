@@ -2,20 +2,21 @@
 name = "shoal-spike-lane"
 version = "0.1.0"
 edition = "2021"
-description = "Spike X24's holder: lane records journalled, answered write-through or write-back, applied into lane chunks and read back"
+description = "Spike X24's holder and writer: lane records journalled, answered write-through or write-back, forwarded, applied into lane chunks, numbered, fanned out or forwarded, timed and read back"
 license = "MIT"
 publish = false
 
-# Not a library anyone links and not a benchmark. This is spike X24's holder
+# Not a library anyone links and not a benchmark. This is spike X24's holder and writer
 # (`docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways`): one glommio executor a
 # host that journals W17's lane records with X8's journal and committer, answers each write-through
-# (FUA) or write-back, syncs its journal on a FLUSH, applies in the background into W19's lane chunks
-# by block label, and serves reads. x24-writer numbers, fans out and forwards through `lane::Pool`;
-# X26, X27, X28 and X35 drive the same holder, so its record and its socket are fixed-layout and
-# simple. Like every spike's code it is thrown away. It adds no crate to the workspace's lockfile:
-# every dependency below is one the workspace already resolves.
+# (FUA) or write-back, syncs its journal on a FLUSH, forwards a write on to its peers, applies in the
+# background into W19's lane chunks by block label, and serves reads; and the writer that numbers
+# its writes, fans them out to every holder or forwards them through one, flushes every N, times it
+# and reads every block back. X26, X27, X28 and X35 drive the same holder, so its record and its
+# socket are fixed-layout and simple. Like every spike's code it is thrown away. It adds no crate to
+# the workspace's lockfile: every dependency below is one the workspace already resolves.
 
-# The holder, its frames, its byte generator and the lanes a writer drives it through
+# The holder, its frames, its byte generator, the lanes a writer drives it through, and the writer
 [lib]
 name = "shoal_spike_lane"
 path = "src/lib.rs"
@@ -24,6 +25,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "x24-holder"
 path = "src/bin/holder.rs"
+
+# The writer: numbered writes fanned out or forwarded at a depth, timed, and read back
+[[bin]]
+name = "x24-writer"
+path = "src/bin/writer.rs"
 
 [dependencies]
 # the product's TLS handshakes over glommio and tokio, kTLS, and the checksum a chunk's entry keeps
@@ -42,6 +48,9 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws-l
 # the versions every other crate in this workspace asks for, so the lockfile does not grow
 clap = { version = "4.2", features = ["derive"] }
 color-eyre = "0.6.3"
+# the writer's report, written as JSON through `shoal::serde_json`, and its latencies, as X8's
+serde = { version = "1", features = ["derive"] }
+hdrhistogram = "7.5"
 
 [dev-dependencies]
 # an authority and two leaves minted a test, for the lanes' mutual TLS

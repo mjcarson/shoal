@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use color_eyre::eyre::eyre;
-use shoal::shared::tls::PeerTlsOptions;
 use shoal_spike_lane::holder::{self, HolderConf, InPlaceSync};
+use shoal_spike_lane::lane::tls_options;
 
 /// The allocator every Shoal server program in this workspace runs with
 #[global_allocator]
@@ -55,31 +55,6 @@ struct Args {
     ca: Option<PathBuf>,
 }
 
-/// The lanes' TLS: all three paths, or none for plain TCP
-///
-/// # Arguments
-///
-/// * `cert` - The holder's certificate
-/// * `key` - Its key
-/// * `ca` - The authority its peers are signed by
-///
-/// # Errors
-///
-/// When some of the three are given and not all.
-fn tls_of(cert: Option<PathBuf>, key: Option<PathBuf>, ca: Option<PathBuf>) -> color_eyre::Result<Option<PeerTlsOptions>> {
-    // every path or none: half a TLS setup is refused rather than run as plain TCP
-    match (cert, key, ca) {
-        (Some(cert), Some(key), Some(ca)) => Ok(Some(PeerTlsOptions {
-            cert,
-            key,
-            ca,
-            bind_identity: false,
-        })),
-        (None, None, None) => Ok(None),
-        _ => Err(eyre!("--cert, --key and --ca are given together or not at all")),
-    }
-}
-
 /// Run the holder until its process is stopped
 fn main() -> color_eyre::Result<()> {
     // parse what we were asked to do
@@ -94,14 +69,15 @@ fn main() -> color_eyre::Result<()> {
         ring_bytes: args.ring_bytes,
         io_memory: args.io_memory,
         in_place,
-        tls: tls_of(args.cert, args.key, args.ca)?,
+        tls: tls_options(args.cert, args.key, args.ca)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{tls_of, Args};
+    use super::Args;
     use clap::CommandFactory;
+    use shoal_spike_lane::lane::tls_options;
     use std::path::PathBuf;
 
     /// Every argument has one name
@@ -114,9 +90,9 @@ mod tests {
     #[test]
     fn tls_is_all_three_paths_or_none() {
         let path = || Some(PathBuf::from("x.pem"));
-        assert!(tls_of(path(), path(), path()).expect("all three").is_some());
-        assert!(tls_of(None, None, None).expect("none").is_none());
-        assert!(tls_of(path(), path(), None).is_err());
-        assert!(tls_of(None, None, path()).is_err());
+        assert!(tls_options(path(), path(), path()).expect("all three").is_some());
+        assert!(tls_options(None, None, None).expect("none").is_none());
+        assert!(tls_options(path(), path(), None).is_err());
+        assert!(tls_options(None, None, path()).is_err());
     }
 }

@@ -1,28 +1,25 @@
 //! X24's holder in process, driven through the writer's lanes
 //!
 //! Each test runs a holder on an executor of its own, on a fresh directory under the target's
-//! scratch space (`target/` takes direct I/O; a tmpfs scratchpad does not), with a small
-//! `io_memory`, and removes the directory once every apply has settled. The acceptance test runs
-//! over mutual kTLS with an authority and two leaves minted by rcgen; the rest over plain TCP.
+//! scratch space ([`common`]), and removes the directory once every apply has settled. The
+//! acceptance test runs over mutual kTLS with an authority and two leaves minted by rcgen; the rest
+//! over plain TCP.
+
+mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use shoal::shared::tls::PeerTlsOptions;
+use common::{certificates, fresh_dir, settled, start};
 use shoal_spike_lane::bytes::{fill_blocks, make_block, mix};
-use shoal_spike_lane::holder::{self, HolderConf, InPlaceSync};
+use shoal_spike_lane::holder::{self, InPlaceSync};
 use shoal_spike_lane::lane::{LaneTls, Pool};
-use shoal_spike_lane::wire::{made_write_frame, HolderStats, Kind, Label, ReadHead, WriteHead, BLOCKS, FUA};
+use shoal_spike_lane::wire::{made_write_frame, Kind, Label, ReadHead, WriteHead, BLOCKS, FUA};
 
 /// The journal every test's holder runs with: small enough that 32 lanes of writes wrap it and wait
 const RING: u64 = 2 << 20;
-
-/// The memory a test's executor registers for I/O buffers; past it, buffers come from the heap
-const IO_MEMORY: usize = 1 << 20;
 
 /// The volume every test writes
 const VOLUME: u64 = 1;
@@ -42,52 +39,6 @@ const STRIPES: u64 = 8;
 /// The acceptance test's flush, every this many writes
 const FLUSH_EVERY: u64 = 64;
 
-/// A directory under the target's scratch space no other run names, not yet made
-///
-/// # Arguments
-///
-/// * `name` - What the test calls it
-fn fresh_dir(name: &str) -> PathBuf {
-    // the process and the moment, so two runs or two tests never share one
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("after the epoch")
-        .as_nanos();
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("x24-{name}-{}-{nanos}", std::process::id()))
-}
-
-/// A holder's configuration on a fresh directory at any free port
-///
-/// # Arguments
-///
-/// * `dir` - Its directory
-/// * `in_place` - How its applies are made durable
-/// * `tls` - Its TLS, or none for plain TCP
-fn conf(dir: &Path, in_place: InPlaceSync, tls: Option<PeerTlsOptions>) -> HolderConf {
-    HolderConf {
-        listen: "127.0.0.1:0".parse().expect("an address"),
-        dir: dir.to_path_buf(),
-        cpu: None,
-        ring_bytes: RING,
-        io_memory: IO_MEMORY,
-        in_place,
-        tls,
-    }
-}
-
-/// Start a holder in process, answering where it listens
-///
-/// # Arguments
-///
-/// * `dir` - Its directory
-/// * `in_place` - How its applies are made durable
-/// * `tls` - Its TLS, or none for plain TCP
-fn start(dir: &Path, in_place: InPlaceSync, tls: Option<PeerTlsOptions>) -> SocketAddr {
-    // its executor runs on until the test binary ends
-    let (addr, _executor) = holder::spawn(conf(dir, in_place, tls)).expect("the holder starts");
-    addr
-}
-
 /// A holder over plain TCP with one lane to it, applying `each`
 ///
 /// # Arguments
@@ -95,27 +46,9 @@ fn start(dir: &Path, in_place: InPlaceSync, tls: Option<PeerTlsOptions>) -> Sock
 /// * `name` - What the test calls its directory
 async fn plain(name: &str) -> (PathBuf, Arc<Pool>) {
     let dir = fresh_dir(name);
-    let addr = start(&dir, InPlaceSync::Each, None);
+    let addr = start(&dir, RING, InPlaceSync::Each, None);
     let pool = Pool::open("holder", addr, 1, None).await.expect("a lane opens");
     (dir, Arc::new(pool))
-}
-
-/// The holder's counters once nothing is pending: every record applied and synced
-///
-/// # Arguments
-///
-/// * `pool` - The lanes to the holder
-async fn settled(pool: &Arc<Pool>) -> HolderStats {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        // asked again until the applier has caught up
-        let stats = pool.stats().await.expect("the holder's counters");
-        if stats.pending_now == 0 {
-            return stats;
-        }
-        assert!(Instant::now() < deadline, "{} records still pending after a minute", stats.pending_now);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 /// Wait for every apply, then remove the holder's directory
@@ -128,54 +61,6 @@ async fn finish(dir: &Path, pool: &Arc<Pool>) {
     // nothing writes into the directory once nothing is pending
     settled(pool).await;
     std::fs::remove_dir_all(dir).expect("the holder's directory is removed");
-}
-
-/// The lanes' mutual TLS: an authority, and a leaf each for the holder and the writer
-struct Certificates {
-    /// Where the files are
-    dir: PathBuf,
-    /// The holder's leaf, key and authority
-    holder: PeerTlsOptions,
-    /// The writer's leaf, key and authority
-    writer: PeerTlsOptions,
-}
-
-/// Mint an authority and two leaves for 127.0.0.1, written to a directory of their own
-///
-/// # Arguments
-///
-/// * `dir` - Where the files go, apart from any holder's directory
-fn certificates(dir: &Path) -> Certificates {
-    std::fs::create_dir_all(dir).expect("a directory for the certificates");
-    // the authority both leaves chain to
-    let ca_key = rcgen::KeyPair::generate().expect("an authority's key");
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("an authority's params");
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = ca_params.self_signed(&ca_key).expect("an authority");
-    let ca_path = dir.join("ca.pem");
-    std::fs::write(&ca_path, ca.pem()).expect("the authority is written");
-    // a leaf named for the loopback address a lane dials, signed by the authority
-    let leaf = |name: &str| {
-        let key = rcgen::KeyPair::generate().expect("a leaf's key");
-        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-            .expect("a leaf's params");
-        let cert = params.signed_by(&key, &ca, &ca_key).expect("a leaf");
-        let cert_path = dir.join(format!("{name}.pem"));
-        let key_path = dir.join(format!("{name}-key.pem"));
-        std::fs::write(&cert_path, cert.pem()).expect("the leaf is written");
-        std::fs::write(&key_path, key.serialize_pem()).expect("the key is written");
-        PeerTlsOptions {
-            cert: cert_path,
-            key: key_path,
-            ca: ca_path.clone(),
-            bind_identity: false,
-        }
-    };
-    Certificates {
-        dir: dir.to_path_buf(),
-        holder: leaf("holder"),
-        writer: leaf("writer"),
-    }
 }
 
 /// Read every block of every stripe written and check it against the highest label answered for it
@@ -217,9 +102,9 @@ async fn reads_match(pool: &Arc<Pool>, answered: &HashMap<(u64, u32), Label>, wh
 async fn writes_read_back(in_place: InPlaceSync) {
     // a holder over mutual kTLS, and a lane a task to it
     let dir = fresh_dir(&format!("accept-{}", in_place.name()));
-    let certificates = certificates(&fresh_dir(&format!("certs-{}", in_place.name())));
-    let addr = start(&dir, in_place, Some(certificates.holder.clone()));
-    let tls = LaneTls::load(&certificates.writer).expect("the writer's tls");
+    let certificates = certificates(&fresh_dir(&format!("certs-{}", in_place.name())), &["holder", "writer"]);
+    let addr = start(&dir, RING, in_place, Some(certificates.leaf("holder")));
+    let tls = LaneTls::load(&certificates.leaf("writer")).expect("the writer's tls");
     let pool = Arc::new(Pool::open("holder", addr, DEPTH, Some(&tls)).await.expect("the lanes open"));
     // the write numbers, the highest label answered for each block, and the blocks sent
     let next = Arc::new(AtomicU64::new(1));
@@ -425,7 +310,7 @@ fn a_holder_refuses_a_directory_that_holds_anything() {
     std::fs::create_dir_all(&dir).expect("a directory");
     std::fs::write(dir.join("kept"), b"kept").expect("a file in it");
     // refused before any executor starts
-    let refused = holder::spawn(conf(&dir, InPlaceSync::Each, None));
+    let refused = holder::spawn(common::conf(&dir, RING, InPlaceSync::Each, None));
     let error = refused.err().expect("the directory is refused");
     assert!(format!("{error:#}").contains("holds something"), "{error:#}");
     // and nothing in it moved

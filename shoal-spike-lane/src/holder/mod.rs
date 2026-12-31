@@ -15,7 +15,11 @@
 //! - a **read** takes, for each block, the highest label among the pending records and the chunk's
 //!   entry: from memory, from the chunk's unit (verified against the entry's checksum), or zeros with
 //!   label `(0, 0)` and no device read;
-//! - **stats** and **probe** are X8's: the counters, and the device's sync floor.
+//! - **stats** and **probe** are X8's: the counters, and the device's sync floor;
+//! - a **forward** reads its peers, then its write as a write does, makes one `Write` frame of it
+//!   for every peer, and journals the write here while it sends that frame to each peer on a lane
+//!   of its own ([`peers`]); it is answered `Forwarded` once every position has answered or
+//!   failed, each with its status and its time from the last payload byte read.
 //!
 //! A lane is a connection of its own, the product's mutual kTLS when certificates are given and plain
 //! TCP when they are not, Nagle off either way, and carries one request at a time, as X8's do; the
@@ -26,6 +30,7 @@ pub mod apply;
 pub mod chunk;
 pub mod io;
 pub mod journal;
+pub mod peers;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -40,19 +45,20 @@ use color_eyre::eyre::{bail, eyre};
 use futures::channel::mpsc;
 use futures::future::join_all;
 use futures::{AsyncReadExt, AsyncWriteExt};
-use glommio::io::DmaFile;
+use glommio::io::{DmaBuffer, DmaFile};
 use glommio::net::{TcpListener, TcpStream};
 use glommio::{CpuSet, ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
 use rustls::ServerConfig;
 use shoal::shared::tls::{peer_server_config, PeerTlsOptions};
 
 use crate::wire::{
-    self, Header, HolderStats, Kind, Label, ProbeOut, ReadHead, Request, WriteHead, BLOCK, HEADER_LEN, MAX_REQUEST,
-    STRIPE_BYTES,
+    self, ForwardHead, ForwardOut, Header, HolderStats, Kind, Label, Position, PositionStatus, ProbeOut, ReadHead,
+    Request, WriteHead, BLOCK, HEADER_LEN, MAX_REQUEST, STRIPE_BYTES,
 };
 use apply::Record;
 use chunk::{Chunk, ChunkHeader, Entry};
 use journal::{Committer, Ring};
+use peers::Peers;
 
 /// The shortest journal a holder runs with: the longest record, a whole stripe's write and its block
 pub const MIN_RING: u64 = BLOCK + STRIPE_BYTES;
@@ -159,6 +165,14 @@ struct Counters {
     device_reads: Cell<u64>,
     /// Blocks resolved again after a checksum failed
     read_retries: Cell<u64>,
+    /// Forwards answered
+    forwards: Cell<u64>,
+    /// Copies of forwarded writes sent whole to a peer
+    forward_copies: Cell<u64>,
+    /// Bytes of those copies
+    forward_bytes: Cell<u64>,
+    /// Positions of forwards not written
+    forward_misses: Cell<u64>,
 }
 
 /// Add to a counter
@@ -201,6 +215,8 @@ struct Holder {
     in_place: Option<Rc<Committer>>,
     /// A file a probe overwrites
     probe: Rc<DmaFile>,
+    /// The lanes forwards go on to peers by
+    peers: Peers,
     /// What it has done
     counters: Counters,
 }
@@ -338,11 +354,12 @@ async fn serve_all(conf: HolderConf, ready: std::sync::mpsc::Sender<Result<Socke
 ///
 /// When a file cannot be made, the TLS config cannot be built or the listener cannot bind.
 async fn prepare(conf: &HolderConf) -> color_eyre::Result<(Rc<Holder>, TcpListener, Option<Arc<ServerConfig>>)> {
-    // the lanes' TLS: this holder's leaf, and peers that chain to the authority
+    // the lanes' TLS: this holder's leaf, and peers that chain to the authority, both ways
     let tls = match &conf.tls {
         Some(options) => Some(peer_server_config(options).map_err(|error| eyre!("the holder's tls: {error}"))?),
         None => None,
     };
+    let peers = Peers::new(conf.tls.as_ref())?;
     // the journal and the probe's file written ahead, so their overwrites commit no metadata
     let journal = Rc::new(io::open(&conf.dir.join("journal"), true).await?);
     io::zero_fill(&journal, conf.ring_bytes).await;
@@ -370,6 +387,7 @@ async fn prepare(conf: &HolderConf) -> color_eyre::Result<(Rc<Holder>, TcpListen
         applier,
         in_place,
         probe,
+        peers,
         counters: Counters::default(),
     });
     glommio::spawn_local(apply::run(holder.clone(), records)).detach();
@@ -439,9 +457,15 @@ async fn serve(holder: &Rc<Holder>, stream: &mut TcpStream) -> std::io::Result<(
             Ok(header) => header,
             Err(error) => return refuse(stream, error).await,
         };
-        // a write's blocks go straight to a buffer for direct I/O; anything else is read whole
-        let answer = if header.kind == Kind::Write {
-            match holder.write(stream, header.len).await {
+        // a write's or a forward's blocks go straight to a buffer for direct I/O; anything else is
+        // read whole
+        let answer = if matches!(header.kind, Kind::Write | Kind::Forward) {
+            let answered = if header.kind == Kind::Write {
+                holder.write(stream, header.len).await
+            } else {
+                holder.forward(stream, header.len).await
+            };
+            match answered {
                 Ok(answer) => answer,
                 Err(Fault::Refused(why)) => return refuse(stream, why).await,
                 Err(Fault::Lane(error)) => return Err(error),
@@ -478,6 +502,45 @@ async fn refuse(stream: &mut TcpStream, why: String) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
 }
 
+/// Read a write's head and its blocks off a lane, the blocks straight into one buffer for direct
+/// I/O behind the record's block, which is left for the journal to name
+///
+/// # Arguments
+///
+/// * `stream` - The lane, at the write's head
+/// * `len` - The bytes of the head and its blocks
+///
+/// # Errors
+///
+/// When the head cannot be right or its blocks are not the rest of the body, refused with why, or
+/// when the lane fails under it.
+async fn read_write(stream: &mut TcpStream, len: u32) -> Result<(WriteHead, DmaBuffer), Fault> {
+    // the head, refused whole if it cannot be right
+    if (len as usize) < WriteHead::LEN {
+        return Err(Fault::Refused(format!("a write of {len} bytes is shorter than its head")));
+    }
+    let mut bytes = [0u8; WriteHead::LEN];
+    stream.read_exact(&mut bytes).await.map_err(Fault::Lane)?;
+    let head = WriteHead::decode(&bytes).map_err(Fault::Refused)?;
+    head.check_body(len).map_err(Fault::Refused)?;
+    // the record's block and its blocks in one buffer for direct I/O, the blocks read straight in
+    let mut buffer = glommio::allocate_dma_buffer(BLOCK as usize + head.payload_len());
+    stream
+        .read_exact(&mut buffer.as_bytes_mut()[BLOCK as usize..])
+        .await
+        .map_err(Fault::Lane)?;
+    Ok((head, buffer))
+}
+
+/// The nanoseconds since a moment, saturating
+///
+/// # Arguments
+///
+/// * `since` - The moment
+fn elapsed_ns(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 impl Holder {
     /// Journal a write and answer it: once written, or once synced when it is marked FUA
     ///
@@ -491,29 +554,118 @@ impl Holder {
     /// When the head cannot be right or the journal write fails, refused with why, or when the lane
     /// fails under it.
     async fn write(&self, stream: &mut TcpStream, len: u32) -> Result<Vec<u8>, Fault> {
-        // the head, refused whole if it cannot be right
-        if (len as usize) < WriteHead::LEN {
-            return Err(Fault::Refused(format!("a write frame of {len} bytes is shorter than its head")));
+        // the head and the blocks, then the record journalled
+        let (head, buffer) = read_write(stream, len).await?;
+        self.journal_record(head, buffer).await.map_err(Fault::Refused)?;
+        Ok(wire::frame(Kind::Written, &[]))
+    }
+
+    /// Journal a forward's write here and send it on to every peer it names, answering each
+    /// position once every one has answered or failed
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - The lane, at the forward's head
+    /// * `len` - The frame's body length
+    ///
+    /// # Errors
+    ///
+    /// When the forward's head or the write's cannot be right, refused with why, or when the lane
+    /// fails under it. A journal write that fails here, or a peer that refuses or cannot be
+    /// reached, is answered in its position instead.
+    async fn forward(&self, stream: &mut TcpStream, len: u32) -> Result<Vec<u8>, Fault> {
+        // the forward's fixed bytes, its peer count capped before its entries are sized by it
+        if (len as usize) < ForwardHead::FIXED_LEN {
+            return Err(Fault::Refused(format!("a forward frame of {len} bytes is shorter than its head")));
         }
-        let mut bytes = [0u8; WriteHead::LEN];
-        stream.read_exact(&mut bytes).await.map_err(Fault::Lane)?;
-        let head = WriteHead::decode(&bytes).map_err(Fault::Refused)?;
-        head.check_body(len).map_err(Fault::Refused)?;
-        // the record's block and its blocks in one buffer for direct I/O, the blocks read straight in
-        let record_len = BLOCK as usize + head.payload_len();
-        let mut buffer = glommio::allocate_dma_buffer(record_len);
+        let mut fixed = [0u8; ForwardHead::FIXED_LEN];
+        stream.read_exact(&mut fixed).await.map_err(Fault::Lane)?;
+        let count = ForwardHead::peer_count(&fixed).map_err(Fault::Refused)?;
+        let entries = count * ForwardHead::PEER_LEN;
+        if (len as usize) < ForwardHead::FIXED_LEN + entries {
+            return Err(Fault::Refused(format!("a forward frame of {len} bytes is shorter than its {count} peers")));
+        }
+        let mut bytes = vec![0u8; ForwardHead::FIXED_LEN + entries];
+        bytes[..ForwardHead::FIXED_LEN].copy_from_slice(&fixed);
         stream
-            .read_exact(&mut buffer.as_bytes_mut()[BLOCK as usize..])
+            .read_exact(&mut bytes[ForwardHead::FIXED_LEN..])
             .await
             .map_err(Fault::Lane)?;
+        let forward = ForwardHead::decode(&bytes).map_err(Fault::Refused)?;
+        // then the write, its head and blocks exactly as a write frame's body
+        let rest = len - forward.encoded_len() as u32;
+        let (head, buffer) = read_write(stream, rest).await?;
+        forward.check_body(&head, len).map_err(Fault::Refused)?;
+        // the moment the last payload byte was read, which every position is timed from
+        let started = Instant::now();
+        // one write frame for every peer, its blocks copied once out of the record's buffer
+        let frame = wire::write_frame(&head, &buffer.as_bytes()[BLOCK as usize..]);
+        // this holder's journal write and every peer's send, together
+        let own = async {
+            let journalled = self.journal_record(head, buffer).await;
+            (journalled, elapsed_ns(started))
+        };
+        let sends = join_all(forward.peers.iter().map(|peer| {
+            let frame = &frame;
+            async move {
+                let sent = self.peers.send(*peer, frame).await;
+                (sent, elapsed_ns(started))
+            }
+        }));
+        let ((journalled, own_ns), sent) = futures::join!(own, sends);
+        // position 0 is this holder's, then each peer's in the order named
+        let mut positions = Vec::with_capacity(1 + sent.len());
+        positions.push(Position {
+            status: match &journalled {
+                Ok(()) => PositionStatus::Written,
+                Err(why) => {
+                    eprintln!("x24-holder: a forward's own write was refused: {why}");
+                    PositionStatus::Refused
+                }
+            },
+            took_ns: own_ns,
+        });
+        for (sent, took_ns) in sent {
+            // a copy that went out whole counts, whatever the peer said of it
+            if sent.wrote {
+                bump(&self.counters.forward_copies, 1);
+                bump(&self.counters.forward_bytes, frame.len() as u64);
+            }
+            positions.push(Position {
+                status: sent.status,
+                took_ns,
+            });
+        }
+        let misses = positions
+            .iter()
+            .filter(|position| position.status != PositionStatus::Written)
+            .count();
+        bump(&self.counters.forward_misses, misses as u64);
+        bump(&self.counters.forwards, 1);
+        Ok(wire::frame(Kind::Forwarded, &ForwardOut { positions }.encode()))
+    }
+
+    /// Journal a record whose blocks are in its buffer behind its block: take its room, name it,
+    /// write it, wait for the sync if it is marked FUA, then index it and hand it to the applier
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - What the write names
+    /// * `buffer` - The record's block, to be written here, then its blocks
+    ///
+    /// # Errors
+    ///
+    /// When the journal write fails, with why.
+    async fn journal_record(&self, head: WriteHead, mut buffer: DmaBuffer) -> Result<(), String> {
         // its place in the journal, once the tail has left room, then its block naming it there
+        let record_len = buffer.len();
         let slot = self.ring.take(record_len as u64).await;
         journal::record_block(&head, slot.start, &mut buffer.as_bytes_mut()[..BLOCK as usize]);
         let buffer = Rc::new(buffer);
         // one journal write, and the committer's next sync only for a write marked FUA
         if let Err(error) = self.journal.write_rc_at(buffer.clone(), slot.at).await {
             self.ring.release(slot.start);
-            return Err(Fault::Refused(format!("the journal write failed: {error}")));
+            return Err(format!("the journal write failed: {error}"));
         }
         if head.fua() {
             self.committer.durable().await;
@@ -525,7 +677,7 @@ impl Holder {
         self.applier.unbounded_send(record).expect("the applier listens");
         bump(&self.counters.writes, 1);
         bump(&self.counters.journal_bytes, record_len as u64);
-        Ok(wire::frame(Kind::Written, &[]))
+        Ok(())
     }
 
     /// Answer a request that is not a write
@@ -776,6 +928,11 @@ impl Holder {
             exec_cpu_ns: io::thread_cpu_ns(),
             ktls: u64::from(io::is_ktls(fd)),
             batched: u64::from(self.in_place.is_some()),
+            forwards: counters.forwards.get(),
+            forward_copies: counters.forward_copies.get(),
+            forward_bytes: counters.forward_bytes.get(),
+            forward_misses: counters.forward_misses.get(),
+            peer_lanes: self.peers.opened(),
         }
     }
 
