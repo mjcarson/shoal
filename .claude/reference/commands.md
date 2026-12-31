@@ -119,10 +119,15 @@ cargo run -p shoal-model --release --example stripe_search -- report x1-*.json
 cargo run -p shoal-model --release --example stripe_search -- report target/lab/x1/runs/europa.json x1.json
 # and the volume model beside them (X23, x23-actors, 2026-12-30): the writer lane's actors in src/volume/, a
 # generator and a builder. A seed replays to the same history, every coverage count fires across 16 seeds a
-# configuration, and the crate depends on serde and serde_json alone; its oracles, saved schedules
-# (schedules/volume/) and search are x23-oracles', x23-schedules' and x23-search's
+# configuration, and the crate depends on serde and serde_json alone; its saved schedules
+# (schedules/volume/) and search are x23-schedules' and x23-search's
 cargo test -p shoal-model --test volume_model
 cargo test -p shoal-model --lib volume::
+# its oracles (x23-oracles, 2026-12-31): each of P27 to P34 and the progress check failing a history written
+# by hand to break it, and the safe seeds breaking exactly what volume_model.rs's KNOWN list holds by found node.
+# A KNOWN entry leaves in the change that fixes its hole; the test names any break nobody filed
+cargo test -p shoal-model --test volume_oracles
+cargo test -p shoal-model --test volume_model the_oracles_pass_the_safe_policys_seeds
 
 ```
 

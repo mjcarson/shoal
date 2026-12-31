@@ -401,8 +401,13 @@ go through `shoal`.**
   Since [X23](docs/src/future-work/volumes/model.md) (2026-12-30) a third, `src/volume/`: the volumes'
   writer lane, its volume rows and the stripe table's groups as atomic objects, slices that journal
   and apply by label, writers with their bars, marks and tracts, and the rebuild and move drivers,
-  with a generator and a builder; its oracles (P27 to P34), saved schedules (`schedules/volume/`) and
-  search are still to come.
+  with a generator and a builder. Since x23-oracles (2026-12-31) its oracles judge a history against
+  P27 to P34 and a progress bound (`oracle`, `progress`), from a ground truth (`truth`) rebuilt from
+  the history alone: every slice records what it holds of a stripe in a `Holds` fact, written and
+  durable, at the end of every step that changed it, and no oracle lays a record itself. The safe
+  policy still breaks what six holes in the pages' rules and a triage explain, each a found node of
+  X23, held as known by `tests/volume_model.rs`, which fails on a break nobody filed or on one that
+  no longer breaks. Its saved schedules (`schedules/volume/`) and search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing
