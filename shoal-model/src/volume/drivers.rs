@@ -9,7 +9,11 @@
 //! concurrent mark changes the version and the commit is refused
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
 //! Each copy carries the row's writer number, to which it raises its target's bar, and the commit
-//! names it, so a takeover that barred the group above it since refuses the commit.
+//! names it, so a takeover that barred the group above it since refuses the commit. It carries too
+//! every snapshot boundary the row or a source names, and each snapshot as the sources hold it, their
+//! copy or else their live blocks at or below its boundary, which the target learns and lays over its
+//! own copy: a target that copied a stale chunk at a write past a boundary takes the sources' newer
+//! blocks (`x23-rebuild-keeps-stale-copies`).
 //! When every position is marked for a write-back restart, the rebuild recovers them all: it begins
 //! the recovery, which moves the epoch, installs that epoch at every position, lists them all once all
 //! are back, and commits at the epoch its begin moved to a recovery that lifts every restart mark, so
@@ -38,17 +42,52 @@ use crate::volume::row::RowState;
 use crate::volume::world::VolumeWorld;
 use crate::volume::writer::answers;
 
+/// What a stripe's current positions agree it holds, which a copy carries to a position lacking it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adopted {
+    /// The newest allocation count among the sources
+    pub alloc: AllocCount,
+    /// Each block's newest label among the sources at that count
+    pub blocks: Vec<Label>,
+    /// Each snapshot as the sources at that count hold it, one for each boundary, every block the
+    /// newest label at or below the boundary
+    pub copies: BTreeMap<SnapshotIx, Vec<Label>>,
+    /// Every snapshot boundary the row or a source names
+    pub boundaries: BTreeMap<SnapshotIx, Label>,
+}
+
+impl Adopted {
+    /// Whether a source lacks any of it: its count, a block, or a snapshot as the source reads it,
+    /// its copy or else its live blocks
+    ///
+    /// # Arguments
+    ///
+    /// * `listing` - The source's listing
+    pub fn lacked_by(&self, listing: &Listing) -> bool {
+        // a count or a block it does not hold
+        if listing.alloc != self.alloc || listing.blocks != self.blocks {
+            return true;
+        }
+        // or a snapshot it would answer otherwise
+        self.copies
+            .iter()
+            .any(|(snapshot, copy)| listing.copies.get(snapshot).unwrap_or(&listing.blocks) != copy)
+    }
+}
+
 /// What a stripe's current positions agree it holds: its newest allocation count, each block's
-/// newest label at that count, and each snapshot copy's newest labels at or below its boundary
+/// newest label at that count, and every snapshot as they hold it, one for each boundary the row or a
+/// source names, each block the newest at or below the boundary
+///
+/// A source's snapshot is its copy, or its live blocks at or below the boundary where no write crossed
+/// it there, so a snapshot no source has a copy of yet, and one taken since the row was read, are
+/// carried too, for a target to lay over its own copy (`x23-rebuild-keeps-stale-copies`).
 ///
 /// # Arguments
 ///
 /// * `listings` - The sources' listings
 /// * `row` - The volume row, for the snapshots' boundaries
-pub(crate) fn adopt(
-    listings: &[&Listing],
-    row: Option<&RowState>,
-) -> (AllocCount, Vec<Label>, BTreeMap<SnapshotIx, Vec<Label>>) {
+pub(crate) fn adopt(listings: &[&Listing], row: Option<&RowState>) -> Adopted {
     // the stripe's newest allocation among the sources, and only the sources at it
     let alloc = listings.iter().map(|l| l.alloc).max().unwrap_or_default();
     let at_alloc: Vec<&&Listing> = listings.iter().filter(|l| l.alloc == alloc).collect();
@@ -57,32 +96,35 @@ pub(crate) fn adopt(
     let blocks: Vec<Label> = (0..width)
         .map(|index| at_alloc.iter().map(|l| l.blocks[index]).max().unwrap_or_default())
         .collect();
-    // and every snapshot copy, each block the newest at or below the snapshot's boundary
+    // every boundary the row names, and every one a source knows, a snapshot taken since the row was
+    // read among them
+    let mut boundaries: BTreeMap<SnapshotIx, Label> = row
+        .map(|row| row.snapshots.iter().map(|snap| (snap.id, snap.boundary)).collect())
+        .unwrap_or_default();
+    for listing in listings {
+        for (snapshot, boundary) in &listing.boundaries {
+            boundaries.entry(*snapshot).or_insert(*boundary);
+        }
+    }
+    // and every snapshot, each block the newest at or below its boundary
     let mut copies = BTreeMap::new();
-    let snapshot_ids: BTreeSet<SnapshotIx> = at_alloc.iter().flat_map(|l| l.copies.keys().copied()).collect();
-    for snapshot in snapshot_ids {
-        let boundary = row
-            .and_then(|row| row.snapshots.iter().find(|s| s.id == snapshot))
-            .map(|s| s.boundary);
-        let Some(boundary) = boundary else {
-            continue;
-        };
+    for (snapshot, boundary) in &boundaries {
         let copy: Vec<Label> = (0..width)
             .map(|index| {
                 at_alloc
                     .iter()
-                    .filter_map(|l| match l.copies.get(&snapshot) {
+                    .filter_map(|l| match l.copies.get(snapshot) {
                         Some(copy) => Some(copy[index]),
                         // a source no write crossed the boundary at holds the snapshot live
-                        None => Some(l.blocks[index]).filter(|label| *label <= boundary),
+                        None => Some(l.blocks[index]).filter(|label| label <= boundary),
                     })
                     .max()
                     .unwrap_or(Label::ABSENT)
             })
             .collect();
-        copies.insert(snapshot, copy);
+        copies.insert(*snapshot, copy);
     }
-    (alloc, blocks, copies)
+    Adopted { alloc, blocks, copies, boundaries }
 }
 
 /// What a driver was asked to do
@@ -569,17 +611,18 @@ impl VolumeWorld {
         for stripe in stripes {
             let listings: Vec<&Listing> = usable.iter().map(|s| &driver.listings[&stripe][s]).collect();
             let row = driver.rows.get(&stripe.volume);
-            let (alloc, blocks, copies) = adopt(&listings, row);
+            let adopted = adopt(&listings, row);
             let current = row.map(|row| row.writer).unwrap_or_default();
             driver.writers.insert(stripe.volume, current);
             for target in driver.targets.clone() {
                 let body = Body::Copy {
                     volume: stripe.volume,
                     stripe: stripe.stripe,
-                    alloc,
+                    alloc: adopted.alloc,
                     current,
-                    blocks: blocks.clone(),
-                    copies: copies.clone(),
+                    blocks: adopted.blocks.clone(),
+                    copies: adopted.copies.clone(),
+                    boundaries: adopted.boundaries.clone(),
                 };
                 self.driver_ask(driver, Endpoint::Slice(target), body);
                 driver.copies_out.insert((stripe, target));
@@ -1045,5 +1088,81 @@ impl VolumeWorld {
             // a replicated group answers; it asks nothing
             Endpoint::Row(_) | Endpoint::Group(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::row::{Durability, Snapshot};
+
+    /// A label of writer 7
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - Its write number
+    fn at(write: u32) -> Label {
+        Label::new(7, write)
+    }
+
+    /// A listing at count zero of three blocks, with its snapshot copies and the boundaries it knows
+    ///
+    /// # Arguments
+    ///
+    /// * `blocks` - Every block's label
+    /// * `copies` - Its snapshot copies
+    /// * `boundaries` - The boundaries it knows
+    fn listing(blocks: [Label; 3], copies: &[(SnapshotIx, [Label; 3])], boundaries: &[(SnapshotIx, Label)]) -> Listing {
+        Listing {
+            alloc: AllocCount(0),
+            blocks: blocks.to_vec(),
+            copies: copies.iter().map(|(snapshot, copy)| (*snapshot, copy.to_vec())).collect(),
+            boundaries: boundaries.iter().copied().collect(),
+            restarted: None,
+        }
+    }
+
+    /// A copy is built for every boundary the row or a source names, from a source's copy, or from its
+    /// live blocks at or below the boundary where it made none, the newest label winning
+    /// (x23-rebuild-keeps-stale-copies)
+    #[test]
+    fn adopt_builds_a_copy_for_every_boundary_its_row_or_sources_name() {
+        let (s0, s1) = (SnapshotIx(0), SnapshotIx(1));
+        let none = Label::ABSENT;
+        // the row names snapshot 0 at 7.5
+        let mut row = RowState::new(Durability::WriteThrough);
+        row.snapshots.push(Snapshot { id: s0, boundary: at(5), complete: true });
+        // two sources no write crossed the boundary at: the snapshot is their newest live label
+        let x = listing([at(4), at(2), none], &[], &[(s0, at(5))]);
+        let y = listing([at(3), at(5), none], &[], &[]);
+        let adopted = adopt(&[&x, &y], Some(&row));
+        assert_eq!(adopted.blocks, vec![at(4), at(5), none]);
+        assert_eq!(adopted.copies, BTreeMap::from([(s0, vec![at(4), at(5), none])]));
+        assert_eq!(adopted.boundaries, BTreeMap::from([(s0, at(5))]));
+        // a source holding every block, and so the snapshot, lacks nothing; one behind lacks it
+        assert!(!adopted.lacked_by(&listing([at(4), at(5), none], &[], &[])));
+        assert!(adopted.lacked_by(&y));
+        // snapshot 1 at 7.6 was taken since the row was read, and write 7.7 past both reached source z
+        // alone, which copied its chunk for each
+        let z = listing(
+            [at(7), at(5), none],
+            &[(s0, [at(4), at(5), none]), (s1, [at(4), at(5), none])],
+            &[(s0, at(5)), (s1, at(6))],
+        );
+        let adopted = adopt(&[&y, &z], Some(&row));
+        assert_eq!(adopted.boundaries, BTreeMap::from([(s0, at(5)), (s1, at(6))]));
+        // z's copy wins over y's older live label, and z's live 7.7, past both boundaries, counts for neither
+        assert_eq!(adopted.copies[&s0], vec![at(4), at(5), none]);
+        assert_eq!(adopted.copies[&s1], vec![at(4), at(5), none]);
+        assert_eq!(adopted.blocks, vec![at(7), at(5), none]);
+        // y, whose live chunk answers each snapshot with 7.3, lacks it, and z lacks nothing
+        assert!(adopted.lacked_by(&y) && !adopted.lacked_by(&z));
+        // a source holding every live block but a stale copy lacks the snapshot
+        let stale = listing(
+            [at(7), at(5), none],
+            &[(s0, [at(1), at(5), none]), (s1, [at(4), at(5), none])],
+            &[(s0, at(5)), (s1, at(6))],
+        );
+        assert!(adopted.lacked_by(&stale));
     }
 }

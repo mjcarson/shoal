@@ -10,13 +10,14 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use shoal_model::ids::NodeId;
+use shoal_model::ids::{NodeId, OpId};
 use shoal_model::invariants::Property;
 
 use shoal_model::volume::coverage::VolumeCoverage;
+use shoal_model::volume::drivers::DriverPhase;
 use shoal_model::volume::event::{Body, Endpoint, Message, VolumeEvent};
 use shoal_model::volume::group::GroupCommand;
-use shoal_model::volume::history::{Fact, Held, Outcome};
+use shoal_model::volume::history::{Fact, Held, Outcome, ReadFrom};
 use shoal_model::volume::ids::{BlockIx, GroupIx, PgIx, Pos, SliceId, SnapshotIx, StripeIx, StripeRef, VolumeIx, WriterId};
 use shoal_model::volume::layout::VolumeLayout;
 use shoal_model::volume::oracle::{answered, holds_write};
@@ -578,6 +579,120 @@ fn a_takeover_completes_no_snapshot_before_reconciling() {
     assert_eq!(labels[0], labels[1], "both positions answer the snapshot alike");
 }
 
+/// Deliver every message in flight that can cross but those held back, and sync every slice with
+/// something to sync, until nothing else is left to do
+///
+/// # Arguments
+///
+/// * `built` - The schedule being built
+/// * `held` - Which messages stay in flight
+fn settle_holding(built: &mut VolumeBuilder, held: impl Fn(&Message) -> bool) {
+    // bounded, as a resend loop could otherwise run forever
+    for _ in 0..10_000 {
+        let enabled = built.world.enabled(u8::MAX);
+        // a message not held back crosses first, then a slice syncs
+        if let Some(msg) = enabled.deliver.into_iter().find(|msg| !held(msg)) {
+            built.apply(VolumeEvent::Deliver { msg });
+        } else if let Some(slice) = enabled.sync.first() {
+            built.apply(VolumeEvent::Sync { slice: *slice });
+        } else {
+            break;
+        }
+    }
+}
+
+/// A rebuild lays its sources' view of a snapshot over its target's own copy of it
+/// (`x23-rebuild-keeps-stale-copies`): writer 0's write B of a block reaches two of stripe 0's three
+/// positions and is lost to the third, which is marked, and a snapshot is taken at B. While the
+/// rebuild of the marked position copies, a write C past the boundary reaches it before the copy, and
+/// its first write past the boundary copies its stale chunk, holding the older write A, for the
+/// snapshot. A copy naming only its sources' snapshot copies, of which there are none, leaves that
+/// copy, and a read of the complete snapshot there answers A, older than B at or below the boundary,
+/// which P33 forbids. The copy carries the snapshot as its sources hold it and lays it over the
+/// target's own, so the rebuilt position and one that held B answer B alike.
+#[test]
+fn a_rebuild_lays_its_sources_snapshot_over_its_targets_copy() {
+    let params = VolumeParams::by_hand(VolumeLayout::ThreeOnThree, Durability::WriteThrough);
+    let mut built = VolumeBuilder::new("a-rebuild-lays-its-sources-snapshot-over-its-targets-copy", &params, VolumePolicy::safe());
+    // stripe 0 is in placement group 0, on slices 0, 2 and 4
+    let first = WriterId(0);
+    let (volume, pg, stripe) = (VolumeIx(0), PgIx(0), StripeIx(0));
+    // writer 0 attaches the volume
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Attach { op, writer: first, volume }), "writer 0 attaches");
+    built.settle();
+    // the label an acknowledged write was given
+    let label = |built: &VolumeBuilder, op: OpId| match &built.world.history.ops[&op].outcome {
+        Some(Outcome::Written { label }) => *label,
+        other => panic!("write {} is acknowledged: {other:?}", op.0),
+    };
+    // write A of block 0 is held by every position
+    let write_a = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write_a, writer: first, stripe, blocks: vec![BlockIx(0)] }));
+    built.settle();
+    let a = label(&built, write_a);
+    // write B of block 0 reaches slices 0 and 2 and is lost to slice 4
+    let write_b = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write_b, writer: first, stripe, blocks: vec![BlockIx(0)] }));
+    let lost = |m: &Message| m.from == Endpoint::Writer(first) && m.to == Endpoint::Slice(SliceId(4)) && matches!(m.body, Body::LaneWrite { .. });
+    while built.deliver(|m| !lost(m)) {}
+    built.drop_matching(lost);
+    built.settle();
+    // its straggler bound passes with position 2 silent, which is marked, and B is acknowledged
+    let number = *built.world.writers[&first].writes.keys().next().expect("write B is in flight");
+    assert!(built.apply(VolumeEvent::Straggler { writer: first, write: number }), "position 2 is a straggler");
+    built.settle();
+    let b = label(&built, write_b);
+    assert!(!built.world.groups[&GroupIx(0)].latest().pg(pg).current(Pos(2)), "position 2 is marked");
+    // a snapshot is taken at write B, and completes
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Snapshot { op, writer: first }));
+    built.settle();
+    let snapshot = built.world.rows[&volume].latest().snapshots.first().cloned().expect("the row names the snapshot");
+    assert!(snapshot.complete && b <= snapshot.boundary, "the snapshot is complete at or past write B: {snapshot:?}");
+    // a rebuild of position 2 lists its sources, and its copies to slice 4 are held back
+    let copy = |m: &Message| m.to == Endpoint::Slice(SliceId(4)) && matches!(m.body, Body::Copy { .. });
+    let rebuild = built.op();
+    assert!(built.apply(VolumeEvent::Rebuild { op: rebuild, pg, pos: Pos(2) }));
+    settle_holding(&mut built, copy);
+    assert_eq!(built.world.drivers[&rebuild].phase, DriverPhase::Copying, "the rebuild is copying");
+    // write C of block 0, past the boundary, reaches slice 4 before the copy: its first write past the
+    // boundary there copies the stale chunk, holding write A, for the snapshot
+    let write_c = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write_c, writer: first, stripe, blocks: vec![BlockIx(0)] }));
+    settle_holding(&mut built, copy);
+    assert!(label(&built, write_c) > snapshot.boundary, "write C is past the boundary");
+    let stale = built.world.slices[&SliceId(4)].effective(StripeRef::new(volume, stripe));
+    assert_eq!(stale.copies.get(&snapshot.id).map(|copy| copy[0]), Some(a), "slice 4 copied its stale chunk");
+    // the copies are laid, and the rebuild commits
+    assert!(built.deliver(copy), "the rebuild's copy reaches slice 4");
+    built.settle();
+    assert!(built.world.groups[&GroupIx(0)].latest().pg(pg).current(Pos(2)), "the rebuild committed");
+    // a read of the complete snapshot at the rebuilt position, then at one that held write B
+    let mut reads = Vec::new();
+    for pos in [Pos(2), Pos(0)] {
+        let op = built.op();
+        assert!(built.apply(VolumeEvent::SnapshotRead { op, volume, snapshot: snapshot.id, stripe, block: BlockIx(0), pos }));
+        built.settle();
+        reads.push(op);
+    }
+    // every event fits on replay, and P33 holds
+    let schedule = built.build();
+    let outcome = VolumeWorld::replay(&schedule);
+    assert_eq!(outcome.skipped, 0, "every built event fits on replay");
+    let verdict = outcome.judge(&params);
+    assert!(verdict.of(Property::P33).is_none(), "P33 broke: {}", verdict.of(Property::P33).expect("just found"));
+    // and each read answers write B, from the position it tried first
+    for (op, slice) in reads.into_iter().zip([SliceId(4), SliceId(0)]) {
+        match &outcome.history.ops[&op].outcome {
+            Some(Outcome::Read { label, from }) => {
+                assert_eq!((*label, *from), (b, ReadFrom::Slice(slice)), "a read of the snapshot at slice {}", slice.0)
+            }
+            other => panic!("a read of the complete snapshot is answered: {other:?}"),
+        }
+    }
+}
+
 /// No tract reads clean in its volume's row while the writer the row names has a write into it in
 /// flight across the coverage seeds: a takeover reconciles only the dirty tracts, so a write in flight
 /// in a clean one is left for no successor to reconcile (W16's tract rule, `x23-resent-clear`)
@@ -741,6 +856,26 @@ fn no_tract_reads_clean_under_its_writers_write_in_flight() {
 /// ThreeOnFive-WriteThrough-18's P33, a read that changed as this hole's did, among them, and seven
 /// came, five of an unlearned allocation count, and a P27 and a progress bound left to
 /// `x23-wider-seeds-triage`.
+///
+/// `x23-rebuild-keeps-stale-copies` (2026-12-31) has a rebuild's copy, and a first touch's, carry
+/// every snapshot boundary the row or a source knows and each snapshot as the sources hold it, their
+/// copy or else their live blocks at or below its boundary; the target learns the boundaries durably
+/// and lays each snapshot over its own copy. Its entry was empty already, and
+/// `a_rebuild_lays_its_sources_snapshot_over_its_targets_copy` builds the hole by hand. Twenty of the
+/// 384 runs of seeds 0 to 63, five of the 96 here, generate differently by the network's bookkeeping
+/// alone: a listing or a copy that holds more is another message to its window of duplicates and its
+/// deliveries, and no actor chose otherwise at any run's divergence. `Adopted::lacked_by` changed one
+/// first touch's decision, a step after TwoVolumes-WriteThrough-50 had diverged. Every break before
+/// its run's divergence stayed as it was. TwoVolumes-WriteBack-5's progress moved from a takeover to
+/// a write after its run's divergence, two recoveries in the calm ahead of it, and
+/// TwoVolumes-WriteBack-2's takeover survived its run's. So 19 known breaks stay 19. Seeds 16 to 63,
+/// run once and not held here, broke 49 times in 45 of 288 runs, against 51 in 46: three of triage's
+/// P33, each a snapshot read past its boundary, went in runs that did not diverge, and
+/// ThreeOnFive-WriteThrough-63's P29 and P34, of an unlearned allocation count, after its run's
+/// divergence; two progress bounds came, traced to a takeover and a fenced rebuild in the calm, and one
+/// P31, traced to a hole of its own: TwoVolumes-WriteThrough-50's first touch began again at a new
+/// epoch, and a copy its first attempt had sent landed after the new touch found its write superseded
+/// (`x23-touch-copy-outlives-its-epoch`).
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a writer's view keeps a mark a rebuild or a recovery lifted, and acknowledges a write the position,
     // current again, lacks; no safe seed shows it since x23-rebuild-races-excused-writes fenced a rebuild's
@@ -749,9 +884,6 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a writer completed its own snapshot before touching the tracts it inherited dirty; fixed, and
     // a_takeover_completes_no_snapshot_before_reconciling builds it
     ("x23-snapshot-before-reconcile", &[]),
-    // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost
-    // writes of; no safe seed shows it since x23-rebuild-below-bar moved ThreeOnThree-WriteBack-0
-    ("x23-rebuild-keeps-stale-copies", &[]),
     // a rebuild's or a recovery's begin and install round, and every writer's resend at its epoch, take a
     // rebuild or a recovery in the calm past the progress bound
     (
@@ -761,6 +893,7 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
             ("TwoVolumes-WriteThrough-1", "progress-mark"),
             ("TwoVolumes-WriteThrough-13", "progress-write"),
             ("TwoVolumes-WriteBack-4", "progress-write"),
+            ("TwoVolumes-WriteBack-5", "progress-write"),
             ("TwoVolumes-WriteBack-9", "progress-mark"),
             ("TwoVolumes-WriteBack-12", "progress-write"),
             ("TwoVolumes-WriteBack-14", "progress-write"),
@@ -776,7 +909,6 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
             ("ThreeOnThree-WriteThrough-0", "progress-takeover"),
             ("ThreeOnThree-WriteBack-0", "progress-takeover"),
             ("TwoVolumes-WriteBack-2", "progress-takeover"),
-            ("TwoVolumes-WriteBack-5", "progress-takeover"),
         ],
     ),
     // a writer learns a stripe's allocation count only at a first touch, so it writes or discards a
@@ -812,6 +944,10 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // detached writer's write the target took after the listing; no coverage seed shows it, one of
     // seeds 16 to 63 does
     ("x23-copy-lowers-an-earlier-writers-write", &[]),
+    // a first touch begun again at a new epoch leaves the copies it sent in flight, and one that lands
+    // after the new touch listed brings back a write that touch found superseded; no coverage seed
+    // shows it, one of seeds 16 to 63 does
+    ("x23-touch-copy-outlives-its-epoch", &[]),
 ];
 
 /// The safe policy breaks no property and no progress bound across a block of seeds of every

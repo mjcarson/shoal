@@ -88,7 +88,8 @@ pub enum ReadResult {
     Refused(Refusal),
 }
 
-/// A slice's listing of one stripe: every block's label, its snapshot copies, its count
+/// A slice's listing of one stripe: every block's label, its snapshot copies, its count, and the
+/// snapshot boundaries it knows
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Listing {
     /// The allocation count the slice is at for the stripe
@@ -98,6 +99,10 @@ pub struct Listing {
     /// Each snapshot copy the slice keeps of the stripe
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
     pub copies: BTreeMap<SnapshotIx, Vec<Label>>,
+    /// Every snapshot boundary of the volume the slice knows, learned durably or carried by a record
+    /// it journalled, so a copier learns a snapshot taken since it read the row
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+    pub boundaries: BTreeMap<SnapshotIx, Label>,
     /// The label of the last flush it synced, if it restarted under write-back and has not been
     /// told it is marked since
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,9 +273,14 @@ pub enum Body {
         current: WriterNo,
         /// The source's label of every block
         blocks: Vec<Label>,
-        /// The source's snapshot copies
+        /// Each snapshot as the sources hold it, one for each boundary the copier knows: their copy, or
+        /// their live blocks at or below the boundary where they made none
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
         copies: BTreeMap<SnapshotIx, Vec<Label>>,
+        /// Every snapshot boundary the copier knows, the row's and every source's, which the target
+        /// learns durably
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+        boundaries: BTreeMap<SnapshotIx, Label>,
     },
     /// A slice laid a copy
     Copied {

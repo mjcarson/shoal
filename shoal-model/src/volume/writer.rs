@@ -26,7 +26,7 @@ use crate::volume::ids::{
 };
 use crate::volume::layout::{VolumeLayout, ACK_FLOOR, WIDTH};
 use crate::volume::row::{Durability, RowCommand, RowState};
-use crate::volume::drivers::adopt;
+use crate::volume::drivers::{adopt, Adopted};
 use crate::volume::world::VolumeWorld;
 
 /// Where a writer process is in its life
@@ -148,7 +148,7 @@ pub struct Touch {
     /// The listings answered
     pub listings: BTreeMap<SliceId, Listing>,
     /// What every current position is to hold, once decided
-    pub target: Option<(AllocCount, Vec<Label>, BTreeMap<SnapshotIx, Vec<Label>>)>,
+    pub target: Option<Adopted>,
     /// The slices whose copy is not yet laid
     pub copies_out: BTreeSet<SliceId>,
     /// The positions whose mark is not yet committed
@@ -1674,31 +1674,32 @@ impl VolumeWorld {
             writer.touches.remove(&stripe);
             return;
         }
-        // the newest allocation, blocks and snapshot copies among them
+        // the newest allocation, blocks and every snapshot among them
         let listings: Vec<&Listing> = sources.iter().map(|(_, listing)| *listing).collect();
-        let (alloc, blocks, copies) = adopt(&listings, writer.row.as_ref());
-        // every source that lacks any of it is sent the copy
+        let adopted = adopt(&listings, writer.row.as_ref());
+        // every source that lacks any of it, a snapshot as it would answer it included, is sent the copy
         let mut copies_out = BTreeSet::new();
         for (slice, listing) in &sources {
-            if listing.alloc != alloc || listing.blocks != blocks || listing.copies != copies {
+            if adopted.lacked_by(listing) {
                 let body = Body::Copy {
                     volume: writer.volume,
                     stripe,
-                    alloc,
+                    alloc: adopted.alloc,
                     current: writer.number,
-                    blocks: blocks.clone(),
-                    copies: copies.clone(),
+                    blocks: adopted.blocks.clone(),
+                    copies: adopted.copies.clone(),
+                    boundaries: adopted.boundaries.clone(),
                 };
                 self.send(writer.endpoint(), Endpoint::Slice(*slice), body);
                 copies_out.insert(*slice);
             }
         }
         let known = writer.allocs.entry(stripe).or_default();
-        if alloc > *known {
-            *known = alloc;
+        if adopted.alloc > *known {
+            *known = adopted.alloc;
         }
         let touch = writer.touches.get_mut(&stripe).expect("deciding a running touch");
-        touch.target = Some((alloc, blocks, copies));
+        touch.target = Some(adopted);
         touch.copies_out = copies_out;
         self.check_touch(writer, stripe);
     }
@@ -2202,15 +2203,16 @@ impl VolumeWorld {
                         self.send(me, Endpoint::Slice(*slice), body);
                     }
                 }
-                Some((alloc, blocks, copies)) => {
+                Some(adopted) => {
                     for slice in &touch.copies_out {
                         let body = Body::Copy {
                             volume: writer.volume,
                             stripe,
-                            alloc: *alloc,
+                            alloc: adopted.alloc,
                             current: writer.number,
-                            blocks: blocks.clone(),
-                            copies: copies.clone(),
+                            blocks: adopted.blocks.clone(),
+                            copies: adopted.copies.clone(),
+                            boundaries: adopted.boundaries.clone(),
                         };
                         self.send(me, Endpoint::Slice(*slice), body);
                     }

@@ -8,6 +8,13 @@
 //! a read takes the highest label among the chunk and every record not yet applied. What is synced
 //! survives a crash, and what is not is lost with it.
 //!
+//! A copy, a rebuild's or a first touch's, carries every snapshot boundary its sender knows and each
+//! snapshot as the sources hold it. The slice learns the boundaries durably, lays each snapshot over
+//! its own copy by the one rule, or over its live blocks where it made none, and lays the source's
+//! live blocks at or below a boundary no source knows over the copy it keeps for it, so a slice that
+//! copied a stale chunk at a write past a boundary answers the snapshot as its sources do
+//! (`x23-rebuild-keeps-stale-copies`).
+//!
 //! Beside its chunks a slice keeps, durably, its bar for each volume, the epoch it installed for each
 //! placement group, and the label of the last flush it synced; and in memory the groups it was told
 //! it is marked in. A restarted slice fetches its marks from its groups before it serves a read, and
@@ -130,18 +137,26 @@ impl Chunk {
     /// it under the current writer number at or above the source's label
     /// ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#first-touch))
     ///
+    /// Each snapshot the copy names is laid over this chunk's own view of it: its copy, or its live
+    /// blocks where no write crossed the boundary here, so a chunk copied stale at a write past the
+    /// boundary takes the sources' newer blocks. A copy this chunk keeps for a boundary the copy does
+    /// not name takes the source's live blocks at or below that boundary, since no source knows it and
+    /// so no write past it reached one (`x23-rebuild-keeps-stale-copies`).
+    ///
     /// # Arguments
     ///
     /// * `alloc` - The source's allocation count
     /// * `current` - The volume row's current writer number
     /// * `blocks` - The source's labels
-    /// * `copies` - The source's snapshot copies
+    /// * `copies` - Each snapshot as the sources hold it, one for each boundary the copier knows
+    /// * `known` - Every snapshot boundary of the volume the slice knows, the copy's included
     pub fn copy_over(
         &mut self,
         alloc: AllocCount,
         current: WriterNo,
         blocks: &[Label],
         copies: &BTreeMap<SnapshotIx, Vec<Label>>,
+        known: &BTreeMap<SnapshotIx, Label>,
     ) {
         // a source behind this chunk's count copies nothing onto it
         if alloc < self.alloc {
@@ -160,21 +175,33 @@ impl Chunk {
                 source
             }
         };
-        for (index, source) in blocks.iter().enumerate() {
-            self.blocks[index] = rule(self.blocks[index], *source);
-        }
-        // and the same for every snapshot copy the source keeps
+        // every snapshot the copy names is laid over this chunk's view of it, before the live blocks
+        // are: its copy, or its live blocks where no write crossed the boundary here
         for (snapshot, source) in copies {
-            match self.copies.get_mut(snapshot) {
-                Some(dest) => {
-                    for (index, label) in source.iter().enumerate() {
-                        dest[index] = rule(dest[index], *label);
-                    }
-                }
-                None => {
-                    self.copies.insert(*snapshot, source.clone());
+            let mut view = self.copies.get(snapshot).cloned().unwrap_or_else(|| self.blocks.clone());
+            for (index, label) in source.iter().enumerate() {
+                view[index] = rule(view[index], *label);
+            }
+            self.copies.insert(*snapshot, view);
+        }
+        // a copy kept for a boundary the copy does not name takes the source's live blocks at or below it
+        for (snapshot, copy) in self.copies.iter_mut() {
+            if copies.contains_key(snapshot) {
+                continue;
+            }
+            let Some(boundary) = known.get(snapshot) else {
+                continue;
+            };
+            for (index, label) in blocks.iter().enumerate() {
+                // a block past the boundary is left as it is
+                if *label <= *boundary {
+                    copy[index] = rule(copy[index], *label);
                 }
             }
+        }
+        // and the live blocks, block by block
+        for (index, source) in blocks.iter().enumerate() {
+            self.blocks[index] = rule(self.blocks[index], *source);
         }
     }
 }
@@ -334,23 +361,52 @@ impl Slice {
             .get(&stripe)
             .cloned()
             .unwrap_or_else(|| Chunk::empty(AllocCount(0)));
-        let mut known = self.boundaries.get(&stripe.volume).cloned().unwrap_or_default();
+        // every boundary those records teach; a record past a boundary carries it, so knowing them
+        // all before the first lays each record as learning them in arrival order would
+        let known = self.known_from(stripe.volume, synced_only);
         for record in &self.journal {
             // a crash keeps only what was synced
             if synced_only && !record.synced {
                 continue;
-            }
-            // every record of the volume teaches its boundaries, whatever stripe it writes
-            if record.stripe.volume == stripe.volume {
-                for (snapshot, boundary) in &record.boundaries {
-                    known.entry(*snapshot).or_insert(*boundary);
-                }
             }
             if record.stripe == stripe {
                 chunk.lay(record, &known);
             }
         }
         chunk
+    }
+
+    /// Every snapshot boundary of a volume this slice knows: those learned durably, and every one a
+    /// record of the volume not yet applied carries, whatever stripe it writes
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    pub fn known(&self, volume: VolumeIx) -> BTreeMap<SnapshotIx, Label> {
+        self.known_from(volume, false)
+    }
+
+    /// Every snapshot boundary of a volume this slice knows from its durable ones and the records not
+    /// yet applied
+    ///
+    /// # Arguments
+    ///
+    /// * `volume` - The volume
+    /// * `synced_only` - Whether to take only the records the committer has synced
+    fn known_from(&self, volume: VolumeIx, synced_only: bool) -> BTreeMap<SnapshotIx, Label> {
+        // what it learned durably
+        let mut known = self.boundaries.get(&volume).cloned().unwrap_or_default();
+        for record in &self.journal {
+            // a crash keeps only what was synced, and another volume's records teach nothing here
+            if record.stripe.volume != volume || (synced_only && !record.synced) {
+                continue;
+            }
+            // every record of the volume teaches its boundaries, whatever stripe it writes
+            for (snapshot, boundary) in &record.boundaries {
+                known.entry(*snapshot).or_insert(*boundary);
+            }
+        }
+        known
     }
 
     /// Whether this slice has records or answers its committer has not synced
@@ -589,10 +645,13 @@ impl Slice {
                     }
                 }
                 let chunk = self.effective(StripeRef::new(*volume, *stripe));
+                // the listing names every boundary the slice knows, for a copier that read the row before
+                // a snapshot was taken
                 let listing = Listing {
                     alloc: chunk.alloc,
                     blocks: chunk.blocks,
                     copies: chunk.copies,
+                    boundaries: self.known(*volume),
                     restarted: self.restart_pending(*volume, *pg),
                 };
                 out.sends.push((
@@ -611,6 +670,7 @@ impl Slice {
                 current,
                 blocks,
                 copies,
+                boundaries,
             } => {
                 // a copy naming a writer past the bar waits behind that writer's own deferred writes,
                 // so it is never answered while a write the writer sent the target is still held back
@@ -625,6 +685,13 @@ impl Slice {
                 // a copy goes through the committer: what the journal holds is synced and applied first
                 self.sync(out);
                 self.apply_records(Some(target));
+                // the copy's boundaries are learned durably, as an applied record's are, so a late write
+                // at or below one is laid over the copy it brings
+                let learned = self.boundaries.entry(*volume).or_default();
+                for (snapshot, boundary) in boundaries {
+                    learned.entry(*snapshot).or_insert(*boundary);
+                }
+                let known = self.known(*volume);
                 // the current writer is the newest the slice knows: a copier that read the row before
                 // a takeover never lowers a write the slice took from its successor
                 let current = (*current).max(self.bars.get(volume).copied().unwrap_or_default());
@@ -632,7 +699,7 @@ impl Slice {
                     .chunks
                     .entry(target)
                     .or_insert_with(|| Chunk::empty(AllocCount(0)));
-                chunk.copy_over(*alloc, current, blocks, copies);
+                chunk.copy_over(*alloc, current, blocks, copies, &known);
                 out.facts.push(Fact::Copied {
                     slice: self.id,
                     stripe: target,
@@ -914,12 +981,12 @@ mod tests {
         let mut chunk = Chunk::empty(AllocCount(0));
         chunk.blocks = vec![Label::new(7, 9), Label::new(8, 4)];
         // under writer 8, the old writer's 7.9 gives way to 7.5, and 8.4 stays over 7.5
-        chunk.copy_over(AllocCount(0), WriterNo(8), &[Label::new(7, 5), Label::new(7, 5)], &BTreeMap::new());
+        chunk.copy_over(AllocCount(0), WriterNo(8), &[Label::new(7, 5), Label::new(7, 5)], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(chunk.blocks, vec![Label::new(7, 5), Label::new(8, 4)]);
         // while writer 7 is current its own 7.9 is kept over the source's 7.5
         let mut chunk = Chunk::empty(AllocCount(0));
         chunk.blocks = vec![Label::new(7, 9), Label::ABSENT];
-        chunk.copy_over(AllocCount(0), WriterNo(7), &[Label::new(7, 5), Label::new(7, 2)], &BTreeMap::new());
+        chunk.copy_over(AllocCount(0), WriterNo(7), &[Label::new(7, 5), Label::new(7, 2)], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(chunk.blocks, vec![Label::new(7, 9), Label::new(7, 2)]);
     }
 
@@ -1010,5 +1077,88 @@ mod tests {
         slice.apply_records(None);
         assert_eq!(slice.chunks[&STRIPE], chunk);
         assert_eq!(slice.boundaries[&VolumeIx(0)], both.into_iter().collect());
+    }
+
+    /// A copy lays each snapshot it names over the target's own view of it: the copy the target made
+    /// from a stale chunk at a write past the boundary, or its live blocks where it made none
+    /// (x23-rebuild-keeps-stale-copies)
+    #[test]
+    fn a_copy_lays_its_snapshot_copy_over_the_targets_own() {
+        let (s0, s1) = (SnapshotIx(0), SnapshotIx(1));
+        // the target lost write 7.2 of both blocks, and copied its stale chunk for snapshot 0 at 7.2
+        // when write 7.3 of block 0 crossed the boundary
+        let mut chunk = Chunk::empty(AllocCount(0));
+        chunk.blocks = vec![Label::new(7, 3), Label::new(7, 1)];
+        chunk.copies.insert(s0, vec![Label::new(7, 1), Label::new(7, 1)]);
+        // the sources hold 7.2 in both blocks, and no write crossed either boundary there
+        let known = BTreeMap::from([(s0, Label::new(7, 2)), (s1, Label::new(7, 4))]);
+        let copies = BTreeMap::from([
+            (s0, vec![Label::new(7, 2), Label::new(7, 2)]),
+            (s1, vec![Label::new(7, 2), Label::new(7, 2)]),
+        ]);
+        chunk.copy_over(AllocCount(0), WriterNo(7), &[Label::new(7, 2), Label::new(7, 2)], &copies, &known);
+        // snapshot 0 takes the sources' 7.2 over the stale 7.1
+        assert_eq!(chunk.copies[&s0], vec![Label::new(7, 2), Label::new(7, 2)]);
+        // snapshot 1, of which the target made no copy, is its live blocks with the sources' laid over them
+        assert_eq!(chunk.copies[&s1], vec![Label::new(7, 3), Label::new(7, 2)]);
+        // and the live blocks follow the one rule
+        assert_eq!(chunk.blocks, vec![Label::new(7, 3), Label::new(7, 2)]);
+    }
+
+    /// A copy lays its live blocks at or below a boundary only its target knows over the copy the
+    /// target keeps for it, and leaves a block past that boundary as it is
+    /// (x23-rebuild-keeps-stale-copies)
+    #[test]
+    fn a_copy_lays_its_live_blocks_over_a_copy_it_does_not_name() {
+        let s0 = SnapshotIx(0);
+        // write 7.4, past snapshot 0's boundary 7.3, reached the target alone, which copied its stale chunk
+        let mut chunk = Chunk::empty(AllocCount(0));
+        chunk.blocks = vec![Label::new(7, 4), Label::new(7, 1)];
+        chunk.copies.insert(s0, vec![Label::new(7, 1), Label::new(7, 1)]);
+        // the source knows no snapshot: it holds 7.2 in block 0, and in block 1 a label past the boundary
+        let known = BTreeMap::from([(s0, Label::new(7, 3))]);
+        chunk.copy_over(AllocCount(0), WriterNo(7), &[Label::new(7, 2), Label::new(7, 5)], &BTreeMap::new(), &known);
+        // the copy takes 7.2, and keeps its own block 1 rather than 7.5, past the boundary
+        assert_eq!(chunk.copies[&s0], vec![Label::new(7, 2), Label::new(7, 1)]);
+        // and the live blocks follow the one rule
+        assert_eq!(chunk.blocks, vec![Label::new(7, 4), Label::new(7, 5)]);
+    }
+
+    /// A copy teaches its target the boundaries it carries, durably: a late write at or below one that
+    /// carries none is laid over the copy it brought, and a listing names them
+    /// (x23-rebuild-keeps-stale-copies)
+    #[test]
+    fn a_copy_teaches_its_boundaries() {
+        let mut slice = slice();
+        let s0 = SnapshotIx(0);
+        // a copy brings 7.3 live and snapshot 0 at 7.2 holding 7.1, as the sources hold them
+        let mut blocks = vec![Label::ABSENT; usize::from(BLOCKS)];
+        blocks[0] = Label::new(7, 3);
+        let mut copy = vec![Label::ABSENT; usize::from(BLOCKS)];
+        copy[0] = Label::new(7, 1);
+        let body = Body::Copy {
+            volume: VolumeIx(0),
+            stripe: StripeIx(0),
+            alloc: AllocCount(0),
+            current: WriterNo(7),
+            blocks,
+            copies: BTreeMap::from([(s0, copy)]),
+            boundaries: BTreeMap::from([(s0, Label::new(7, 2))]),
+        };
+        deliver(&mut slice, body);
+        assert_eq!(slice.boundaries[&VolumeIx(0)], BTreeMap::from([(s0, Label::new(7, 2))]));
+        // write 7.2, sent before the snapshot and carrying no boundary, arrives late
+        deliver(&mut slice, write(7, 2));
+        let chunk = slice.effective(STRIPE);
+        assert_eq!(chunk.blocks[0], Label::new(7, 3));
+        assert_eq!(chunk.copies[&s0][0], Label::new(7, 2));
+        // and a listing names the boundary it learned
+        let out = deliver(&mut slice, Body::List { volume: VolumeIx(0), stripe: StripeIx(0), pg: PgIx(0), writer: None });
+        match &out.sends[..] {
+            [(_, Body::Listed { result: ListResult::Listing(listing), .. })] => {
+                assert_eq!(listing.boundaries, BTreeMap::from([(s0, Label::new(7, 2))]));
+            }
+            other => panic!("a listing: {other:?}"),
+        }
     }
 }
