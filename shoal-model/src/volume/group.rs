@@ -12,6 +12,11 @@
 //! and commits only at the epoch its begin moved to, so no write is acknowledged past the position
 //! once the rebuild's sources have installed it
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
+//! A recovery of a group whose every position restarted begins alike, moving the epoch and flagging
+//! nothing, since no position is current to acknowledge on, and lifts its marks only at the epoch its
+//! begin moved to, so a writer whose view kept a restart mark the recovery lifts is refused at every
+//! position once the recovery has installed the epoch there
+//! ([W17](../../../docs/src/future-work/volumes/writer-lane.md#durability)).
 //! Like the volume row's, each group is an atomic object read strongly and not modelled again.
 
 use std::collections::BTreeMap;
@@ -41,7 +46,9 @@ pub struct Mark {
     /// Whether a rebuild has begun on the position at the group's epoch: a writer waits on it for
     /// every write as on a current position, though nothing reads it, until the rebuild commits or a
     /// later mark gives it up
-    /// ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position))
+    /// ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
+    /// A recovery's begin flags none of its positions: none is current, so no writer that reads the
+    /// begun state acknowledges anything until the recovery commits
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rebuilding: bool,
 }
@@ -49,7 +56,8 @@ pub struct Mark {
 /// A placement group's state, as its tablet group holds it
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PgState {
-    /// The epoch, moved by every move's begin, switch and abort, and by every rebuild's begin
+    /// The epoch, moved by every move's begin, switch and abort, and by every rebuild's and recovery's
+    /// begin
     pub epoch: Epoch,
     /// The slice each position is on
     pub positions: Vec<SliceId>,
@@ -151,6 +159,24 @@ impl PgState {
     /// * `slice` - The slice
     pub fn marks_slice(&self, slice: SliceId) -> bool {
         self.pos_of(slice).is_some_and(|pos| !self.current(pos))
+    }
+
+    /// Whether a recovery naming some positions may begin on this state, or has begun: no position is
+    /// current, and every position it names is marked for a restart at the version it read
+    ///
+    /// # Arguments
+    ///
+    /// * `positions` - Each position the recovery names, with the mark version it read
+    pub fn recoverable(&self, positions: &[(Pos, u32)]) -> bool {
+        // nothing current, so no writer that reads the state acknowledges a write until the recovery
+        // commits
+        let none_current = self.pos_ids().into_iter().all(|pos| !self.current(pos));
+        // and every named position still marked for its restart, at the version the recovery read
+        let marked = positions.iter().all(|(pos, version)| {
+            self.versions.get(usize::from(pos.0)) == Some(version)
+                && self.marks.get(pos).is_some_and(|mark| mark.restarted)
+        });
+        !positions.is_empty() && none_current && marked
     }
 }
 
@@ -255,14 +281,28 @@ pub enum GroupCommand {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
         writers: BTreeMap<VolumeIx, WriterNo>,
     },
+    /// A recovery begins on a group whose every position restarted under write-back, conditioned on the
+    /// epoch, no move in flight, no position current and every position it names marked for a restart
+    /// at the version it read: the epoch moves, so a writer whose view kept a restart mark the recovery
+    /// lifts is refused at every position once the recovery has installed the epoch there
+    /// ([W17](../../../docs/src/future-work/volumes/writer-lane.md#durability))
+    RecoverBegin {
+        /// The placement group
+        pg: PgIx,
+        /// Each position to recover, with the mark version the recovery read
+        positions: Vec<(Pos, u32)>,
+        /// The epoch the recovery read
+        epoch: Epoch,
+    },
     /// Every position restarted under write-back: lift the marks of those that are back, conditioned
-    /// as a rebuild's commit is
+    /// on the epoch the recovery's begin moved to, and as a rebuild's commit is on each mark version
+    /// and each volume's bar
     RecoverAll {
         /// The placement group
         pg: PgIx,
         /// Each position recovered, with the mark version the recovery read
         positions: Vec<(Pos, u32)>,
-        /// The epoch the recovery read
+        /// The epoch the recovery's begin moved to
         epoch: Epoch,
         /// The writer number each volume's copies carried, as a rebuild's commit names it
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
@@ -469,13 +509,29 @@ impl TabletGroup {
                 }
                 _ => (false, false),
             },
+            GroupCommand::RecoverBegin { pg, positions, epoch } => match next.pgs.get_mut(pg) {
+                // begun already by this proposal: the epoch it moved to, every position as it read them
+                Some(state) if state.epoch == epoch.next() && state.moving.is_none() && state.recoverable(positions) => {
+                    (true, false)
+                }
+                // the epoch the recovery read, no move in flight, nothing current, and every position it
+                // names marked for a restart at the version it read
+                Some(state) if *epoch == state.epoch && state.moving.is_none() && state.recoverable(positions) => {
+                    // the epoch moves, so a writer whose view is older is refused at every position the
+                    // recovery installs it at; nothing is flagged, as nothing is current to acknowledge on
+                    state.epoch = state.epoch.next();
+                    (true, true)
+                }
+                _ => (false, false),
+            },
             GroupCommand::RecoverAll {
                 pg,
                 positions,
                 epoch,
                 writers,
             } => match next.pgs.get_mut(pg) {
-                // nor a recovery, whose copies raised every recovered slice's bar alike
+                // nor a recovery but at the epoch its begin moved to, whose copies raised every recovered
+                // slice's bar alike
                 Some(state)
                     if *epoch == state.epoch
                         && positions.iter().all(|(pos, version)| {
@@ -822,6 +878,95 @@ mod tests {
         assert!(!group.latest().pg(PgIx(0)).current(Pos(1)));
         assert!(group.propose(&recover(4)).0);
         assert!(group.latest().pg(PgIx(0)).current(Pos(1)));
+    }
+
+    /// A recovery begins on a group with nothing current, at the mark versions and epoch it read, moving
+    /// the epoch with nothing flagged, and lifts its restart marks only at the epoch its begin moved to
+    #[test]
+    fn a_recovery_begins_by_moving_the_epoch() {
+        let mut group = group();
+        // a restart's mark of a position at an epoch, relying on nothing
+        let restart = |pos: u8, epoch: u32| GroupCommand::Mark {
+            volume: VolumeIx(0),
+            writer: WriterNo(1),
+            pg: PgIx(0),
+            pos: Pos(pos),
+            since: Label::new(1, 3),
+            epoch: Epoch(epoch),
+            restarted: true,
+            relies: Vec::new(),
+        };
+        // a recovery's begin of some positions at the mark versions a group holds now, at an epoch
+        let begin_at = |group: &TabletGroup, positions: &[u8], epoch: u32| {
+            let state = group.latest().pg(PgIx(0));
+            GroupCommand::RecoverBegin {
+                pg: PgIx(0),
+                positions: positions.iter().map(|pos| (Pos(*pos), state.versions[usize::from(*pos)])).collect(),
+                epoch: Epoch(epoch),
+            }
+        };
+        // no recovery begins while a position is current
+        assert!(group.propose(&restart(2, 0)).0);
+        let early = begin_at(&group, &[2], 0);
+        assert!(!group.propose(&early).0);
+        // position 1 is marked missed rather than for a restart, and position 0 restarts too
+        let missed = GroupCommand::Mark {
+            volume: VolumeIx(0),
+            writer: WriterNo(1),
+            pg: PgIx(0),
+            pos: Pos(1),
+            since: Label::new(1, 4),
+            epoch: Epoch(0),
+            restarted: false,
+            relies: Vec::new(),
+        };
+        assert!(group.propose(&missed).0);
+        assert!(group.propose(&restart(0, 0)).0);
+        // a begin naming the missed position, at a version not the group's, or at another epoch is refused
+        let with_missed = begin_at(&group, &[0, 1, 2], 0);
+        assert!(!group.propose(&with_missed).0);
+        let stale = GroupCommand::RecoverBegin { pg: PgIx(0), positions: vec![(Pos(0), 0)], epoch: Epoch(0) };
+        assert!(!group.propose(&stale).0);
+        let later = begin_at(&group, &[0, 2], 1);
+        assert!(!group.propose(&later).0);
+        // the begin moves the epoch and nothing else: every position still marked, none waited on
+        let begin = begin_at(&group, &[0, 2], 0);
+        let before = group.latest().pg(PgIx(0)).clone();
+        assert!(group.propose(&begin).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert_eq!(state.epoch, Epoch(1));
+        assert_eq!((&state.marks, &state.versions), (&before.marks, &before.versions));
+        assert!(state.pos_ids().into_iter().all(|pos| !state.awaited(pos)));
+        // delivered again it is answered alike, and changes nothing
+        let len = group.history.len();
+        assert!(group.propose(&begin).0);
+        assert_eq!(group.history.len(), len);
+        // a lane command at the epoch before the begin is refused now
+        assert!(!group.propose(&restart(1, 0)).0);
+        // the recovery's commit is refused at the epoch it read, and lifts the restart marks at the
+        // epoch its begin moved to, leaving the missed mark to be rebuilt
+        let GroupCommand::RecoverBegin { positions, .. } = begin else {
+            unreachable!("just built");
+        };
+        let recover = |epoch: u32| GroupCommand::RecoverAll {
+            pg: PgIx(0),
+            positions: positions.clone(),
+            epoch: Epoch(epoch),
+            writers: BTreeMap::new(),
+        };
+        assert!(!group.propose(&recover(0)).0);
+        assert!(group.propose(&recover(1)).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert!(state.current(Pos(0)) && state.current(Pos(2)) && !state.current(Pos(1)));
+        // and no recovery begins while a move is in flight
+        let mut moving = self::group();
+        for pos in 0..3 {
+            assert!(moving.propose(&restart(pos, 0)).0);
+        }
+        let move_begin = GroupCommand::MoveBegin { pg: PgIx(0), pos: Pos(0), to: SliceId(5), epoch: Epoch(0) };
+        assert!(moving.propose(&move_begin).0);
+        let during = begin_at(&moving, &[0, 1, 2], 1);
+        assert!(!moving.propose(&during).0);
     }
 
     /// A move begins, switches and moves the epoch at each, and an abort leaves the old slice

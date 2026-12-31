@@ -445,9 +445,17 @@ go through `shoal`.**
   (`DriverPhase::Beginning`, then `InstallingBegin`), and the commit is refused unless the flag is
   still set at that epoch. A writer waits on a flagged position as on a current one
   (`PgState::awaited`), counting it toward no floor and never naming it a straggler, and a mark that
-  lands on it gives the rebuild up; a recovery begins nothing, since nothing is acknowledged while no
-  position is current. `no_rebuild_commits_a_position_lacking_an_acknowledged_write` holds every seed
-  to it. Since x23-resent-clear (2026-12-31) a tract's clear is conditioned on the row's version as
+  lands on it gives the rebuild up; ~~a recovery begins nothing, since nothing is acknowledged while no
+  position is current~~. `no_rebuild_commits_a_position_lacking_an_acknowledged_write` holds every seed
+  to it. Since x23-view-keeps-lifted-marks (2026-12-31) a recovery begins alike, by committing
+  `GroupCommand::RecoverBegin` at the epoch and the marks' versions it read, only while no position is
+  current and every position it names is restart-marked, which moves the epoch and flags nothing; its
+  driver installs the begun epoch at every position before it lists, and `RecoverAll` is refused at
+  any other epoch. Without it a writer whose view kept one position's restart mark, while another
+  volume's writer marked the rest behind its back, acknowledged on the others with the recovered
+  position current and unanswered. `no_write_is_acknowledged_past_a_current_position` and
+  `no_recovery_commits_a_position_lacking_an_acknowledged_write` hold every seed to it, and
+  `a_recovery_fences_a_writer_that_kept_a_restart_mark` builds the hole by hand, as no seed shows it. Since x23-resent-clear (2026-12-31) a tract's clear is conditioned on the row's version as
   well as the writer number (`RowCommand::ClearTracts`'s `version`), so a resent clear that lands
   after a later mark of its tract is refused, and a writer acts on a row's answer about a tract only as
   its own request's: a clear's by its version, a mark's no older than the newest row it has seen and

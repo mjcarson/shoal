@@ -8,16 +8,21 @@
 //! judged by oracles that pass the rules as written.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+
+use shoal_model::ids::NodeId;
+use shoal_model::invariants::Property;
 
 use shoal_model::volume::coverage::VolumeCoverage;
+use shoal_model::volume::event::{Body, Endpoint, Message, VolumeEvent};
 use shoal_model::volume::group::GroupCommand;
-use shoal_model::volume::history::{Fact, Held};
-use shoal_model::volume::ids::{SliceId, StripeRef};
+use shoal_model::volume::history::{Fact, Held, Outcome};
+use shoal_model::volume::ids::{BlockIx, GroupIx, PgIx, Pos, SliceId, StripeIx, StripeRef, VolumeIx, WriterId};
 use shoal_model::volume::layout::VolumeLayout;
-use shoal_model::volume::oracle::holds_write;
+use shoal_model::volume::oracle::{answered, holds_write};
 use shoal_model::volume::policy::VolumePolicy;
 use shoal_model::volume::row::Durability;
-use shoal_model::volume::schedule::{generate, VolumeParams, VolumeSchedule};
+use shoal_model::volume::schedule::{generate, VolumeBuilder, VolumeParams, VolumeSchedule};
 use shoal_model::volume::truth::Truth;
 use shoal_model::volume::world::VolumeWorld;
 
@@ -204,56 +209,72 @@ fn no_rebuild_commits_a_slice_below_its_groups_bar() {
     assert!(below.is_empty(), "rebuilds committed slices below their group's bar:\n{}", below.join("\n"));
 }
 
-/// No rebuild brings a position current while its target lacks, durably, a write acknowledged before
-/// the commit across the coverage seeds: the mark excused the target, the copy missed the write, and
-/// the position, current, breaks P28 (`x23-rebuild-races-excused-writes`)
+/// Which commit a check judges: a rebuild's of one position, or a recovery's of every restarted one
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    /// A rebuild's commit (`RebuildCommit`)
+    Rebuild,
+    /// A recovery's commit (`RecoverAll`)
+    Recovery,
+}
+
+/// Every slice a rebuild's or a recovery's commit brought current lacking, durably, a write that had
+/// to survive by the commit, a line each, across a block of seeds of every configuration
 ///
 /// A write counts once it must survive: under write-through from its acknowledgement, under
-/// write-back from the first flush to cover it. A recovery is left out, since it runs only while no
-/// position is current, when nothing is acknowledged.
-#[test]
-fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
-    // every rebuilt slice that lacked a write at its commit, by its run
+/// write-back from the first flush to cover it.
+///
+/// # Arguments
+///
+/// * `commit` - Which commit to judge
+/// * `seeds` - The seeds each configuration runs
+fn commits_lacking_a_write(commit: Commit, seeds: Range<u64>) -> Vec<String> {
+    // every slice that lacked a write at its commit, by its run
     let mut lacking = Vec::new();
     for params in configurations() {
         let layout = params.layout;
-        for seed in 0..COVERAGE_SEEDS {
+        for seed in seeds.clone() {
             let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
             let schedule = generate(&name, seed, &params, VolumePolicy::safe());
             let outcome = VolumeWorld::replay(&schedule);
             let truth = Truth::new(&outcome.history, &params, outcome.steps);
             for (step, fact) in &outcome.history.facts {
-                // a rebuild's commit, and the group as it found it
-                let Fact::GroupCommitted { group, cmd: GroupCommand::RebuildCommit { pg, pos, .. } } = fact else {
-                    continue;
+                // a commit of the kind judged: its group, its placement group and the positions it names
+                let (group, pg, positions) = match (commit, fact) {
+                    (Commit::Rebuild, Fact::GroupCommitted { group, cmd: GroupCommand::RebuildCommit { pg, pos, .. } }) => {
+                        (*group, *pg, vec![*pos])
+                    }
+                    (Commit::Recovery, Fact::GroupCommitted { group, cmd: GroupCommand::RecoverAll { pg, positions, .. } }) => {
+                        (*group, *pg, positions.iter().map(|(pos, _)| *pos).collect::<Vec<Pos>>())
+                    }
+                    _ => continue,
                 };
-                let state = truth.group_before(*group, *step).pg(*pg);
-                // a commit answered again brought nothing current
-                if state.current(*pos) {
-                    continue;
-                }
-                // every write of the placement group's stripes that must have survived by the commit
-                for write in &truth.acked {
-                    if layout.pg_of(write.stripe.stripe) != *pg || write.step > *step {
-                        continue;
-                    }
-                    let due = match params.durability {
-                        Durability::WriteThrough => true,
-                        Durability::WriteBack => truth
-                            .flush_covering(write.stripe.volume, write.label)
-                            .is_some_and(|flushed| flushed <= *step),
-                    };
-                    if !due {
-                        continue;
-                    }
-                    // is held, durably, by every slice of the position the commit brought current
-                    let alloc = truth.alloc_of(write.stripe.volume, write.label);
-                    for slice in state.slices(*pos) {
-                        if !holds_write(&truth.held_at(slice, write.stripe, *step).1, alloc, write) {
-                            lacking.push(format!(
-                                "{name}: group {}'s commit at step {step} brought position {} current on slice {} lacking write {} of {}, acknowledged at step {}",
-                                pg.0, pos.0, slice.0, write.label, write.stripe, write.step
-                            ));
+                // the group as the commit found it; a position current already was brought nothing
+                let state = truth.group_before(group, *step).pg(pg);
+                for pos in positions.into_iter().filter(|pos| !state.current(*pos)) {
+                    // every write of the placement group's stripes that must have survived by the commit
+                    for write in &truth.acked {
+                        if layout.pg_of(write.stripe.stripe) != pg || write.step > *step {
+                            continue;
+                        }
+                        let due = match params.durability {
+                            Durability::WriteThrough => true,
+                            Durability::WriteBack => truth
+                                .flush_covering(write.stripe.volume, write.label)
+                                .is_some_and(|flushed| flushed <= *step),
+                        };
+                        if !due {
+                            continue;
+                        }
+                        // is held, durably, by every slice of the position the commit brought current
+                        let alloc = truth.alloc_of(write.stripe.volume, write.label);
+                        for slice in state.slices(pos) {
+                            if !holds_write(&truth.held_at(slice, write.stripe, *step).1, alloc, write) {
+                                lacking.push(format!(
+                                    "{name}: group {}'s {commit:?} at step {step} brought position {} current on slice {} lacking write {} of {}, acknowledged at step {}",
+                                    pg.0, pos.0, slice.0, write.label, write.stripe, write.step
+                                ));
+                            }
                         }
                     }
                 }
@@ -262,11 +283,215 @@ fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
     }
     lacking.sort();
     lacking.dedup();
+    lacking
+}
+
+/// What last made a position current by a step: the command its group committed and the step it
+/// committed at, or the world's start for a position never marked by then
+///
+/// # Arguments
+///
+/// * `truth` - The ground truth
+/// * `group` - The tablet group keeping the placement group
+/// * `pg` - The placement group
+/// * `pos` - The position, current at the step
+/// * `by` - The step
+fn made_current(truth: &Truth, group: GroupIx, pg: PgIx, pos: Pos, by: u64) -> String {
+    // every version of the group by the step, and the last of them that held the position marked
+    let versions: Vec<_> = truth
+        .group_timeline(group)
+        .versions()
+        .iter()
+        .take_while(|(step, _)| *step <= by)
+        .collect();
+    let Some(marked) = versions.iter().rposition(|(_, state)| !state.pg(pg).current(pos)) else {
+        return "the start".to_string();
+    };
+    // the version after it brought the position current, by the command committed at its step
+    let step = versions[marked + 1].0;
+    let cmd = truth.history.facts.iter().find_map(|(at, fact)| match fact {
+        Fact::GroupCommitted { group: committed, cmd } if *at == step && *committed == group => Some(cmd),
+        _ => None,
+    });
+    // named by its kind alone
+    let kind = match cmd {
+        Some(GroupCommand::RebuildCommit { .. }) => "RebuildCommit",
+        Some(GroupCommand::RecoverAll { .. }) => "RecoverAll",
+        Some(_) => "another command",
+        None => "no command",
+    };
+    format!("{kind} at step {step}")
+}
+
+/// Every write acknowledged while a position its group held current had not answered it, a line each
+/// naming the command and the step that last made that position current, across a block of seeds of
+/// every configuration
+///
+/// # Arguments
+///
+/// * `seeds` - The seeds each configuration runs
+fn acks_past_a_current_position(seeds: Range<u64>) -> Vec<String> {
+    // every acknowledgement past a current position that had not answered, by its run
+    let mut past = Vec::new();
+    for params in configurations() {
+        let layout = params.layout;
+        for seed in seeds.clone() {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let outcome = VolumeWorld::replay(&schedule);
+            let truth = Truth::new(&outcome.history, &params, outcome.steps);
+            for write in &truth.acked {
+                // the write's group as it stood at the acknowledgement
+                let pg = layout.pg_of(write.stripe.stripe);
+                let group = layout.group_of(pg);
+                let state = truth.pg_at(pg, write.step);
+                // every position it held current had answered the write
+                for pos in state.pos_ids().into_iter().filter(|pos| state.current(*pos)) {
+                    let slice = state.positions[usize::from(pos.0)];
+                    if !answered(&truth, slice, write, write.step) {
+                        past.push(format!(
+                            "{name}: write {} of {} was acknowledged at step {} with position {} of group {} on slice {} current and not answering it, current since {}",
+                            write.label,
+                            write.stripe,
+                            write.step,
+                            pos.0,
+                            pg.0,
+                            slice.0,
+                            made_current(&truth, group, pg, pos, write.step)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    past.sort();
+    past.dedup();
+    past
+}
+
+/// No write is acknowledged while a position its group holds current has not answered it, across the
+/// coverage seeds: P28's first clause at every acknowledgement rather than its first break, each line
+/// naming the rebuild's or the recovery's commit that made the position current behind the writer's
+/// view (`x23-view-keeps-lifted-marks`)
+#[test]
+fn no_write_is_acknowledged_past_a_current_position() {
+    let past = acks_past_a_current_position(0..COVERAGE_SEEDS);
+    assert!(
+        past.is_empty(),
+        "writes were acknowledged past a current position that had not answered:\n{}",
+        past.join("\n")
+    );
+}
+
+/// No rebuild brings a position current while its target lacks, durably, a write acknowledged before
+/// the commit across the coverage seeds: the mark excused the target, the copy missed the write, and
+/// the position, current, breaks P28 (`x23-rebuild-races-excused-writes`)
+///
+/// A recovery's commit is judged alike by `no_recovery_commits_a_position_lacking_an_acknowledged_write`.
+#[test]
+fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
+    let lacking = commits_lacking_a_write(Commit::Rebuild, 0..COVERAGE_SEEDS);
     assert!(
         lacking.is_empty(),
         "rebuilds committed positions lacking an acknowledged write:\n{}",
         lacking.join("\n")
     );
+}
+
+/// No recovery brings a position current while it lacks, durably, a write that had to survive by the
+/// commit across the coverage seeds: a writer whose view kept a restart mark acknowledged a write the
+/// recovery's listing missed, and the recovered position, current, breaks P28
+/// (`x23-view-keeps-lifted-marks`)
+#[test]
+fn no_recovery_commits_a_position_lacking_an_acknowledged_write() {
+    let lacking = commits_lacking_a_write(Commit::Recovery, 0..COVERAGE_SEEDS);
+    assert!(
+        lacking.is_empty(),
+        "recoveries committed positions lacking an acknowledged write:\n{}",
+        lacking.join("\n")
+    );
+}
+
+/// A writer whose view kept a restart mark that a recovery lifted acknowledges nothing past the
+/// recovered position (`x23-view-keeps-lifted-marks`)
+///
+/// Two volumes share placement group 0 under write-back. Writer 0's read marks position 0 restarted;
+/// positions 1 and 2 restart, and writer 1's read marks both behind writer 0's back; a rebuild
+/// recovers all three. Writer 0, its view still marking position 0 alone, writes, and its write
+/// reaches positions 1 and 2 first: acknowledged then, position 0 is current and has not answered it,
+/// which P28 forbids. A recovery's begin moves the epoch, so positions 1 and 2 refuse the write and
+/// writer 0 reads the group again, waits on all three, and acknowledges once position 0 answers.
+#[test]
+fn a_recovery_fences_a_writer_that_kept_a_restart_mark() {
+    let params = VolumeParams::by_hand(VolumeLayout::TwoVolumes, Durability::WriteBack);
+    let mut built = VolumeBuilder::new("a-recovery-fences-a-writer", &params, VolumePolicy::safe());
+    // placement group 0 is on slices 0, 2 and 4, one a node, and stripe 0 of each volume is in it
+    let (first, second) = (WriterId(0), WriterId(1));
+    let pg = PgIx(0);
+    // each volume attached to a writer of its own
+    for (writer, volume) in [(first, VolumeIx(0)), (second, VolumeIx(1))] {
+        let op = built.op();
+        assert!(built.apply(VolumeEvent::Attach { op, writer, volume }), "writer {} attaches", writer.0);
+        built.settle();
+    }
+    // writer 0 writes stripe 0, and every position holds it
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Write { op, writer: first, stripe: StripeIx(0), blocks: vec![BlockIx(0)] }));
+    built.settle();
+    assert!(built.world.history.answered(op), "writer 0's first write is acknowledged");
+    // position 0's node restarts, and writer 0's read of it marks it restarted
+    assert!(built.apply(VolumeEvent::Crash { node: NodeId(0) }));
+    assert!(built.apply(VolumeEvent::Restart { node: NodeId(0) }));
+    built.settle();
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Read { op, writer: first, stripe: StripeIx(0), block: BlockIx(0), pos: Pos(0) }));
+    built.settle();
+    // positions 1 and 2 restart, and writer 1's read marks both, which writer 0 does not hear of
+    for node in [NodeId(1), NodeId(2)] {
+        assert!(built.apply(VolumeEvent::Crash { node }));
+        assert!(built.apply(VolumeEvent::Restart { node }));
+    }
+    built.settle();
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Read { op, writer: second, stripe: StripeIx(0), block: BlockIx(0), pos: Pos(1) }));
+    built.settle();
+    // every position is marked for a restart, and writer 0's view marks position 0 alone
+    let state = built.world.groups[&GroupIx(0)].latest().pg(pg).clone();
+    assert!(
+        state.pos_ids().iter().all(|pos| state.marks.get(pos).is_some_and(|mark| mark.restarted)),
+        "every position is marked restarted: {state:?}"
+    );
+    let view = built.world.writers[&first].pg(pg).expect("writer 0 read the group").clone();
+    assert!(!view.current(Pos(0)) && view.current(Pos(1)) && view.current(Pos(2)), "writer 0's view: {view:?}");
+    // a rebuild recovers all three
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Rebuild { op, pg, pos: Pos(0) }));
+    built.settle();
+    let state = built.world.groups[&GroupIx(0)].latest().pg(pg).clone();
+    assert!(state.pos_ids().iter().all(|pos| state.current(*pos)), "the recovery lifted every mark: {state:?}");
+    // writer 0 writes stripe 0 again, and its write reaches positions 1 and 2, and is answered, first
+    let write = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write, writer: first, stripe: StripeIx(0), blocks: vec![BlockIx(1)] }));
+    for slice in [SliceId(2), SliceId(4)] {
+        let sent = |m: &Message| m.from == Endpoint::Writer(first) && m.to == Endpoint::Slice(slice) && matches!(m.body, Body::LaneWrite { .. });
+        assert!(built.deliver(sent), "writer 0's write reaches slice {}", slice.0);
+    }
+    for slice in [SliceId(2), SliceId(4)] {
+        let answer = |m: &Message| m.from == Endpoint::Slice(slice) && m.to == Endpoint::Writer(first) && matches!(m.body, Body::LaneAnswer { .. });
+        assert!(built.deliver(answer), "slice {} answers writer 0's write", slice.0);
+    }
+    built.settle();
+    // the write is acknowledged, every event fits on replay, and P28 holds
+    let schedule = built.build();
+    let outcome = VolumeWorld::replay(&schedule);
+    assert_eq!(outcome.skipped, 0, "every built event fits on replay");
+    assert!(
+        matches!(outcome.history.ops[&write].outcome, Some(Outcome::Written { .. })),
+        "writer 0's second write is acknowledged: {:?}",
+        outcome.history.ops[&write]
+    );
+    let verdict = outcome.judge(&params);
+    assert!(verdict.of(Property::P28).is_none(), "P28 broke: {}", verdict.of(Property::P28).expect("just found"));
 }
 
 /// No tract reads clean in its volume's row while the writer the row names has a write into it in
@@ -392,25 +617,48 @@ fn no_tract_reads_clean_under_its_writers_write_in_flight() {
 /// against a discard it had not synced (`x23-superseded-before-sync`), two from a rebuild's copy
 /// lowering an earlier writer's write its target took after the listing
 /// (`x23-copy-lowers-an-earlier-writers-write`), and 24 left to `x23-wider-seeds-triage`.
+///
+/// `x23-view-keeps-lifted-marks` (2026-12-31) begins every recovery with a commit that moves the
+/// group's epoch and installs it at every position before the listing, as a rebuild's begin does, so
+/// each of the 166 runs of seeds 0 to 63 that recovers a group generates differently from its first
+/// recovery, and no other run moves. Every break before its run's divergence stayed as it was. No
+/// generated seed showed the hole, a writer whose view kept a restart mark that a recovery lifted
+/// after another volume's writer marked the rest behind its back, which
+/// `a_recovery_fences_a_writer_that_kept_a_restart_mark` builds by hand. Two entries went after their
+/// run's divergence: ThreeOnThree-WriteBack-0's progress, and ThreeOnThree-WriteBack-3's P30, whose
+/// hole stands by its trace. Five breaks came after their run's divergence, each traced:
+/// ThreeOnThree-WriteBack-5's P30 to a restarted slice answering a FLUSH synced though it lost the
+/// write, and four of `TwoVolumes` under write-back to the progress bound, each run with a recovery
+/// in the calm, 68 to 277 steps from its begin to its commit, and each work finishing 8 to 50 steps
+/// past the bound. ThreeOnFive-WriteBack-4's P33 survived the divergence, the same break six steps
+/// later. Seeds 16 to 63, run once and not held here, broke 53 times in 47 of 288 runs, against 46 in
+/// 40 before: the progress bound 23 times rather than 15, 19 of them `TwoVolumes` under write-back,
+/// each finishing late but for ThreeOnThree-WriteBack-25's fenced rebuild, still copying at the run's
+/// end; one P31 came, TwoVolumes-WriteBack-37's, untraced and left to `x23-wider-seeds-triage`; and
+/// two went, one of a restarted slice's FLUSH and one of an unlearned allocation count.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
-    // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks;
-    // no safe seed shows it since x23-rebuild-races-excused-writes fenced the writer at a rebuild's begin
+    // a writer's view keeps a mark a rebuild or a recovery lifted, and acknowledges a write the position,
+    // current again, lacks; no safe seed shows it since x23-rebuild-races-excused-writes fenced a rebuild's
+    // begin, nor ever showed a recovery's, which a_recovery_fences_a_writer_that_kept_a_restart_mark builds
     ("x23-view-keeps-lifted-marks", &[]),
     // a writer completes its own snapshot before touching the tracts it inherited dirty
     ("x23-snapshot-before-reconcile", &[("ThreeOnFive-WriteBack-4", "P33")]),
     // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost
     // writes of; no safe seed shows it since x23-rebuild-below-bar moved ThreeOnThree-WriteBack-0
     ("x23-rebuild-keeps-stale-copies", &[]),
-    // a rebuild's begin and install round, and every writer's resend at its epoch, take a rebuild in the
-    // calm past the progress bound
+    // a rebuild's or a recovery's begin and install round, and every writer's resend at its epoch, take a
+    // rebuild or a recovery in the calm past the progress bound
     (
         "x23-fenced-rebuilds-outlast-progress",
         &[
-            ("ThreeOnThree-WriteBack-0", "progress-mark"),
             ("ThreeOnFive-WriteBack-10", "progress-mark"),
             ("TwoVolumes-WriteThrough-13", "progress-write"),
+            ("TwoVolumes-WriteBack-3", "progress-mark"),
+            ("TwoVolumes-WriteBack-4", "progress-write"),
             ("TwoVolumes-WriteBack-9", "progress-mark"),
             ("TwoVolumes-WriteBack-12", "progress-write"),
+            ("TwoVolumes-WriteBack-14", "progress-write"),
+            ("TwoVolumes-WriteBack-15", "progress-write"),
         ],
     ),
     // a writer learns a stripe's allocation count only at a first touch, so it writes or discards a
@@ -430,7 +678,7 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     ("x23-row-vouches-superseded-writer", &[("ThreeOnThree-WriteThrough-0", "P27")]),
     // a write-back slice restarted after answering a write answers its writer's FLUSH synced though it
     // lost the write, so the writer clears the tract with a current position lacking it
-    ("x23-restarted-slice-answers-flush", &[("ThreeOnThree-WriteBack-3", "P30")]),
+    ("x23-restarted-slice-answers-flush", &[("ThreeOnThree-WriteBack-5", "P30")]),
     // a rebuild's commit is not conditioned on its sources staying current, so a source marked
     // after the listing brings back what its mark excluded; no safe seed shows it, and it stands by
     // its trace
@@ -527,3 +775,4 @@ fn the_model_adds_no_dependency_beyond_serde_and_serde_json() {
         );
     }
 }
+

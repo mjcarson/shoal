@@ -489,7 +489,7 @@ impl VolumeWorld {
                                 self.coverage.restart_marks += 1;
                             }
                         }
-                        GroupCommand::RebuildBegin { .. } => {}
+                        GroupCommand::RebuildBegin { .. } | GroupCommand::RecoverBegin { .. } => {}
                         GroupCommand::RebuildCommit { .. } => self.coverage.rebuilds += 1,
                         GroupCommand::RecoverAll { .. } => self.coverage.recoveries += 1,
                         GroupCommand::MoveBegin { .. } => {}

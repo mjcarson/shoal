@@ -259,7 +259,7 @@ pub fn holds_write(held: &Held, alloc: Option<AllocCount>, write: &Acked) -> boo
 /// * `slice` - The slice
 /// * `write` - The write
 /// * `step` - The step
-fn answered(truth: &Truth, slice: SliceId, write: &Acked, step: u64) -> bool {
+pub fn answered(truth: &Truth, slice: SliceId, write: &Acked, step: u64) -> bool {
     let alloc = truth.alloc_of(write.stripe.volume, write.label);
     let (written, durable) = truth.held_at(slice, write.stripe, step);
     match truth.durability() {
