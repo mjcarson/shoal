@@ -30,7 +30,8 @@ struct Args {
     /// Where it listens: its host's address and the holders' port, 13500
     #[clap(long)]
     listen: SocketAddr,
-    /// The directory its journal and chunks go in: absent or empty, never wiped
+    /// The directory its journal and chunks go in: absent or empty, never wiped; a relative one is
+    /// taken from the working directory
     #[clap(long)]
     dir: PathBuf,
     /// The cpu its executor is pinned to; unbound when not given
@@ -68,9 +69,12 @@ fn main() -> color_eyre::Result<()> {
         .ok_or_else(|| eyre!("--in-place-sync is each or batch, not {}", args.in_place_sync))?;
     let geometry = Geometry::from_name(&args.geometry)
         .ok_or_else(|| eyre!("--geometry is 1m4k, 4m64k or 4m4k, not {}", args.geometry))?;
+    // the directory made absolute, since glommio opens a directory by a relative path as if from
+    // no directory at all and fails the first chunk's directory sync with EBADF
+    let dir = std::path::absolute(&args.dir).map_err(|error| eyre!("--dir {}: {error}", args.dir.display()))?;
     holder::run(HolderConf {
         listen: args.listen,
-        dir: args.dir,
+        dir,
         cpu: args.cpu,
         ring_bytes: args.ring_bytes,
         io_memory: args.io_memory,
