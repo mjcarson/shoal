@@ -2,7 +2,9 @@
 //!
 //! A writer numbers every write, sends it to every position of its stripe's placement group, and
 //! answers its host once every current position holds it, or once `k + f` do and every other is
-//! marked missed by a committed mark ([W17](../../../docs/src/future-work/volumes/writer-lane.md)). It
+//! marked missed by a committed mark ([W17](../../../docs/src/future-work/volumes/writer-lane.md)),
+//! though a position whose rebuild has begun is waited on as a current one, counting toward no floor
+//! and never named a straggler ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)). It
 //! marks a tract dirty before its first write into it and clears tracts in batches once their writes
 //! are everywhere. A takeover raises the row's writer number, bars every group of the stripe table,
 //! and touches every stripe of a dirty tract before it serves a block of it, adopting the newest
@@ -319,34 +321,45 @@ impl Writer {
         Label { writer: self.number, write: WriteNo(self.acked_prefix) }
     }
 
-    /// The slices of a write's group that hold it, position by position, and which are current
+    /// The positions of a write's group: those current, those it waits on, and which of those hold it
+    ///
+    /// A writer waits on every current position and on every position whose rebuild has begun, which
+    /// holds the write once the writer's own copy reaches it, though it counts toward no floor.
     ///
     /// # Arguments
     ///
     /// * `write` - The write
-    fn holders(&self, write: &InFlight) -> Option<(Vec<Pos>, Vec<Pos>)> {
+    fn holders(&self, write: &InFlight) -> Option<(Vec<Pos>, Vec<Pos>, Vec<Pos>)> {
         let state = self.pg(self.layout.pg_of(write.stripe))?;
         let current: Vec<Pos> = state.pos_ids().into_iter().filter(|p| state.current(*p)).collect();
+        let awaited: Vec<Pos> = state.pos_ids().into_iter().filter(|p| state.awaited(*p)).collect();
         // a moving position holds a write only when both its slices do
-        let holding = current
+        let holding = awaited
             .iter()
             .copied()
             .filter(|pos| state.slices(*pos).iter().all(|s| write.answered.contains(s)))
             .collect();
-        Some((current, holding))
+        Some((current, awaited, holding))
     }
 
-    /// Whether a write is held by every current position, at least `k + f` of them
+    /// Whether a write is held by every position it waits on, at least `k + f` of them current
     ///
     /// # Arguments
     ///
     /// * `write` - The write
     pub fn acknowledgeable(&self, write: &InFlight) -> bool {
-        self.holders(write)
-            .is_some_and(|(current, holding)| current.len() >= ACK_FLOOR && holding.len() == current.len())
+        self.holders(write).is_some_and(|(current, awaited, holding)| {
+            current.len() >= ACK_FLOOR && holding.len() == awaited.len()
+        })
     }
 
-    /// The current positions a write is waiting on past its straggler bound, once `k + f` hold it
+    /// The positions a write is waiting on past its straggler bound, once `k + f` current ones hold
+    /// it: silent current positions alone
+    ///
+    /// A position whose rebuild has begun is waited on but never named a straggler: a mark would give
+    /// the rebuild up, and a target slowed by its copy would be given up again on every attempt. A
+    /// rebuild whose target fails is given up by its driver
+    /// ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
     ///
     /// # Arguments
     ///
@@ -354,10 +367,14 @@ impl Writer {
     pub fn stragglers(&self, write: &InFlight) -> Vec<Pos> {
         let pg = self.layout.pg_of(write.stripe);
         match self.holders(write) {
-            Some((current, holding)) if holding.len() >= ACK_FLOOR => current
-                .into_iter()
-                .filter(|pos| !holding.contains(pos) && !self.marking.contains(&(pg, *pos)))
-                .collect(),
+            Some((current, _, holding))
+                if holding.iter().filter(|pos| current.contains(pos)).count() >= ACK_FLOOR =>
+            {
+                current
+                    .into_iter()
+                    .filter(|pos| !holding.contains(pos) && !self.marking.contains(&(pg, *pos)))
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -1211,11 +1228,11 @@ impl VolumeWorld {
             }
             return;
         }
-        // held by every current position: answered, and kept no longer
+        // held by every position it waits on: answered, and kept no longer
         let write = writer.writes.remove(&number).expect("just found");
         let past_a_mark = writer
             .pg(writer.layout.pg_of(write.stripe))
-            .is_some_and(|state| !state.marks.is_empty());
+            .is_some_and(|state| state.marks.values().any(|mark| !mark.rebuilding));
         if write.discard {
             self.coverage.discards += 1;
         } else {
@@ -1290,9 +1307,9 @@ impl VolumeWorld {
         let stripe = writer.writes[&number].stripe;
         let pg = writer.layout.pg_of(stripe);
         // the mark relies on the current positions that hold the write, k + f of them or more
-        let relies = writer
+        let relies: Vec<Pos> = writer
             .holders(&writer.writes[&number])
-            .map(|(_, holding)| holding)
+            .map(|(current, _, holding)| holding.into_iter().filter(|pos| current.contains(pos)).collect())
             .unwrap_or_default();
         for pos in silent {
             // the position may lack every write of the group it has not answered, from the first
@@ -1916,26 +1933,27 @@ impl VolumeWorld {
     }
 
     /// Whether a flush need not wait for a slice: every position it holds of the writer's groups
-    /// is marked, or it holds none any more
+    /// is marked with no rebuild begun, or it holds none any more
     ///
     /// # Arguments
     ///
     /// * `writer` - The writer
     /// * `slice` - The slice
     fn excused(&self, writer: &Writer, slice: SliceId) -> bool {
-        let mut holds_current = false;
+        let mut holds_awaited = false;
         for pg in writer.layout.pg_ids() {
             match writer.pg(pg) {
                 // a group it has not read could hold the slice current
                 None => return false,
                 Some(state) => {
+                    // a position whose rebuild has begun is waited on as a current one
                     if let Some(pos) = state.pos_of(slice) {
-                        holds_current |= state.current(pos);
+                        holds_awaited |= state.awaited(pos);
                     }
                 }
             }
         }
-        !holds_current
+        !holds_awaited
     }
 
     /// Excuse the slices a flush waits on that are marked now, and finish it once none is left

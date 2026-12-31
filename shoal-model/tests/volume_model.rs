@@ -14,6 +14,7 @@ use shoal_model::volume::group::GroupCommand;
 use shoal_model::volume::history::{Fact, Held};
 use shoal_model::volume::ids::{SliceId, StripeRef};
 use shoal_model::volume::layout::VolumeLayout;
+use shoal_model::volume::oracle::holds_write;
 use shoal_model::volume::policy::VolumePolicy;
 use shoal_model::volume::row::Durability;
 use shoal_model::volume::schedule::{generate, VolumeParams, VolumeSchedule};
@@ -203,6 +204,71 @@ fn no_rebuild_commits_a_slice_below_its_groups_bar() {
     assert!(below.is_empty(), "rebuilds committed slices below their group's bar:\n{}", below.join("\n"));
 }
 
+/// No rebuild brings a position current while its target lacks, durably, a write acknowledged before
+/// the commit across the coverage seeds: the mark excused the target, the copy missed the write, and
+/// the position, current, breaks P28 (`x23-rebuild-races-excused-writes`)
+///
+/// A write counts once it must survive: under write-through from its acknowledgement, under
+/// write-back from the first flush to cover it. A recovery is left out, since it runs only while no
+/// position is current, when nothing is acknowledged.
+#[test]
+fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
+    // every rebuilt slice that lacked a write at its commit, by its run
+    let mut lacking = Vec::new();
+    for params in configurations() {
+        let layout = params.layout;
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let outcome = VolumeWorld::replay(&schedule);
+            let truth = Truth::new(&outcome.history, &params, outcome.steps);
+            for (step, fact) in &outcome.history.facts {
+                // a rebuild's commit, and the group as it found it
+                let Fact::GroupCommitted { group, cmd: GroupCommand::RebuildCommit { pg, pos, .. } } = fact else {
+                    continue;
+                };
+                let state = truth.group_before(*group, *step).pg(*pg);
+                // a commit answered again brought nothing current
+                if state.current(*pos) {
+                    continue;
+                }
+                // every write of the placement group's stripes that must have survived by the commit
+                for write in &truth.acked {
+                    if layout.pg_of(write.stripe.stripe) != *pg || write.step > *step {
+                        continue;
+                    }
+                    let due = match params.durability {
+                        Durability::WriteThrough => true,
+                        Durability::WriteBack => truth
+                            .flush_covering(write.stripe.volume, write.label)
+                            .is_some_and(|flushed| flushed <= *step),
+                    };
+                    if !due {
+                        continue;
+                    }
+                    // is held, durably, by every slice of the position the commit brought current
+                    let alloc = truth.alloc_of(write.stripe.volume, write.label);
+                    for slice in state.slices(*pos) {
+                        if !holds_write(&truth.held_at(slice, write.stripe, *step).1, alloc, write) {
+                            lacking.push(format!(
+                                "{name}: group {}'s commit at step {step} brought position {} current on slice {} lacking write {} of {}, acknowledged at step {}",
+                                pg.0, pos.0, slice.0, write.label, write.stripe, write.step
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lacking.sort();
+    lacking.dedup();
+    assert!(
+        lacking.is_empty(),
+        "rebuilds committed positions lacking an acknowledged write:\n{}",
+        lacking.join("\n")
+    );
+}
+
 /// What the safe policy is known to break across the coverage seeds, by the found node that holds
 /// each hole, every entry a run and a property, or a run and the progress bound it broke
 ///
@@ -239,6 +305,18 @@ fn no_rebuild_commits_a_slice_below_its_groups_bar() {
 /// each judged again by its shape: ThreeOnFive-WriteThrough-12's P28 moved from triage to a view
 /// keeping a lifted mark, TwoVolumes-WriteThrough-8's P28 to the rebuild its P30 came from, and
 /// ThreeOnThree-WriteBack-11's P33 to triage; the other five kept their node.
+///
+/// `x23-rebuild-races-excused-writes` (2026-12-31) begins every rebuild with a commit that moves the
+/// group's epoch, installs that epoch at every position before it lists, and has a writer wait on the
+/// position it rebuilds, so all 96 runs generate differently from their first rebuild, the earliest
+/// at step 124. Every break before that step stayed as it was. Its own six entries no longer break,
+/// nor any of `x23-view-keeps-lifted-marks`' ten, two of which were traced to the same race seen
+/// from the writer: a write that left after the listing, acknowledged on a view the commit had not
+/// reached. Twenty-six entries went, triage's eight among them, untraced; two survived, both
+/// `x23-resent-clear`'s. Thirteen breaks came after their run's divergence, each traced: six of the
+/// progress bound to the fence's slower rebuilds, five to a writer that never learned a stripe's
+/// allocation count, one to a slice admitting a superseded writer's write on the row's word, and one
+/// to a snapshot completed before its writer reconciled.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
     (
@@ -246,56 +324,47 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         &[
             ("ThreeOnThree-WriteThrough-3", "P30"),
             ("ThreeOnThree-WriteBack-3", "P30"),
-            ("ThreeOnFive-WriteThrough-6", "P33"),
         ],
     ),
-    // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks
-    (
-        "x23-view-keeps-lifted-marks",
-        &[
-            ("ThreeOnThree-WriteThrough-4", "P28"),
-            ("ThreeOnThree-WriteThrough-5", "P28"),
-            ("ThreeOnThree-WriteThrough-6", "P28"),
-            ("ThreeOnThree-WriteThrough-9", "P28"),
-            ("ThreeOnThree-WriteThrough-15", "P28"),
-            ("ThreeOnThree-WriteBack-1", "P28"),
-            ("ThreeOnFive-WriteThrough-6", "P28"),
-            ("ThreeOnFive-WriteThrough-12", "P28"),
-            ("ThreeOnFive-WriteThrough-15", "P28"),
-            ("TwoVolumes-WriteBack-7", "P28"),
-        ],
-    ),
-    // a rebuild commits before its target holds, durably, a write its mark excused and the copy missed
-    (
-        "x23-rebuild-races-excused-writes",
-        &[
-            ("ThreeOnFive-WriteThrough-7", "P28"),
-            ("TwoVolumes-WriteThrough-6", "P28"),
-            ("TwoVolumes-WriteThrough-8", "P28"),
-            ("TwoVolumes-WriteThrough-8", "P30"),
-            ("TwoVolumes-WriteThrough-11", "P28"),
-            ("TwoVolumes-WriteThrough-11", "P30"),
-        ],
-    ),
+    // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks;
+    // no safe seed shows it since x23-rebuild-races-excused-writes fenced the writer at a rebuild's begin
+    ("x23-view-keeps-lifted-marks", &[]),
     // a writer completes its own snapshot before touching the tracts it inherited dirty
-    ("x23-snapshot-before-reconcile", &[("ThreeOnThree-WriteThrough-6", "P33")]),
+    ("x23-snapshot-before-reconcile", &[("ThreeOnFive-WriteBack-4", "P33")]),
     // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost
     // writes of; no safe seed shows it since x23-rebuild-below-bar moved ThreeOnThree-WriteBack-0
     ("x23-rebuild-keeps-stale-copies", &[]),
-    // breaks no hole above explains yet, to be traced
+    // a rebuild's begin and install round, and every writer's resend at its epoch, take a rebuild in the
+    // calm past the progress bound
     (
-        "x23-safe-triage",
+        "x23-fenced-rebuilds-outlast-progress",
         &[
-            ("ThreeOnThree-WriteThrough-6", "P30"),
-            ("ThreeOnThree-WriteBack-10", "P33"),
-            ("ThreeOnThree-WriteBack-11", "P33"),
-            ("ThreeOnThree-WriteBack-12", "P28"),
-            ("ThreeOnThree-WriteBack-12", "P30"),
-            ("ThreeOnFive-WriteBack-1", "P30"),
-            ("TwoVolumes-WriteBack-3", "P30"),
-            ("TwoVolumes-WriteBack-12", "progress-mark"),
+            ("ThreeOnThree-WriteBack-0", "progress-mark"),
+            ("TwoVolumes-WriteThrough-8", "progress-mark"),
+            ("TwoVolumes-WriteThrough-13", "progress-mark"),
+            ("TwoVolumes-WriteBack-7", "progress-mark"),
+            ("TwoVolumes-WriteBack-9", "progress-write"),
+            ("TwoVolumes-WriteBack-12", "progress-write"),
         ],
     ),
+    // a writer learns a stripe's allocation count only at a first touch, so it writes or discards a
+    // stripe of a tract clean at its attach at a count it never learned
+    (
+        "x23-unlearned-allocation-count",
+        &[
+            ("ThreeOnFive-WriteThrough-4", "P33"),
+            ("ThreeOnFive-WriteThrough-10", "P29"),
+            ("ThreeOnFive-WriteThrough-10", "P31"),
+            ("ThreeOnFive-WriteThrough-10", "P33"),
+            ("ThreeOnFive-WriteThrough-10", "P34"),
+        ],
+    ),
+    // a slice cut off through a takeover admits the superseded writer's deferred write once the row
+    // names a writer at or above it
+    ("x23-row-vouches-superseded-writer", &[("ThreeOnThree-WriteThrough-0", "P27")]),
+    // breaks no hole above explains yet, to be traced; none is left since
+    // x23-rebuild-races-excused-writes moved every run, its eight untraced
+    ("x23-safe-triage", &[]),
 ];
 
 /// The safe policy breaks no property and no progress bound across a block of seeds of every

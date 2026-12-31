@@ -422,7 +422,7 @@ go through `shoal`.**
   P27 to P34 and a progress bound (`oracle`, `progress`), from a ground truth (`truth`) rebuilt from
   the history alone: every slice records what it holds of a stripe in a `Holds` fact, written and
   durable, at the end of every step that changed it, and no oracle lays a record itself. The safe
-  policy still breaks what ~~six~~ ~~five~~ ~~six~~ five holes in the pages' rules and a triage explain, each a found node of
+  policy still breaks what ~~six~~ ~~five~~ ~~six~~ ~~five~~ five holes in the pages' rules and the model (three of them found 2026-12-31, one the fence below's cost to progress) and a triage, empty since, explain, each a found node of
   X23, held as known by `tests/volume_model.rs`, which fails on a break nobody filed or on one that
   no longer breaks. Since x23-marks-from-stale-views (2026-12-31) a missed mark names the positions
   it relies on (`GroupCommand::Mark`'s `relies`: a straggler's holders, or the positions a first
@@ -438,8 +438,16 @@ go through `shoal`.**
   carried (`GroupCommand::RebuildCommit`'s and `RecoverAll`'s `writers`, a map written as pairs),
   and the group refuses either while its bar for a volume is above it; a driver copies to every
   target, one that lacks nothing too, so every target's bar is raised to that number and no slice is
-  brought current below its group's bar. Its saved schedules (`schedules/volume/`) and search are
-  still to come.
+  brought current below its group's bar. Since x23-rebuild-races-excused-writes (2026-12-31) a
+  rebuild begins by committing `GroupCommand::RebuildBegin` at the mark version and epoch it read,
+  only while another position is current, which moves the epoch and sets the mark's `rebuilding`
+  flag; its driver installs the begun epoch at every position's slice before it lists
+  (`DriverPhase::Beginning`, then `InstallingBegin`), and the commit is refused unless the flag is
+  still set at that epoch. A writer waits on a flagged position as on a current one
+  (`PgState::awaited`), counting it toward no floor and never naming it a straggler, and a mark that
+  lands on it gives the rebuild up; a recovery begins nothing, since nothing is acknowledged while no
+  position is current. `no_rebuild_commits_a_position_lacking_an_acknowledged_write` holds every seed
+  to it. Its saved schedules (`schedules/volume/`) and search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing

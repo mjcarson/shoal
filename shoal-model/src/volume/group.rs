@@ -7,8 +7,12 @@
 //! Every tablet group of the stripe table also keeps a bar for each volume ever taken over by force,
 //! below which it commits no lane command
 //! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)), and no
-//! rebuild whose copies carried a lower writer number, so no slice is brought current below it. Like
-//! the volume row's, each group is an atomic object read strongly and not modelled again.
+//! rebuild whose copies carried a lower writer number, so no slice is brought current below it. A
+//! rebuild begins by moving the epoch and flagging its position, which every writer then waits on,
+//! and commits only at the epoch its begin moved to, so no write is acknowledged past the position
+//! once the rebuild's sources have installed it
+//! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
+//! Like the volume row's, each group is an atomic object read strongly and not modelled again.
 
 use std::collections::BTreeMap;
 
@@ -34,12 +38,18 @@ pub struct Mark {
     /// Whether every mark merged into this one was of a write-back position's restart, which a
     /// recovery of every position may lift ([W17](../../../docs/src/future-work/volumes/writer-lane.md#durability))
     pub restarted: bool,
+    /// Whether a rebuild has begun on the position at the group's epoch: a writer waits on it for
+    /// every write as on a current position, though nothing reads it, until the rebuild commits or a
+    /// later mark gives it up
+    /// ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position))
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebuilding: bool,
 }
 
 /// A placement group's state, as its tablet group holds it
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PgState {
-    /// The epoch, moved by every move's begin, switch and abort
+    /// The epoch, moved by every move's begin, switch and abort, and by every rebuild's begin
     pub epoch: Epoch,
     /// The slice each position is on
     pub positions: Vec<SliceId>,
@@ -82,6 +92,24 @@ impl PgState {
     /// * `pos` - The position
     pub fn current(&self, pos: Pos) -> bool {
         !self.marks.contains_key(&pos)
+    }
+
+    /// Whether a position's rebuild has begun: it is marked, and its mark is flagged rebuilding
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - The position
+    pub fn rebuilding(&self, pos: Pos) -> bool {
+        self.marks.get(&pos).is_some_and(|mark| mark.rebuilding)
+    }
+
+    /// Whether a writer waits on a position for a write: it is current, or its rebuild has begun
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - The position
+    pub fn awaited(&self, pos: Pos) -> bool {
+        self.current(pos) || self.rebuilding(pos)
     }
 
     /// The slices that hold a position: its slice, and its arrival while it moves
@@ -195,9 +223,11 @@ pub enum GroupCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relies: Vec<Pos>,
     },
-    /// A rebuild commits a marked position current, conditioned on the mark's version and epoch, and
-    /// on each volume's bar being at most the writer number the rebuild's copies carried
-    RebuildCommit {
+    /// A rebuild begins on a marked position, conditioned on the mark's version, the epoch and another
+    /// position being current: the epoch moves and the position is flagged rebuilding, so a writer
+    /// that reads the new state waits on it, and one that has not is refused at every holder once the
+    /// rebuild has installed the epoch there
+    RebuildBegin {
         /// The placement group
         pg: PgIx,
         /// The position
@@ -205,6 +235,19 @@ pub enum GroupCommand {
         /// The mark version the rebuild read
         version: u32,
         /// The epoch the rebuild read
+        epoch: Epoch,
+    },
+    /// A rebuild commits a marked position current, conditioned on the mark's version, on the epoch
+    /// its begin moved to with the position still rebuilding, and on each volume's bar being at most
+    /// the writer number the rebuild's copies carried
+    RebuildCommit {
+        /// The placement group
+        pg: PgIx,
+        /// The position
+        pos: Pos,
+        /// The mark version the rebuild read
+        version: u32,
+        /// The epoch the rebuild's begin moved to
         epoch: Epoch,
         /// The writer number each volume's copies carried, to which each raised its target's bar:
         /// a bar above it refuses the commit, so a rebuild that read the row before a takeover never
@@ -330,10 +373,13 @@ impl TabletGroup {
                         && usize::from(pos.0) < state.positions.len() =>
                 {
                     // whether the mark would change the position: a mark already there keeps the
-                    // earliest label of each volume, and loses its restart once a missed mark lands
+                    // earliest label of each volume, loses its restart once a missed mark lands, and
+                    // gives up a rebuild begun on it
                     let changes = match state.marks.get(pos) {
                         Some(mark) => {
-                            mark.since.get(volume).is_none_or(|old| *since < *old) || (mark.restarted && !*restarted)
+                            mark.since.get(volume).is_none_or(|old| *since < *old)
+                                || (mark.restarted && !*restarted)
+                                || mark.rebuilding
                         }
                         None => true,
                     };
@@ -352,6 +398,9 @@ impl TabletGroup {
                                 if !*restarted {
                                     mark.restarted = false;
                                 }
+                                // a rebuild begun on it is given up: writers stop waiting on the
+                                // position, and the version this mark moves refuses its commit
+                                mark.rebuilding = false;
                             }
                             None => {
                                 state.marks.insert(
@@ -359,6 +408,7 @@ impl TabletGroup {
                                     Mark {
                                         since: BTreeMap::from([(*volume, *since)]),
                                         restarted: *restarted,
+                                        rebuilding: false,
                                     },
                                 );
                             }
@@ -371,6 +421,32 @@ impl TabletGroup {
                 }
                 _ => (false, false),
             },
+            GroupCommand::RebuildBegin { pg, pos, version, epoch } => match next.pgs.get_mut(pg) {
+                // begun already by this proposal: the epoch it moved to, the position still rebuilding
+                Some(state)
+                    if state.epoch == epoch.next()
+                        && state.rebuilding(*pos)
+                        && state.versions.get(usize::from(pos.0)) == Some(version) =>
+                {
+                    (true, false)
+                }
+                // a marked position at the version and epoch the rebuild read, no move in flight,
+                // and another position current to copy from
+                Some(state)
+                    if *epoch == state.epoch
+                        && state.moving.is_none()
+                        && state.versions.get(usize::from(pos.0)) == Some(version)
+                        && state.marks.contains_key(pos)
+                        && state.pos_ids().into_iter().any(|other| other != *pos && state.current(other)) =>
+                {
+                    // writers wait on the position from here, and the epoch moves so that one which
+                    // has not read this state is refused at every holder the rebuild installs it at
+                    state.marks.get_mut(pos).expect("just found").rebuilding = true;
+                    state.epoch = state.epoch.next();
+                    (true, true)
+                }
+                _ => (false, false),
+            },
             GroupCommand::RebuildCommit {
                 pg,
                 pos,
@@ -378,10 +454,12 @@ impl TabletGroup {
                 epoch,
                 writers,
             } => match next.pgs.get_mut(pg) {
-                // no rebuild commits while a volume's bar is above the number its copies carried
+                // no rebuild commits but at the epoch its begin moved to, the position still waited
+                // on, nor while a volume's bar is above the number its copies carried
                 Some(state)
                     if *epoch == state.epoch
                         && state.versions.get(usize::from(pos.0)) == Some(version)
+                        && state.marks.get(pos).is_none_or(|mark| mark.rebuilding)
                         && writers.iter().all(|(volume, writer)| latest.bar(*volume) <= *writer) =>
                 {
                     // committed current; a position no longer marked at the same version is this
@@ -533,12 +611,83 @@ mod tests {
         assert!(group.propose(&other).0);
     }
 
-    /// A rebuild's commit is refused once a newer mark moved the position's version
+    /// Begin a rebuild of a position of placement group 0 at the group's latest mark version and
+    /// epoch, returning the version and the epoch its commit names
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group
+    /// * `pos` - The position
+    fn begin(group: &mut TabletGroup, pos: u8) -> (u32, Epoch) {
+        // the version and epoch the rebuild reads
+        let state = group.latest().pg(PgIx(0)).clone();
+        let version = state.versions[usize::from(pos)];
+        let cmd = GroupCommand::RebuildBegin { pg: PgIx(0), pos: Pos(pos), version, epoch: state.epoch };
+        assert!(group.propose(&cmd).0, "the rebuild of position {pos} begins");
+        // the commit names the epoch the begin moved to
+        (version, state.epoch.next())
+    }
+
+    /// A rebuild begins on a marked position at the version and epoch it read, moving the epoch and
+    /// flagging the position, and commits only at the epoch its begin moved to
+    #[test]
+    fn a_rebuild_begins_by_moving_the_epoch() {
+        let mut group = group();
+        // a rebuild's begin of position 2 at a version and an epoch
+        let begin_at = |version: u32, epoch: u32| GroupCommand::RebuildBegin {
+            pg: PgIx(0),
+            pos: Pos(2),
+            version,
+            epoch: Epoch(epoch),
+        };
+        // a position not marked has no rebuild to begin
+        assert!(!group.propose(&begin_at(0, 0)).0);
+        assert!(group.propose(&mark(1, 0)).0);
+        let version = group.latest().pg(PgIx(0)).versions[2];
+        // nor does one at another version or epoch than the group's
+        assert!(!group.propose(&begin_at(version + 1, 0)).0);
+        assert!(!group.propose(&begin_at(version, 1)).0);
+        // a commit with no begin is refused, since no writer waited on the position
+        let commit = |epoch: u32| GroupCommand::RebuildCommit {
+            pg: PgIx(0),
+            pos: Pos(2),
+            version,
+            epoch: Epoch(epoch),
+            writers: BTreeMap::new(),
+        };
+        assert!(!group.propose(&commit(0)).0);
+        // the begin moves the epoch and flags the position, waited on and still not current
+        assert!(group.propose(&begin_at(version, 0)).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert_eq!(state.epoch, Epoch(1));
+        assert!(state.rebuilding(Pos(2)) && state.awaited(Pos(2)) && !state.current(Pos(2)));
+        assert_eq!(state.versions[2], version);
+        // delivered again it is answered alike, and changes nothing
+        let before = group.history.len();
+        assert!(group.propose(&begin_at(version, 0)).0);
+        assert_eq!(group.history.len(), before);
+        // a lane command at the epoch before the begin is refused now
+        assert!(!group.propose(&mark(1, 0)).0);
+        // the commit is refused at the epoch the rebuild read, and commits at the one it moved to
+        assert!(!group.propose(&commit(0)).0);
+        assert!(group.propose(&commit(1)).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert!(state.current(Pos(2)) && !state.rebuilding(Pos(2)));
+        // and no rebuild begins while a move is in flight
+        let move_begin = GroupCommand::MoveBegin { pg: PgIx(0), pos: Pos(0), to: SliceId(5), epoch: Epoch(1) };
+        assert!(group.propose(&move_begin).0);
+        assert!(group.propose(&mark(1, 2)).0);
+        let version = group.latest().pg(PgIx(0)).versions[2];
+        assert!(!group.propose(&begin_at(version, 2)).0);
+    }
+
+    /// A rebuild's commit is refused once a newer mark moved the position's version, and a mark that
+    /// lands on a begun rebuild gives it up
     #[test]
     fn a_rebuild_commit_is_refused_on_a_newer_mark_version() {
         let mut group = group();
         assert!(group.propose(&mark(1, 0)).0);
-        let read = group.latest().pg(PgIx(0)).versions[2];
+        let (read, epoch) = begin(&mut group, 2);
         // a second outage's mark of another volume lands between the copy and the commit
         let later = GroupCommand::Mark {
             volume: VolumeIx(1),
@@ -546,28 +695,30 @@ mod tests {
             pg: PgIx(0),
             pos: Pos(2),
             since: Label::new(1, 9),
-            epoch: Epoch(0),
+            epoch,
             restarted: false,
             relies: Vec::new(),
         };
         assert!(group.propose(&later).0);
-        let commit = |version| GroupCommand::RebuildCommit {
+        // and gives the rebuild up: no writer waits on the position any more
+        assert!(!group.latest().pg(PgIx(0)).rebuilding(Pos(2)));
+        let commit = |version, epoch| GroupCommand::RebuildCommit {
             pg: PgIx(0),
             pos: Pos(2),
             version,
-            epoch: Epoch(0),
+            epoch,
             writers: BTreeMap::new(),
         };
-        assert!(!group.propose(&commit(read)).0);
-        // at the version now it commits, and once more is answered alike
-        let now = group.latest().pg(PgIx(0)).versions[2];
-        assert!(group.propose(&commit(now)).0);
-        assert!(group.propose(&commit(now)).0);
+        assert!(!group.propose(&commit(read, epoch)).0);
+        // a rebuild begun again at the version now commits, and once more is answered alike
+        let (now, epoch) = begin(&mut group, 2);
+        assert!(group.propose(&commit(now, epoch)).0);
+        assert!(group.propose(&commit(now, epoch)).0);
         assert!(group.latest().pg(PgIx(0)).current(Pos(2)));
         // the same mark again changes nothing, so it moves no version
         let before = group.history.len();
-        assert!(group.propose(&mark(1, 0)).0);
-        assert!(group.propose(&mark(1, 0)).0);
+        assert!(group.propose(&mark(1, epoch.0)).0);
+        assert!(group.propose(&mark(1, epoch.0)).0);
         assert_eq!(group.history.len(), before + 1);
     }
 
@@ -576,22 +727,22 @@ mod tests {
     #[test]
     fn a_group_refuses_a_mark_that_relies_on_a_marked_position() {
         let mut group = group();
-        // a mark of a position by a volume's writer, relying on some others
-        let mark = |volume: u8, pos: u8, relies: &[u8], restarted: bool| GroupCommand::Mark {
+        // a mark of a position by a volume's writer at an epoch, relying on some others
+        let mark = |volume: u8, pos: u8, relies: &[u8], restarted: bool, epoch: Epoch| GroupCommand::Mark {
             volume: VolumeIx(volume),
             writer: WriterNo(1),
             pg: PgIx(0),
             pos: Pos(pos),
             since: Label::new(1, 5),
-            epoch: Epoch(0),
+            epoch,
             restarted,
             relies: relies.iter().map(|pos| Pos(*pos)).collect(),
         };
         // position 2 is marked while 0 and 1, which the mark relies on, are current
-        let first = mark(0, 2, &[0, 1], false);
+        let first = mark(0, 2, &[0, 1], false, Epoch(0));
         assert!(group.propose(&first).0);
         // a mark of 0 from a view that still shows 2 current is refused, and changes nothing
-        let stale = mark(1, 0, &[1, 2], false);
+        let stale = mark(1, 0, &[1, 2], false, Epoch(0));
         let before = group.history.len();
         let (ok, state) = group.propose(&stale);
         assert!(!ok);
@@ -600,24 +751,25 @@ mod tests {
         // the first mark delivered again is answered alike though nothing it relied on moved
         assert!(group.propose(&first).0);
         assert_eq!(group.history.len(), before);
-        // once 2 is rebuilt current the same mark commits, leaving 1 and 2 current
-        let version = group.latest().pg(PgIx(0)).versions[2];
+        // once 2 is rebuilt current the same mark, at the epoch the rebuild moved to, commits, leaving
+        // 1 and 2 current
+        let (version, epoch) = begin(&mut group, 2);
         let rebuilt = GroupCommand::RebuildCommit {
             pg: PgIx(0),
             pos: Pos(2),
             version,
-            epoch: Epoch(0),
+            epoch,
             writers: BTreeMap::new(),
         };
         assert!(group.propose(&rebuilt).0);
-        assert!(group.propose(&stale).0);
+        assert!(group.propose(&mark(1, 0, &[1, 2], false, epoch)).0);
         assert!(!group.latest().pg(PgIx(0)).current(Pos(0)));
-        // and once 0 is marked, the first mark delivered again is refused: it would change the group
+        // and once 0 is marked, the first mark proposed again is refused: it would change the group
         // and relies on 0
-        assert!(!group.propose(&first).0);
+        assert!(!group.propose(&mark(0, 2, &[0, 1], false, epoch)).0);
         // a restart's mark relies on nothing, so every position may be marked by restarts
-        assert!(group.propose(&mark(0, 1, &[], true)).0);
-        assert!(group.propose(&mark(0, 2, &[], true)).0);
+        assert!(group.propose(&mark(0, 1, &[], true, epoch)).0);
+        assert!(group.propose(&mark(0, 2, &[], true, epoch)).0);
         let state = group.latest().pg(PgIx(0)).clone();
         assert!(state.pos_ids().into_iter().all(|pos| !state.current(pos)));
     }
@@ -630,13 +782,13 @@ mod tests {
         // position 2 is marked by writer 3, and a takeover bars the volume below 4
         assert!(group.propose(&mark(3, 0)).0);
         assert!(group.propose(&GroupCommand::Bar { volume: VolumeIx(0), below: WriterNo(4) }).0);
-        let version = group.latest().pg(PgIx(0)).versions[2];
+        let (version, epoch) = begin(&mut group, 2);
         // a rebuild whose copies carried a volume's writer number, and another volume's
         let commit = |writer: u32, other: u32| GroupCommand::RebuildCommit {
             pg: PgIx(0),
             pos: Pos(2),
             version,
-            epoch: Epoch(0),
+            epoch,
             writers: BTreeMap::from([(VolumeIx(0), WriterNo(writer)), (VolumeIx(1), WriterNo(other))]),
         };
         // a rebuild that read the row before the takeover is refused, and changes nothing
@@ -654,7 +806,7 @@ mod tests {
             pg: PgIx(0),
             pos: Pos(1),
             since: Label::new(4, 1),
-            epoch: Epoch(0),
+            epoch,
             restarted: true,
             relies: Vec::new(),
         };
@@ -663,7 +815,7 @@ mod tests {
         let recover = |writer: u32| GroupCommand::RecoverAll {
             pg: PgIx(0),
             positions: vec![(Pos(1), version)],
-            epoch: Epoch(0),
+            epoch,
             writers: BTreeMap::from([(VolumeIx(0), WriterNo(writer))]),
         };
         assert!(!group.propose(&recover(3)).0);

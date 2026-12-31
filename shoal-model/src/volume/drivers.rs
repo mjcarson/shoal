@@ -1,8 +1,12 @@
 //! The placement group leader's drivers, and the read-only attachments that read snapshots
 //!
-//! A rebuild lists a marked position's stripes from every current position, adopts each block's
-//! newest label, copies it to the position by the one rule, and commits the position current on the
-//! mark version it read; a concurrent mark changes the version and the commit is refused
+//! A rebuild begins by committing its begin on the mark version and epoch it read, which moves the
+//! epoch and flags the position so every writer that reads the group waits on it, and installs the
+//! new epoch at every position's slice before it reads a source, as a move does: a write the mark
+//! excused reaches the position by the copy, every later one by the writer. It then lists the
+//! position's stripes from every current position, adopts each block's newest label, copies it to the
+//! position by the one rule, and commits the position current at the epoch its begin moved to; a
+//! concurrent mark changes the version and the commit is refused
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
 //! Each copy carries the row's writer number, to which it raises its target's bar, and the commit
 //! names it, so a takeover that barred the group above it since refuses the commit.
@@ -99,9 +103,10 @@ pub enum Task {
 pub enum DriverPhase {
     /// Reading the group and every volume's row
     Reading,
-    /// A move's begin proposed
+    /// A move's or a rebuild's begin proposed
     Beginning,
-    /// A move's epoch being installed at every holder before its copy
+    /// The epoch a move's or a rebuild's begin moved to being installed at every holder before the
+    /// listing
     InstallingBegin,
     /// Listing every stripe from the sources
     Listing,
@@ -446,7 +451,23 @@ impl VolumeWorld {
                     self.driver_done(driver.clone(), Outcome::Declined(Declined::NotRebuilt));
                     return false;
                 }
-                self.driver_list(driver);
+                // a recovery runs only while no position is current, when no write is acknowledged,
+                // so it lists at once
+                if driver.recover {
+                    self.driver_list(driver);
+                    return true;
+                }
+                // a rebuild begins first: the epoch moves and the position is waited on before any
+                // source is read
+                driver.phase = DriverPhase::Beginning;
+                let cmd = GroupCommand::RebuildBegin {
+                    pg: driver.pg,
+                    pos,
+                    version: state.versions[usize::from(pos.0)],
+                    epoch: state.epoch,
+                };
+                let group = self.layout().group_of(driver.pg);
+                self.driver_ask(driver, Endpoint::Group(group), Body::GroupPropose(cmd));
                 true
             }
             Task::Move { pos, to } => {
@@ -659,6 +680,21 @@ impl VolumeWorld {
                 }
                 true
             }
+            (GroupCommand::RebuildBegin { .. }, DriverPhase::Beginning) => {
+                if !committed {
+                    self.coverage.rebuilds_refused += 1;
+                    self.driver_done(driver.clone(), Outcome::Declined(Declined::NotRebuilt));
+                    return false;
+                }
+                // the new epoch at every position's slice before any source is read, as a move's:
+                // a writer still at the old one is refused by every source from here, the listing
+                // carries every write a source took before, and a position marked now that a
+                // recovery brings current later holds the group's epoch too
+                driver.state = Some(state.clone());
+                driver.phase = DriverPhase::InstallingBegin;
+                self.driver_install(driver, state, &[]);
+                true
+            }
             (GroupCommand::MoveBegin { pos, to, .. }, DriverPhase::Beginning) => {
                 if !committed {
                     self.driver_done(driver.clone(), Outcome::Declined(Declined::Moved));
@@ -710,8 +746,8 @@ impl VolumeWorld {
         }
     }
 
-    /// An install was answered: a move copies once its begin is installed, and answers once its
-    /// end is; false once it is done
+    /// An install was answered: a move or a rebuild lists once its begin is installed, and a move
+    /// answers once its end is; false once it is done
     ///
     /// # Arguments
     ///
@@ -723,6 +759,19 @@ impl VolumeWorld {
         match driver.phase.clone() {
             DriverPhase::InstallingBegin => {
                 let Task::Move { pos, to } = driver.task else {
+                    // a rebuild lists from every position current at the epoch it moved to
+                    let state = driver.state.clone().expect("a begun rebuild read its group");
+                    driver.sources = state
+                        .pos_ids()
+                        .into_iter()
+                        .filter(|p| state.current(*p))
+                        .map(|p| state.positions[usize::from(p.0)])
+                        .collect();
+                    if driver.sources.is_empty() {
+                        self.driver_fail(driver.clone());
+                        return false;
+                    }
+                    self.driver_list(driver);
                     return true;
                 };
                 let state = driver.state.clone().expect("a begun move read its group");

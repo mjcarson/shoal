@@ -233,7 +233,7 @@ fn describe(held: &Held) -> String {
 /// * `held` - What the slice holds of the write's stripe
 /// * `alloc` - The count the write carried, if any slice said
 /// * `write` - The write
-fn holds_write(held: &Held, alloc: Option<AllocCount>, write: &Acked) -> bool {
+pub fn holds_write(held: &Held, alloc: Option<AllocCount>, write: &Acked) -> bool {
     // a write no slice ever took or superseded is held nowhere
     let Some(alloc) = alloc else {
         return false;
