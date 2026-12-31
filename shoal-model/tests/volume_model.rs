@@ -10,12 +10,14 @@
 use std::collections::BTreeMap;
 
 use shoal_model::volume::coverage::VolumeCoverage;
+use shoal_model::volume::group::GroupCommand;
 use shoal_model::volume::history::{Fact, Held};
 use shoal_model::volume::ids::{SliceId, StripeRef};
 use shoal_model::volume::layout::VolumeLayout;
 use shoal_model::volume::policy::VolumePolicy;
 use shoal_model::volume::row::Durability;
 use shoal_model::volume::schedule::{generate, VolumeParams, VolumeSchedule};
+use shoal_model::volume::truth::Truth;
 use shoal_model::volume::world::VolumeWorld;
 
 /// How many seeds each configuration replays
@@ -112,6 +114,38 @@ fn the_history_holds_what_every_slice_holds() {
     }
 }
 
+/// No missed mark leaves its placement group without a current position across the coverage seeds:
+/// with every position marked missed, no rebuild has a source and the group's writes wait for ever
+///
+/// A restart's mark is left out, since a group whose every position restarted under write-back is
+/// recovered from the positions current at its last flush (choice 6 of W26's page)
+#[test]
+fn no_missed_mark_leaves_a_group_nothing_current() {
+    // every missed mark that left nothing current, by its run
+    let mut stranded = Vec::new();
+    for params in configurations() {
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let outcome = VolumeWorld::replay(&schedule);
+            let truth = Truth::new(&outcome.history, &params, outcome.steps);
+            // every missed mark the stripe table's groups committed, and the group just after it
+            for (step, fact) in &outcome.history.facts {
+                if let Fact::GroupCommitted { cmd: GroupCommand::Mark { writer, pg, pos, restarted: false, .. }, .. } = fact {
+                    let state = truth.pg_at(*pg, *step);
+                    if !state.pos_ids().into_iter().any(|p| state.current(p)) {
+                        stranded.push(format!(
+                            "{name}: writer {}'s mark of position {} at step {step} left group {} nothing current",
+                            writer.0, pos.0, pg.0
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(stranded.is_empty(), "missed marks left a group nothing current:\n{}", stranded.join("\n"));
+}
+
 /// What the safe policy is known to break across the coverage seeds, by the found node that holds
 /// each hole, every entry a run and a property, or a run and the progress bound it broke
 ///
@@ -119,16 +153,22 @@ fn the_history_holds_what_every_slice_holds() {
 /// rules (`x23-oracles`, 2026-12-31), each filed as a node of X23 and noted on W26's page. An entry
 /// leaves this list in the change that fixes its hole; a break not on it, or an entry that no longer
 /// breaks, fails the test. Attribution is by switching each hole's rule off in turn, or by a trace.
+///
+/// A fix moves the runs it changes. `x23-marks-from-stale-views` (2026-12-31) changed which marks
+/// commit and which first touches time out, and 46 of the 96 runs generate differently from the step
+/// a mark was refused or a timeout not offered. Every break before that step stayed as it was. Its own
+/// run and the two triage runs whose marks had left a group nothing current no longer break; the
+/// other breaks after it were attributed again by their shape: an acknowledgement on a view keeping a
+/// lifted mark, or a rebuild committed while its target lacked a write durably. Any other break went
+/// to triage.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
     (
         "x23-resent-clear",
         &[
             ("ThreeOnThree-WriteThrough-3", "P30"),
-            ("ThreeOnThree-WriteThrough-14", "P28"),
             ("ThreeOnThree-WriteBack-3", "P30"),
             ("ThreeOnFive-WriteThrough-6", "P33"),
-            ("TwoVolumes-WriteThrough-11", "P30"),
         ],
     ),
     // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks
@@ -136,18 +176,18 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         "x23-view-keeps-lifted-marks",
         &[
             ("ThreeOnThree-WriteThrough-5", "P28"),
-            ("ThreeOnThree-WriteThrough-11", "P30"),
-            ("ThreeOnThree-WriteBack-1", "P28"),
-            ("ThreeOnThree-WriteBack-2", "P30"),
+            ("ThreeOnThree-WriteThrough-9", "P28"),
+            ("ThreeOnThree-WriteThrough-14", "P28"),
+            ("ThreeOnThree-WriteThrough-15", "P28"),
             ("ThreeOnThree-WriteBack-11", "P30"),
             ("ThreeOnThree-WriteBack-11", "P33"),
             ("ThreeOnFive-WriteThrough-6", "P28"),
-            ("ThreeOnFive-WriteThrough-9", "P28"),
-            ("TwoVolumes-WriteThrough-2", "P28"),
+            ("ThreeOnFive-WriteThrough-15", "P28"),
+            ("TwoVolumes-WriteThrough-8", "P28"),
+            ("TwoVolumes-WriteThrough-13", "P28"),
+            ("TwoVolumes-WriteBack-7", "P28"),
         ],
     ),
-    // marks proposed from stale views leave a group with no current position, and nothing rebuilds it
-    ("x23-marks-from-stale-views", &[("TwoVolumes-WriteThrough-1", "progress-write")]),
     // a write carries only the newest boundary, so a slice that missed an older one keeps no copy for it
     (
         "x23-older-boundaries",
@@ -166,7 +206,8 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         &[
             ("TwoVolumes-WriteThrough-4", "P28"),
             ("TwoVolumes-WriteThrough-6", "P28"),
-            ("TwoVolumes-WriteThrough-10", "P28"),
+            ("TwoVolumes-WriteThrough-11", "P28"),
+            ("TwoVolumes-WriteThrough-11", "P30"),
         ],
     ),
     // breaks no hole above explains yet, to be traced
@@ -175,21 +216,19 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         &[
             ("ThreeOnThree-WriteThrough-6", "P30"),
             ("ThreeOnThree-WriteThrough-8", "P28"),
-            ("ThreeOnThree-WriteBack-9", "progress-write"),
+            ("ThreeOnThree-WriteThrough-14", "P33"),
             ("ThreeOnThree-WriteBack-12", "P28"),
             ("ThreeOnThree-WriteBack-12", "P30"),
-            ("ThreeOnThree-WriteBack-12", "P33"),
-            ("ThreeOnThree-WriteBack-13", "P33"),
             ("ThreeOnFive-WriteThrough-4", "P33"),
-            ("ThreeOnFive-WriteThrough-9", "P33"),
             ("ThreeOnFive-WriteThrough-12", "P28"),
+            ("ThreeOnFive-WriteBack-4", "P33"),
             ("ThreeOnFive-WriteBack-9", "P28"),
             ("ThreeOnFive-WriteBack-9", "P30"),
-            ("TwoVolumes-WriteThrough-11", "progress-write"),
             ("TwoVolumes-WriteBack-1", "P28"),
             ("TwoVolumes-WriteBack-3", "P30"),
-            ("TwoVolumes-WriteBack-4", "progress-write"),
             ("TwoVolumes-WriteBack-8", "P28"),
+            ("TwoVolumes-WriteBack-9", "progress-write"),
+            ("TwoVolumes-WriteBack-12", "progress-mark"),
         ],
     ),
 ];

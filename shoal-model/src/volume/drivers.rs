@@ -501,6 +501,9 @@ impl VolumeWorld {
                         since: flushed,
                         epoch: state.epoch,
                         restarted: true,
+                        // a restart's mark relies on no other position: a group whose every
+                        // position restarted is recovered from its last flush
+                        relies: Vec::new(),
                     };
                     let group = self.layout().group_of(driver.pg);
                     self.driver_ask(driver, Endpoint::Group(group), Body::GroupPropose(cmd));

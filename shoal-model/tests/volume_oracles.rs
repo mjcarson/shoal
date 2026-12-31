@@ -275,6 +275,7 @@ fn the_p27_oracle_fails_a_barred_write_accepted_after_first_touch() {
         since: Label::new(1, 7),
         epoch: Epoch(0),
         restarted: false,
+        relies: Vec::new(),
     };
     marked.group(12, mark);
     broke(p27(&marked.truth()), Property::P27, 12, "below volume 0's bar 2");
@@ -298,6 +299,7 @@ fn the_p28_oracle_fails_an_acknowledgement_with_a_position_neither_holding_nor_m
         since: Label::new(1, 1),
         epoch: Epoch(0),
         restarted: false,
+        relies: Vec::new(),
     };
     excused.write(1, 0, &[0], Label::new(1, 1), 2, &[0, 2], None);
     excused.group(3, mark);

@@ -169,7 +169,9 @@ pub enum GroupCommand {
         /// The new writer's number; every writer below it is refused
         below: WriterNo,
     },
-    /// Mark a position missed, a lane command conditioned on the bar and the epoch
+    /// Mark a position missed, a lane command conditioned on the bar, the epoch, and every position
+    /// its proposer relies on still being current
+    /// ([W17](../../../docs/src/future-work/volumes/writer-lane.md#a-position-that-does-not-answer))
     Mark {
         /// The volume whose writer asks
         volume: VolumeIx,
@@ -186,6 +188,11 @@ pub enum GroupCommand {
         /// Whether it is a write-back position's restart
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         restarted: bool,
+        /// The positions its proposer relies on, each to be current when it commits: a straggler's
+        /// holders, or the positions a first touch adopts from; a restart's mark relies on none, since
+        /// a group whose every position restarted is recovered from its last flush
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relies: Vec<Pos>,
     },
     /// A rebuild commits a marked position current, conditioned on the mark's version and epoch
     RebuildCommit {
@@ -303,6 +310,7 @@ impl TabletGroup {
                 since,
                 epoch,
                 restarted,
+                relies,
             } => match next.pgs.get_mut(pg) {
                 // no lane command of a writer below the bar commits, nor one at another epoch
                 Some(state)
@@ -310,35 +318,45 @@ impl TabletGroup {
                         && *epoch == state.epoch
                         && usize::from(pos.0) < state.positions.len() =>
                 {
-                    let changes = match state.marks.get_mut(pos) {
+                    // whether the mark would change the position: a mark already there keeps the
+                    // earliest label of each volume, and loses its restart once a missed mark lands
+                    let changes = match state.marks.get(pos) {
                         Some(mark) => {
-                            // a mark already there keeps the earliest label of each volume
-                            let earlier = mark.since.get(volume).is_none_or(|old| *since < *old);
-                            if earlier {
-                                mark.since.insert(*volume, *since);
-                            }
-                            let cleared = mark.restarted && !*restarted;
-                            if cleared {
-                                mark.restarted = false;
-                            }
-                            earlier || cleared
+                            mark.since.get(volume).is_none_or(|old| *since < *old) || (mark.restarted && !*restarted)
                         }
-                        None => {
-                            state.marks.insert(
-                                *pos,
-                                Mark {
-                                    since: BTreeMap::from([(*volume, *since)]),
-                                    restarted: *restarted,
-                                },
-                            );
-                            true
-                        }
+                        None => true,
                     };
-                    // every mark that changes the position moves its version
-                    if changes {
+                    // a mark that changes the group commits only while every position its proposer
+                    // relies on is current, so marks proposed from views gone stale never leave the
+                    // group without a current position to rebuild from
+                    let relied = relies.iter().all(|relied| state.current(*relied));
+                    if changes && relied {
+                        match state.marks.get_mut(pos) {
+                            Some(mark) => {
+                                // a mark already there keeps the earliest label of each volume
+                                if mark.since.get(volume).is_none_or(|old| *since < *old) {
+                                    mark.since.insert(*volume, *since);
+                                }
+                                // and is a restart's no longer once a missed mark lands on it
+                                if !*restarted {
+                                    mark.restarted = false;
+                                }
+                            }
+                            None => {
+                                state.marks.insert(
+                                    *pos,
+                                    Mark {
+                                        since: BTreeMap::from([(*volume, *since)]),
+                                        restarted: *restarted,
+                                    },
+                                );
+                            }
+                        }
+                        // every mark that changes the position moves its version
                         state.versions[usize::from(pos.0)] += 1;
                     }
-                    (true, changes)
+                    // a mark that changes nothing is this mark answered again, whatever else moved
+                    (!changes || relied, changes && relied)
                 }
                 _ => (false, false),
             },
@@ -466,6 +484,7 @@ mod tests {
             since: Label::new(writer, 5),
             epoch: Epoch(epoch),
             restarted: false,
+            relies: Vec::new(),
         }
     }
 
@@ -492,6 +511,7 @@ mod tests {
             since: Label::new(1, 1),
             epoch: Epoch(0),
             restarted: false,
+            relies: Vec::new(),
         };
         assert!(group.propose(&other).0);
     }
@@ -511,6 +531,7 @@ mod tests {
             since: Label::new(1, 9),
             epoch: Epoch(0),
             restarted: false,
+            relies: Vec::new(),
         };
         assert!(group.propose(&later).0);
         let commit = |version| GroupCommand::RebuildCommit {
@@ -530,6 +551,51 @@ mod tests {
         assert!(group.propose(&mark(1, 0)).0);
         assert!(group.propose(&mark(1, 0)).0);
         assert_eq!(group.history.len(), before + 1);
+    }
+
+    /// A mark that changes the group commits only while every position it relies on is current; a
+    /// restart's mark relies on none, and a mark that changes nothing is answered alike
+    #[test]
+    fn a_group_refuses_a_mark_that_relies_on_a_marked_position() {
+        let mut group = group();
+        // a mark of a position by a volume's writer, relying on some others
+        let mark = |volume: u8, pos: u8, relies: &[u8], restarted: bool| GroupCommand::Mark {
+            volume: VolumeIx(volume),
+            writer: WriterNo(1),
+            pg: PgIx(0),
+            pos: Pos(pos),
+            since: Label::new(1, 5),
+            epoch: Epoch(0),
+            restarted,
+            relies: relies.iter().map(|pos| Pos(*pos)).collect(),
+        };
+        // position 2 is marked while 0 and 1, which the mark relies on, are current
+        let first = mark(0, 2, &[0, 1], false);
+        assert!(group.propose(&first).0);
+        // a mark of 0 from a view that still shows 2 current is refused, and changes nothing
+        let stale = mark(1, 0, &[1, 2], false);
+        let before = group.history.len();
+        let (ok, state) = group.propose(&stale);
+        assert!(!ok);
+        assert!(state.pg(PgIx(0)).current(Pos(0)));
+        assert_eq!(group.history.len(), before);
+        // the first mark delivered again is answered alike though nothing it relied on moved
+        assert!(group.propose(&first).0);
+        assert_eq!(group.history.len(), before);
+        // once 2 is rebuilt current the same mark commits, leaving 1 and 2 current
+        let version = group.latest().pg(PgIx(0)).versions[2];
+        let rebuilt = GroupCommand::RebuildCommit { pg: PgIx(0), pos: Pos(2), version, epoch: Epoch(0) };
+        assert!(group.propose(&rebuilt).0);
+        assert!(group.propose(&stale).0);
+        assert!(!group.latest().pg(PgIx(0)).current(Pos(0)));
+        // and once 0 is marked, the first mark delivered again is refused: it would change the group
+        // and relies on 0
+        assert!(!group.propose(&first).0);
+        // a restart's mark relies on nothing, so every position may be marked by restarts
+        assert!(group.propose(&mark(0, 1, &[], true)).0);
+        assert!(group.propose(&mark(0, 2, &[], true)).0);
+        let state = group.latest().pg(PgIx(0)).clone();
+        assert!(state.pos_ids().into_iter().all(|pos| !state.current(pos)));
     }
 
     /// A move begins, switches and moves the epoch at each, and an abort leaves the old slice

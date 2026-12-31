@@ -156,13 +156,41 @@ pub struct Touch {
 }
 
 impl Touch {
+    /// The positions with a slice that has not listed, a moving position's arrival or old slice
+    /// included, which a timeout marks
+    pub fn silent(&self) -> BTreeSet<Pos> {
+        self.asked
+            .iter()
+            .filter(|(slice, _)| !self.listings.contains_key(slice))
+            .map(|(_, pos)| *pos)
+            .collect()
+    }
+
+    /// The positions it can adopt from: every slice of the position listed, none restarted, and
+    /// the position not being marked
+    pub fn sources(&self) -> BTreeSet<Pos> {
+        let silent = self.silent();
+        self.asked
+            .values()
+            .copied()
+            .filter(|pos| !silent.contains(pos) && !self.marks_out.contains(pos))
+            .filter(|pos| {
+                // a restarted listing is no source, at either slice of a moving position
+                self.asked
+                    .iter()
+                    .filter(|(_, asked)| *asked == pos)
+                    .all(|(slice, _)| self.listings.get(slice).is_some_and(|l| l.restarted.is_none()))
+            })
+            .collect()
+    }
+
     /// Whether a timeout may mark its silent positions: it is undecided, waits on some listing, and
-    /// holds one that can be a source, from a position that did not restart; marking the last such
-    /// position would leave the group nothing current to touch or rebuild from
+    /// holds a whole source, a position every slice of which listed and did not restart; marking the
+    /// last such position would leave the group nothing current to touch or rebuild from, and a
+    /// moving position one of whose slices listed is silent, and marked, until both have
+    /// (2026-12-31, x23-marks-from-stale-views)
     pub fn times_out(&self) -> bool {
-        self.target.is_none()
-            && self.asked.keys().any(|slice| !self.listings.contains_key(slice))
-            && self.listings.values().any(|listing| listing.restarted.is_none())
+        self.target.is_none() && !self.silent().is_empty() && !self.sources().is_empty()
     }
 }
 
@@ -1081,7 +1109,9 @@ impl VolumeWorld {
                 } else if state.bar(writer.volume) > writer.number {
                     self.barred(writer);
                 } else {
-                    // refused at another epoch: a touch waiting on it begins again
+                    // refused at another epoch, or on a position it relied on that is no longer
+                    // current: the state it was answered with is noted already, so every write is
+                    // judged again by it, and a touch waiting on the mark begins again
                     writer
                         .touches
                         .retain(|_, touch| touch.pg != *pg || !touch.marks_out.contains(pos));
@@ -1100,7 +1130,8 @@ impl VolumeWorld {
     /// * `pos` - The position
     /// * `since` - The label from which it may lack the volume's writes
     /// * `restarted` - Whether it is a write-back position's restart
-    fn propose_mark(&mut self, writer: &mut Writer, pg: PgIx, pos: Pos, since: Label, restarted: bool) {
+    /// * `relies` - The positions it relies on, each to be current when it commits
+    fn propose_mark(&mut self, writer: &mut Writer, pg: PgIx, pos: Pos, since: Label, restarted: bool, relies: Vec<Pos>) {
         let Some(epoch) = writer.pg(pg).map(|state| state.epoch) else {
             return;
         };
@@ -1115,6 +1146,7 @@ impl VolumeWorld {
             since,
             epoch,
             restarted,
+            relies,
         };
         let group = writer.layout.group_of(pg);
         self.ask(writer, Endpoint::Group(group), Body::GroupPropose(cmd));
@@ -1258,6 +1290,11 @@ impl VolumeWorld {
         }
         let stripe = writer.writes[&number].stripe;
         let pg = writer.layout.pg_of(stripe);
+        // the mark relies on the current positions that hold the write, k + f of them or more
+        let relies = writer
+            .holders(&writer.writes[&number])
+            .map(|(_, holding)| holding)
+            .unwrap_or_default();
         for pos in silent {
             // the position may lack every write of the group it has not answered, from the first
             let slices = writer.pg(pg).map(|state| state.slices(pos)).unwrap_or_default();
@@ -1269,7 +1306,7 @@ impl VolumeWorld {
                 .map(|w| w.label)
                 .min()
                 .unwrap_or(writer.writes[&number].label);
-            self.propose_mark(&mut writer, pg, pos, since, false);
+            self.propose_mark(&mut writer, pg, pos, since, false, relies.clone());
         }
         self.put_writer(writer);
         true
@@ -1389,8 +1426,9 @@ impl VolumeWorld {
                 self.coverage.reads_refused += 1;
                 let pg = writer.layout.pg_of(read.stripe);
                 match refusal {
-                    // a restarted write-back position is marked from the last flush it synced
-                    Refusal::Restarted { flushed } => self.propose_mark(writer, pg, pos, flushed, true),
+                    // a restarted write-back position is marked from the last flush it synced,
+                    // relying on no other position, as every restart's mark
+                    Refusal::Restarted { flushed } => self.propose_mark(writer, pg, pos, flushed, true, Vec::new()),
                     Refusal::Placement { .. } => {
                         let group = writer.layout.group_of(pg);
                         self.read_group(writer, group);
@@ -1490,9 +1528,10 @@ impl VolumeWorld {
         let pg = touch.pg;
         match result {
             ListResult::Listing(listing) => {
-                // a restarted write-back position is marked, and is no source
+                // a restarted write-back position is marked, and is no source; it relies on no
+                // other position, since a group whose every position restarted is recovered
                 if let Some(flushed) = listing.restarted {
-                    self.propose_mark(writer, pg, pos, flushed, true);
+                    self.propose_mark(writer, pg, pos, flushed, true, Vec::new());
                     writer.touches.get_mut(&stripe).expect("just found").marks_out.insert(pos);
                 }
                 writer
@@ -1521,18 +1560,11 @@ impl VolumeWorld {
         let Some(mut writer) = self.take_writer(id) else {
             return false;
         };
-        let silent: Vec<Pos> = match writer.touches.get(&stripe) {
+        let (silent, relies): (BTreeSet<Pos>, Vec<Pos>) = match writer.touches.get(&stripe) {
             Some(touch) if touch.times_out() && writer.active() => {
-                touch
-                .asked
-                .iter()
-                .filter(|(slice, _)| !touch.listings.contains_key(slice))
-                .map(|(_, pos)| *pos)
-                .collect::<BTreeSet<Pos>>()
-                .into_iter()
-                .collect()
+                (touch.silent(), touch.sources().into_iter().collect())
             }
-            _ => Vec::new(),
+            _ => (BTreeSet::new(), Vec::new()),
         };
         if silent.is_empty() {
             self.writers.insert(id, writer);
@@ -1540,8 +1572,9 @@ impl VolumeWorld {
         }
         let pg = writer.touches[&stripe].pg;
         for pos in silent {
-            // an unreachable position may lack anything: it is marked from nothing
-            self.propose_mark(&mut writer, pg, pos, Label::ABSENT, false);
+            // an unreachable position may lack anything: it is marked from nothing, relying on the
+            // positions the touch adopts from
+            self.propose_mark(&mut writer, pg, pos, Label::ABSENT, false, relies.clone());
             writer.touches.get_mut(&stripe).expect("just found").marks_out.insert(pos);
         }
         self.decide_touch(&mut writer, stripe);
