@@ -17,7 +17,9 @@
 //!
 //! Beside its chunks a slice keeps, durably, its bar for each volume, the epoch it installed for each
 //! placement group, and the label of the last flush it synced; and in memory the groups it was told
-//! it is marked in. A restarted slice fetches its marks from its groups before it serves a read, and
+//! it is marked in. A bar rises to a number the volume row vouches for, a request's or a copy's, and
+//! at a move's arrival to the bars its begin's install carries, each a number the group committed, so
+//! an arrival no first touch listed refuses a writer its group barred (`x23-move-below-bar`). A restarted slice fetches its marks from its groups before it serves a read, and
 //! a write-back slice answers every read and listing `Restarted` until it is told it is marked
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#reads-while-a-position-is-stale)).
 //!
@@ -715,7 +717,15 @@ impl Slice {
                     through: *through,
                 });
             }
-            Body::Install { pg, epoch, role } => {
+            Body::Install { pg, epoch, role, bars } => {
+                // a move's arrival raises its bars to its group's before it answers, newer install or
+                // not, since a bar only rises; the leader's install is trusted as its epoch is
+                for (volume, number) in bars {
+                    if *number > self.bar(*volume) {
+                        self.bars.insert(*volume, *number);
+                        out.facts.push(Fact::BarRaised { slice: self.id, volume: *volume, to: *number });
+                    }
+                }
                 // an epoch is installed durably, and never lowered
                 let newer = self.installs.get(pg).is_none_or(|install| *epoch > install.epoch);
                 if newer {
@@ -1021,6 +1031,52 @@ mod tests {
             out.sends[0].1,
             Body::LaneAnswer { result: WriteResult::Refused(Refusal::Barred), .. }
         ));
+    }
+
+    /// A move's begin installed at its arrival raises the slice's bars to its group's, ahead of the
+    /// install's own fact, and never lowers one, and a writer below a raised bar is refused by name
+    /// (x23-move-below-bar)
+    #[test]
+    fn an_arrivals_install_raises_its_bars_and_never_lowers_them() {
+        let mut slice = slice();
+        // the begin's install at epoch 1, from its leader, carrying each volume's bar in the group
+        let leader = Endpoint::Driver(crate::ids::OpId(1));
+        let install = |bars: &[(VolumeIx, WriterNo)]| Body::Install {
+            pg: PgIx(0),
+            epoch: Epoch(1),
+            role: Role::Arriving,
+            bars: bars.iter().copied().collect(),
+        };
+        let mut out = SliceOut::default();
+        slice.receive(leader, &install(&[(VolumeIx(0), WriterNo(9)), (VolumeIx(1), WriterNo(3))]), &mut out);
+        assert_eq!((slice.bar(VolumeIx(0)), slice.bar(VolumeIx(1))), (WriterNo(9), WriterNo(3)));
+        // each raise is a fact ahead of the install's, and the install is answered
+        assert_eq!(
+            out.facts,
+            vec![
+                Fact::BarRaised { slice: SliceId(0), volume: VolumeIx(0), to: WriterNo(9) },
+                Fact::BarRaised { slice: SliceId(0), volume: VolumeIx(1), to: WriterNo(3) },
+                Fact::Installed { slice: SliceId(0), pg: PgIx(0), epoch: Epoch(1), role: Role::Arriving },
+            ]
+        );
+        assert_eq!(out.sends, vec![(leader, Body::Installed { pg: PgIx(0), epoch: Epoch(1) })]);
+        // the install sent again with a lower bar lowers nothing, and is answered again
+        let mut out = SliceOut::default();
+        slice.receive(leader, &install(&[(VolumeIx(0), WriterNo(8))]), &mut out);
+        assert_eq!(slice.bar(VolumeIx(0)), WriterNo(9));
+        assert!(out.facts.is_empty());
+        assert_eq!(out.sends, vec![(leader, Body::Installed { pg: PgIx(0), epoch: Epoch(1) })]);
+        // writer 8's write at the installed epoch is refused by name
+        let mut late = write(8, 1);
+        if let Body::LaneWrite { epoch, .. } = &mut late {
+            *epoch = Epoch(1);
+        }
+        let out = deliver(&mut slice, late);
+        assert!(matches!(
+            out.sends[0].1,
+            Body::LaneAnswer { result: WriteResult::Refused(Refusal::Barred), .. }
+        ));
+        assert!(slice.journal.is_empty());
     }
 
     /// A crash keeps only what was synced, and a write-through write is answered only once synced

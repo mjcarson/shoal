@@ -22,6 +22,12 @@
 //! A move installs its new epoch at every holder
 //! before it copies to the arrival, switches or aborts, and installs the epoch after
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#moving-a-position)).
+//! The begin's install at the arrival carries each volume's bar in the group as the begin left it,
+//! to which the arrival raises its own before it answers: no first touch that finished before the
+//! move listed the arrival, and the copy carries the row's writer number the driver read at its start,
+//! which may predate a takeover (`x23-move-below-bar`). A bar committed after the begin is a
+//! takeover's whose writer reads the move in the state it was decided in, so its first touches list
+//! the arrival.
 //!
 //! Drivers run on the side of a partition holding a majority of the stripe table's replicas, as the
 //! group leader they run beside does, and do not crash: a leader's failure hands its task to the
@@ -31,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::OpId;
 use crate::volume::event::{Body, Endpoint, ListResult, Listing, Message, ReadResult, Role};
-use crate::volume::group::{GroupCommand, PgState};
+use crate::volume::group::{GroupCommand, GroupState, PgState};
 use crate::volume::history::{Declined, OpKind, Outcome, ReadFrom};
 use crate::volume::ids::{
     AllocCount, BlockIx, Epoch, Label, PgIx, Pos, SliceId, SnapshotIx, StripeIx, StripeRef, VolumeIx,
@@ -393,8 +399,7 @@ impl VolumeWorld {
                 self.driver_plan(&mut driver)
             }
             Body::GroupDecided { cmd, committed, state, .. } => {
-                let pg = driver.pg;
-                self.driver_decided(&mut driver, cmd, *committed, state.pg(pg))
+                self.driver_decided(&mut driver, cmd, *committed, state)
             }
             Body::Installed { pg, epoch } => {
                 if *pg == driver.pg && *epoch == driver.installing {
@@ -699,7 +704,14 @@ impl VolumeWorld {
     /// * `driver` - The driver
     /// * `state` - The state whose epoch it installs
     /// * `parts` - Each slice's part, beyond `Current` for every position's slice
-    fn driver_install(&mut self, driver: &mut Driver, state: &PgState, parts: &[(SliceId, Role)]) {
+    /// * `bars` - Each volume's bar in the group, carried to an arrival alone
+    fn driver_install(
+        &mut self,
+        driver: &mut Driver,
+        state: &PgState,
+        parts: &[(SliceId, Role)],
+        bars: &BTreeMap<VolumeIx, WriterNo>,
+    ) {
         let mut roles: BTreeMap<SliceId, Role> = state.positions.iter().map(|s| (*s, Role::Current)).collect();
         for (slice, role) in parts {
             roles.insert(*slice, *role);
@@ -707,7 +719,9 @@ impl VolumeWorld {
         driver.installing = state.epoch;
         driver.installs_out = roles.keys().copied().collect();
         for (slice, role) in roles {
-            let body = Body::Install { pg: driver.pg, epoch: state.epoch, role };
+            // only an arrival is carried the group's bars, since no first touch before its move listed it
+            let bars = if role == Role::Arriving { bars.clone() } else { BTreeMap::new() };
+            let body = Body::Install { pg: driver.pg, epoch: state.epoch, role, bars };
             self.driver_ask(driver, Endpoint::Slice(slice), body);
         }
     }
@@ -719,8 +733,10 @@ impl VolumeWorld {
     /// * `driver` - The driver
     /// * `cmd` - The command
     /// * `committed` - Whether it committed
-    /// * `state` - The placement group after it
-    fn driver_decided(&mut self, driver: &mut Driver, cmd: &GroupCommand, committed: bool, state: &PgState) -> bool {
+    /// * `group` - The tablet group after it: the placement group and every volume's bar
+    fn driver_decided(&mut self, driver: &mut Driver, cmd: &GroupCommand, committed: bool, group: &GroupState) -> bool {
+        // the placement group as the decision left it
+        let state = group.pg(driver.pg);
         match (cmd, &driver.phase) {
             (GroupCommand::Mark { pos, .. }, _) => {
                 // the driver that committed a restart's mark tells the marked slices
@@ -744,7 +760,7 @@ impl VolumeWorld {
                 // recovery brings current later holds the group's epoch too
                 driver.state = Some(state.clone());
                 driver.phase = DriverPhase::InstallingBegin;
-                self.driver_install(driver, state, &[]);
+                self.driver_install(driver, state, &[], &BTreeMap::new());
                 true
             }
             (GroupCommand::MoveBegin { pos, to, .. }, DriverPhase::Beginning) => {
@@ -752,11 +768,12 @@ impl VolumeWorld {
                     self.driver_done(driver.clone(), Outcome::Declined(Declined::Moved));
                     return false;
                 }
-                // the new epoch at every holder before the copy, the arrival among them
+                // the new epoch at every holder before the copy, the arrival among them, which is
+                // carried every bar the begin left, as no first touch before it listed the arrival
                 let old = state.positions[usize::from(pos.0)];
                 driver.state = Some(state.clone());
                 driver.phase = DriverPhase::InstallingBegin;
-                self.driver_install(driver, state, &[(old, Role::Moving), (*to, Role::Arriving)]);
+                self.driver_install(driver, state, &[(old, Role::Moving), (*to, Role::Arriving)], &group.bars);
                 true
             }
             (GroupCommand::MoveSwitch { pos, .. }, DriverPhase::Committing) => {
@@ -768,7 +785,7 @@ impl VolumeWorld {
                 let old = driver.state.as_ref().expect("a move read its group").positions[usize::from(pos.0)];
                 driver.state = Some(state.clone());
                 driver.phase = DriverPhase::InstallingEnd(Outcome::Done);
-                self.driver_install(driver, state, &[(old, Role::Left)]);
+                self.driver_install(driver, state, &[(old, Role::Left)], &BTreeMap::new());
                 true
             }
             (GroupCommand::MoveAbort { to, .. }, DriverPhase::Aborting) => {
@@ -778,7 +795,7 @@ impl VolumeWorld {
                 }
                 driver.state = Some(state.clone());
                 driver.phase = DriverPhase::InstallingEnd(Outcome::Declined(Declined::Aborted));
-                self.driver_install(driver, state, &[(*to, Role::Left)]);
+                self.driver_install(driver, state, &[(*to, Role::Left)], &BTreeMap::new());
                 true
             }
             (GroupCommand::RebuildCommit { .. } | GroupCommand::RecoverAll { .. }, DriverPhase::Committing) => {

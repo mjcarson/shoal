@@ -311,6 +311,9 @@ pub enum Body {
         epoch: Epoch,
         /// The slice's part at it
         role: Role,
+        /// Each volume's bar in the group as a move's begin left it, carried only to its arrival
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+        bars: BTreeMap<VolumeIx, WriterNo>,
     },
     /// The slice installed it
     Installed {

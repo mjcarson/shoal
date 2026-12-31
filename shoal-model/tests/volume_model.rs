@@ -15,7 +15,7 @@ use shoal_model::invariants::Property;
 
 use shoal_model::volume::coverage::VolumeCoverage;
 use shoal_model::volume::drivers::DriverPhase;
-use shoal_model::volume::event::{Body, Endpoint, Message, VolumeEvent};
+use shoal_model::volume::event::{Body, Endpoint, Message, Refusal, Role, VolumeEvent};
 use shoal_model::volume::group::GroupCommand;
 use shoal_model::volume::history::{Fact, Held, Outcome, ReadFrom};
 use shoal_model::volume::ids::{BlockIx, GroupIx, PgIx, Pos, SliceId, SnapshotIx, StripeIx, StripeRef, VolumeIx, WriterId};
@@ -210,6 +210,65 @@ fn no_rebuild_commits_a_slice_below_its_groups_bar() {
     assert!(below.is_empty(), "rebuilds committed slices below their group's bar:\n{}", below.join("\n"));
 }
 
+/// No move installs its arrival while the arrival's bar for a volume is below its group's bar as the
+/// move's begin left it, across the coverage seeds: no first touch that finished before the move
+/// listed the arrival, and the move's copy may carry a number from before a takeover, so such an
+/// arrival, a current position's slice from its install, accepts the superseded writer's resent writes
+/// after its successor touched the stripe, which P27 forbids (`x23-move-below-bar`)
+#[test]
+fn no_move_installs_an_arrival_below_its_groups_bar() {
+    // every arrival installed below its group's bar, by its run
+    let mut below = Vec::new();
+    for params in configurations() {
+        let layout = params.layout;
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let outcome = VolumeWorld::replay(&schedule);
+            let truth = Truth::new(&outcome.history, &params, outcome.steps);
+            // each slice's bar for each volume, as the history raises it
+            let mut bars = BTreeMap::new();
+            for (step, fact) in &outcome.history.facts {
+                // an arrival's install of its move's begin: its slice, placement group and epoch
+                let (slice, pg, epoch) = match fact {
+                    Fact::BarRaised { slice, volume, to } => {
+                        bars.insert((*slice, *volume), *to);
+                        continue;
+                    }
+                    Fact::Installed { slice, pg, epoch, role: Role::Arriving } => (*slice, *pg, *epoch),
+                    _ => continue,
+                };
+                // the group as the move's begin left it: the first version at that epoch moving there
+                let group = layout.group_of(pg);
+                let begun = truth
+                    .group_timeline(group)
+                    .versions()
+                    .iter()
+                    .map(|(_, state)| state)
+                    .find(|state| {
+                        let state_pg = state.pg(pg);
+                        state_pg.epoch == epoch && state_pg.moving.is_some_and(|moving| moving.to == slice)
+                    })
+                    .expect("an arrival is installed at an epoch its move's begin committed");
+                // every volume with a stripe in the placement group is barred at the arrival at or above it
+                let volumes: Vec<_> = layout.stripes_of(pg).into_iter().map(|stripe| stripe.volume).collect();
+                for volume in volumes {
+                    let bar = bars.get(&(slice, volume)).copied().unwrap_or_default();
+                    if bar < begun.bar(volume) {
+                        below.push(format!(
+                            "{name}: group {}'s arrival on slice {} was installed at step {step} at bar {} for volume {}, below the group's {}",
+                            pg.0, slice.0, bar.0, volume.0, begun.bar(volume).0
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    below.sort();
+    below.dedup();
+    assert!(below.is_empty(), "moves installed arrivals below their group's bar:\n{}", below.join("\n"));
+}
+
 /// Which commit a check judges: a rebuild's of one position, or a recovery's of every restarted one
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Commit {
@@ -370,17 +429,32 @@ fn acks_past_a_current_position(seeds: Range<u64>) -> Vec<String> {
     past
 }
 
+/// The runs whose acknowledgements past a current position another hole makes, each with the node that
+/// holds it: a write-through slice answered a resent write superseded against a discard it had not
+/// synced, which its writer counted as held, and `KNOWN` holds as the run's P28
+const KNOWN_ACKS: &[(&str, &str)] = &[("TwoVolumes-WriteThrough-7", "x23-superseded-before-sync")];
+
 /// No write is acknowledged while a position its group holds current has not answered it, across the
 /// coverage seeds: P28's first clause at every acknowledgement rather than its first break, each line
 /// naming the rebuild's or the recovery's commit that made the position current behind the writer's
-/// view (`x23-view-keeps-lifted-marks`)
+/// view (`x23-view-keeps-lifted-marks`); a run `KNOWN_ACKS` names is held to still break by its hole
 #[test]
 fn no_write_is_acknowledged_past_a_current_position() {
     let past = acks_past_a_current_position(0..COVERAGE_SEEDS);
+    // the lines of a run another hole holds, and every other
+    let known_run = |line: &String| KNOWN_ACKS.iter().any(|(run, _)| line.starts_with(&format!("{run}: ")));
+    let (known, unknown): (Vec<String>, Vec<String>) = past.into_iter().partition(known_run);
+    // a known run that no longer breaks
+    let fixed: Vec<String> = KNOWN_ACKS
+        .iter()
+        .filter(|(run, _)| !known.iter().any(|line| line.starts_with(&format!("{run}: "))))
+        .map(|(run, node)| format!("{run} ({node})"))
+        .collect();
     assert!(
-        past.is_empty(),
-        "writes were acknowledged past a current position that had not answered:\n{}",
-        past.join("\n")
+        unknown.is_empty() && fixed.is_empty(),
+        "writes were acknowledged past a current position that had not answered:\n{}\nand no longer are:\n{}",
+        unknown.join("\n"),
+        fixed.join("\n")
     );
 }
 
@@ -693,6 +767,86 @@ fn a_rebuild_lays_its_sources_snapshot_over_its_targets_copy() {
     }
 }
 
+/// A move's arrival refuses the writer its group barred (`x23-move-below-bar`): writer 0's write to
+/// stripe 0 reaches two of its three positions and stays in flight, and a move of the third position
+/// reads the group and the row, writer 0's number, before writer 1 takes the volume over and touches
+/// the stripe. No first touch lists the arrival, which the move begins only then, and its copy carries
+/// writer 0's number, so an arrival installed with no bar of its own accepts writer 0's write, sent
+/// again at the epoch it reads, at a current position of a stripe writer 1 touched, which P27 forbids.
+/// The begin's install carries the group's bars to the arrival, which refuses the write `Barred`.
+#[test]
+fn a_moves_arrival_refuses_the_writer_its_group_barred() {
+    let params = VolumeParams::by_hand(VolumeLayout::ThreeOnThree, Durability::WriteThrough);
+    let mut built = VolumeBuilder::new("a-moves-arrival-refuses-the-writer-its-group-barred", &params, VolumePolicy::safe());
+    // stripe 0 is in placement group 0, on slices 0, 2 and 4, and position 2 moves to slice 5
+    let (first, second) = (WriterId(0), WriterId(1));
+    let (volume, pg, stripe, arrival) = (VolumeIx(0), PgIx(0), StripeIx(0), SliceId(5));
+    // writer 0 attaches the volume
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Attach { op, writer: first, volume }), "writer 0 attaches");
+    built.settle();
+    // writer 0's write of block 0 reaches slices 0 and 2, and its message to slice 4 is held back
+    let write = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write, writer: first, stripe, blocks: vec![BlockIx(0)] }));
+    let to_old = |m: &Message| {
+        m.from == Endpoint::Writer(first) && matches!(m.to, Endpoint::Slice(slice) if slice != arrival)
+    };
+    let to_four = |m: &Message| m.from == Endpoint::Writer(first) && m.to == Endpoint::Slice(SliceId(4));
+    settle_holding(&mut built, to_four);
+    assert!(!built.world.history.answered(write), "writer 0's write is in flight");
+    // a move of position 2 reads the group and the row, writer 0's number, and its begin is held back
+    let moving = built.op();
+    let begin = move |m: &Message| {
+        m.from == Endpoint::Driver(moving) && matches!(m.body, Body::GroupPropose(GroupCommand::MoveBegin { .. }))
+    };
+    assert!(built.apply(VolumeEvent::Move { op: moving, pg, pos: Pos(2), to: arrival }));
+    settle_holding(&mut built, |m| to_four(m) || begin(m));
+    assert_eq!(built.world.drivers[&moving].phase, DriverPhase::Beginning, "the move's begin is held back");
+    // writer 1 takes the volume over and touches stripe 0, which it inherited dirty; stripe 1, in the
+    // same tract, is placed on slice 5 too, and is left untouched, since its listing would raise the
+    // arrival's bar
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Takeover { op, writer: second, volume, from: first }), "writer 1 takes over");
+    settle_holding(&mut built, |m| to_four(m) || begin(m));
+    let inherited = built.world.writers[&second].untouched();
+    assert!(inherited.contains(&stripe), "writer 1 inherited stripe 0's tract dirty: {inherited:?}");
+    assert!(built.apply(VolumeEvent::Reconcile { writer: second, stripe }), "writer 1 touches stripe 0");
+    settle_holding(&mut built, |m| to_four(m) || begin(m));
+    let touched = |built: &VolumeBuilder| {
+        built.world.history.facts.iter().any(|(_, fact)| {
+            matches!(fact, Fact::Touched { writer, stripe: s, .. } if *writer == second && *s == StripeRef::new(volume, stripe))
+        })
+    };
+    assert!(touched(&built), "writer 1 touched stripe 0");
+    // the move begins: it installs, lists, copies under writer 0's number and switches, while writer
+    // 0's messages to the old slices stay held
+    assert!(built.deliver(begin), "the move's begin reaches the group");
+    settle_holding(&mut built, to_old);
+    assert!(matches!(built.world.history.ops[&moving].outcome, Some(Outcome::Done)), "the move switched");
+    let positions = built.world.groups[&GroupIx(0)].latest().pg(pg).positions.clone();
+    assert_eq!(positions, vec![SliceId(0), SliceId(2), arrival], "slice 5 holds position 2");
+    // writer 0 resends and reads the group, then sends its write again at the new epoch, and only its
+    // message to slice 5 crosses
+    assert!(built.apply(VolumeEvent::Resend { who: Endpoint::Writer(first) }), "writer 0 resends");
+    settle_holding(&mut built, to_old);
+    // every event fits on replay, and P27 holds
+    let schedule = built.build();
+    let outcome = VolumeWorld::replay(&schedule);
+    assert_eq!(outcome.skipped, 0, "every built event fits on replay");
+    let verdict = outcome.judge(&params);
+    assert!(verdict.of(Property::P27).is_none(), "P27 broke: {}", verdict.of(Property::P27).expect("just found"));
+    // and slice 5 refused writer 0's write by name
+    let truth = Truth::new(&outcome.history, &params, outcome.steps);
+    let old = truth.number_of(first).expect("writer 0 attached");
+    let refused = outcome.history.facts.iter().any(|(_, fact)| match fact {
+        Fact::WriteRefused { slice, stripe: refused, label, refusal: Refusal::Barred } => {
+            *slice == arrival && *refused == StripeRef::new(volume, stripe) && label.writer == old
+        }
+        _ => false,
+    });
+    assert!(refused, "slice 5 refused writer 0's write Barred");
+}
+
 /// No tract reads clean in its volume's row while the writer the row names has a write into it in
 /// flight across the coverage seeds: a takeover reconciles only the dirty tracts, so a write in flight
 /// in a clean one is left for no successor to reconcile (W16's tract rule, `x23-resent-clear`)
@@ -876,6 +1030,32 @@ fn no_tract_reads_clean_under_its_writers_write_in_flight() {
 /// P31, traced to a hole of its own: TwoVolumes-WriteThrough-50's first touch began again at a new
 /// epoch, and a copy its first attempt had sent landed after the new touch found its write superseded
 /// (`x23-touch-copy-outlives-its-epoch`).
+///
+/// `x23-move-below-bar` (2026-12-31) has a move's begin, installed at its arrival, carry each
+/// volume's bar in the group as the begin left it, and the arrival raise its own bar to it before it
+/// answers. No safe seed showed the hole, and `a_moves_arrival_refuses_the_writer_its_group_barred`
+/// builds it by hand; before it `no_move_installs_an_arrival_below_its_groups_bar` found 28 arrivals
+/// installed below their group's bar in 25 of the 96 runs. An arrival so raised admits its writer's requests without reading the row first,
+/// and refuses a superseded writer by name, so 23 of the 96 runs, and 106 of the 384 of seeds 0 to 63,
+/// generate differently from a step after such an install, the earliest at step 149, and 78. Every
+/// break before its run's divergence stayed as it was. After their run's divergence
+/// TwoVolumes-WriteBack-2's progress went, and TwoVolumes-WriteBack-5's moved from a write to its
+/// takeover, behind two recoveries in the calm. Six breaks came, each traced: ThreeOnFive-WriteBack-2's
+/// P28 and P30 to a restarted slice answering a FLUSH synced though it lost the write,
+/// TwoVolumes-WriteThrough-7's P28 to a write-through slice answering a resent write superseded
+/// against a discard it had not synced, the first coverage seed to show `x23-superseded-before-sync`,
+/// which `KNOWN_ACKS` holds to that hole in `no_write_is_acknowledged_past_a_current_position` too,
+/// and the progress of ThreeOnThree-WriteBack-2, TwoVolumes-WriteBack-13 and TwoVolumes-WriteThrough-10
+/// to fenced rebuilds and recoveries in the calm. TwoVolumes-WriteBack-9's progress survived its run's
+/// divergence. So 19 known breaks are 24. Seeds 16 to 63, run once and not held here, broke 53 times
+/// in 49 of 288 runs, against 49 in 45. Six went, two P33 of snapshot reads older than a write at or
+/// below the boundary, a P30 and three progress bounds, two of which moved to a write. Ten came after
+/// their run's divergence: four P30 traced to restarted slices answering a FLUSH after losing the
+/// write, four progress bounds to fenced rebuilds and recoveries in the calm, ThreeOnThree-WriteBack-57's
+/// P31 to the oracle, which knows an unacknowledged discard only from its first journal though its
+/// writer read it back from its buffer before (`x23-discard-read-from-the-buffer`), and
+/// ThreeOnFive-WriteBack-40's P33 to a rebuild's copy behind its target's count, which lays none of its
+/// snapshots over the stale copy the target made at a discard (`x23-copy-behind-a-discard-drops-snapshots`).
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a writer's view keeps a mark a rebuild or a recovery lifted, and acknowledges a write the position,
     // current again, lacks; no safe seed shows it since x23-rebuild-races-excused-writes fenced a rebuild's
@@ -889,26 +1069,28 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     (
         "x23-fenced-rebuilds-outlast-progress",
         &[
+            ("ThreeOnThree-WriteBack-2", "progress-write"),
             ("ThreeOnFive-WriteBack-10", "progress-mark"),
             ("TwoVolumes-WriteThrough-1", "progress-mark"),
+            ("TwoVolumes-WriteThrough-10", "progress-mark"),
             ("TwoVolumes-WriteThrough-13", "progress-write"),
             ("TwoVolumes-WriteBack-4", "progress-write"),
-            ("TwoVolumes-WriteBack-5", "progress-write"),
             ("TwoVolumes-WriteBack-9", "progress-mark"),
             ("TwoVolumes-WriteBack-12", "progress-write"),
+            ("TwoVolumes-WriteBack-13", "progress-mark"),
             ("TwoVolumes-WriteBack-14", "progress-write"),
             ("TwoVolumes-WriteBack-15", "progress-write"),
         ],
     ),
-    // a takeover in the calm completes past the progress bound; in three runs the snapshot it holds to
-    // its first touches lies on its path, since a detaching writer clears only once its snapshots
-    // complete and a snapshot's commit refuses a clear sent at the version before it
+    // a takeover in the calm completes past the progress bound, behind the snapshot it holds to its
+    // first touches, since a detaching writer clears only once its snapshots complete and a snapshot's
+    // commit refuses a clear sent at the version before it, or behind recoveries in the calm
     (
         "x23-takeovers-outlast-progress",
         &[
             ("ThreeOnThree-WriteThrough-0", "progress-takeover"),
             ("ThreeOnThree-WriteBack-0", "progress-takeover"),
-            ("TwoVolumes-WriteBack-2", "progress-takeover"),
+            ("TwoVolumes-WriteBack-5", "progress-takeover"),
         ],
     ),
     // a writer learns a stripe's allocation count only at a first touch, so it writes or discards a
@@ -931,15 +1113,21 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // lost the write, so the writer clears the tract with a current position lacking it
     (
         "x23-restarted-slice-answers-flush",
-        &[("ThreeOnThree-WriteBack-5", "P30"), ("ThreeOnFive-WriteBack-1", "P30")],
+        &[
+            ("ThreeOnThree-WriteBack-5", "P30"),
+            ("ThreeOnFive-WriteBack-1", "P30"),
+            ("ThreeOnFive-WriteBack-2", "P28"),
+            ("ThreeOnFive-WriteBack-2", "P30"),
+        ],
     ),
     // a rebuild's commit is not conditioned on its sources staying current, so a source marked
     // after the listing brings back what its mark excluded; no safe seed shows it, and it stands by
     // its trace
     ("x23-rebuild-from-a-source-marked-since", &[]),
     // a write-through slice answers a write superseded against a discard it has not synced, which
-    // its writer counts as held; no coverage seed shows it, five breaks of seeds 16 to 63 do
-    ("x23-superseded-before-sync", &[]),
+    // its writer counts as held; five breaks of seeds 16 to 63 showed it, and since x23-move-below-bar
+    // one coverage seed does
+    ("x23-superseded-before-sync", &[("TwoVolumes-WriteThrough-7", "P28")]),
     // a copy keeps a target's block only under the current writer number, so it lowers a cleanly
     // detached writer's write the target took after the listing; no coverage seed shows it, one of
     // seeds 16 to 63 does
@@ -948,6 +1136,14 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // after the new touch listed brings back a write that touch found superseded; no coverage seed
     // shows it, one of seeds 16 to 63 does
     ("x23-touch-copy-outlives-its-epoch", &[]),
+    // the oracle knows an unacknowledged discard only from its first journal, so a writer that read its
+    // own discard back from its buffer before breaks P31; no coverage seed shows it, one of seeds 16 to
+    // 63 does
+    ("x23-discard-read-from-the-buffer", &[]),
+    // a copy behind its target's count lays none of its snapshots, so a target that copied its stale
+    // chunk at a discard past a boundary keeps that copy; no coverage seed shows it, one of seeds 16 to
+    // 63 does
+    ("x23-copy-behind-a-discard-drops-snapshots", &[]),
 ];
 
 /// The safe policy breaks no property and no progress bound across a block of seeds of every
