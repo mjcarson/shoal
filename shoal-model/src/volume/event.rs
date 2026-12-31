@@ -195,9 +195,10 @@ pub enum Body {
         discard: bool,
         /// The placement epoch the writer last read
         epoch: Epoch,
-        /// The writer's newest snapshot boundary, if it has one
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        boundary: Option<(SnapshotIx, Label)>,
+        /// Every snapshot boundary the volume's row names, pending and complete, as RADOS's snap
+        /// context carries every snapshot: a slice copies a chunk for each one a write crosses
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+        boundaries: BTreeMap<SnapshotIx, Label>,
     },
     /// A slice answers a lane write
     LaneAnswer {

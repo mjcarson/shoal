@@ -422,13 +422,19 @@ go through `shoal`.**
   P27 to P34 and a progress bound (`oracle`, `progress`), from a ground truth (`truth`) rebuilt from
   the history alone: every slice records what it holds of a stripe in a `Holds` fact, written and
   durable, at the end of every step that changed it, and no oracle lays a record itself. The safe
-  policy still breaks what ~~six~~ five holes in the pages' rules and a triage explain, each a found node of
+  policy still breaks what ~~six~~ ~~five~~ six holes in the pages' rules and a triage explain, each a found node of
   X23, held as known by `tests/volume_model.rs`, which fails on a break nobody filed or on one that
   no longer breaks. Since x23-marks-from-stale-views (2026-12-31) a missed mark names the positions
   it relies on (`GroupCommand::Mark`'s `relies`: a straggler's holders, or the positions a first
   touch listed whole) and commits only while each is current, a restart's mark relying on none; a
   fix that changes which marks commit moves the runs after its first change, so their breaks are
-  attributed again. Its saved schedules (`schedules/volume/`) and search are still to come.
+  attributed again. Since x23-older-boundaries (2026-12-31) a lane write carries every snapshot
+  boundary its volume's row names, pending and complete (`Body::LaneWrite`'s and `Record`'s
+  `boundaries`, a map written as pairs), so a slice whose first write past an older boundary comes
+  after a newer snapshot still copies for it; it changed snapshot answers alone, and its trace found
+  two more holes, a writer completing its own snapshot before touching the tracts it inherited
+  dirty and a rebuild keeping its target's own snapshot copy. Its saved schedules
+  (`schedules/volume/`) and search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing

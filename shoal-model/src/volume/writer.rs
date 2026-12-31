@@ -76,8 +76,8 @@ pub struct InFlight {
     pub label: Label,
     /// The epoch it was last sent at
     pub epoch: Epoch,
-    /// The boundary it carries
-    pub boundary: Option<(SnapshotIx, Label)>,
+    /// The snapshot boundaries it carries: every one the row named when it was first sent
+    pub boundaries: BTreeMap<SnapshotIx, Label>,
     /// The slices that journalled it, or are past it
     pub answered: BTreeSet<SliceId>,
 }
@@ -262,8 +262,8 @@ pub struct Writer {
     pub outstanding: Vec<(Endpoint, Body)>,
     /// The marks proposed and not decided, by group and position
     pub marking: BTreeSet<(PgIx, Pos)>,
-    /// Its newest snapshot boundary, which every write carries
-    pub boundary: Option<(SnapshotIx, Label)>,
+    /// Every snapshot boundary the row names, pending and complete, which every write carries
+    pub boundaries: BTreeMap<SnapshotIx, Label>,
     /// The pending snapshots it is to complete
     pub snapshots: BTreeMap<SnapshotIx, Label>,
     /// Host snapshots waiting for the row's commit, with their boundary
@@ -561,7 +561,7 @@ impl VolumeWorld {
             reads: BTreeMap::new(),
             outstanding: Vec::new(),
             marking: BTreeSet::new(),
-            boundary: None,
+            boundaries: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             snapshot_ops: Vec::new(),
             flush: None,
@@ -835,13 +835,14 @@ impl VolumeWorld {
         for tract in &state.dirty {
             writer.tracts.insert(*tract, TractState::Dirty);
         }
-        // pending snapshots are its to complete, and every write carries the newest boundary
+        // pending snapshots are its to complete, and every write carries every boundary the row
+        // names, a complete snapshot's too, since a chunk first written past it later still copies
         for snapshot in &state.snapshots {
             if !snapshot.complete {
                 writer.snapshots.insert(snapshot.id, snapshot.boundary);
             }
         }
-        writer.boundary = state.snapshots.last().map(|snap| (snap.id, snap.boundary));
+        writer.boundaries = state.snapshots.iter().map(|snap| (snap.id, snap.boundary)).collect();
         if writer.from.is_some() || !state.dirty.is_empty() {
             // a forced takeover bars the volume in every group of the stripe table first
             writer.phase = Phase::Barring;
@@ -975,10 +976,8 @@ impl VolumeWorld {
                 if committed {
                     if let Some(snapshot) = state.snapshot_at(*boundary) {
                         let (id, boundary) = (snapshot.id, snapshot.boundary);
-                        // every write from here on carries the newest boundary
-                        if writer.boundary.is_none_or(|(_, b)| boundary > b) {
-                            writer.boundary = Some((id, boundary));
-                        }
+                        // every write from here on carries this boundary beside every older one
+                        writer.boundaries.insert(id, boundary);
                         if !snapshot.complete {
                             writer.snapshots.insert(id, boundary);
                         }
@@ -1262,7 +1261,7 @@ impl VolumeWorld {
             blocks: if write.discard { Vec::new() } else { write.blocks.clone() },
             discard: write.discard,
             epoch,
-            boundary: write.boundary,
+            boundaries: write.boundaries.clone(),
         };
         for slice in targets {
             self.send(writer.endpoint(), Endpoint::Slice(slice), body.clone());
@@ -1815,7 +1814,7 @@ impl VolumeWorld {
             blocks: if discard { Vec::new() } else { blocks.clone() },
             discard,
             epoch: state.epoch,
-            boundary: writer.boundary,
+            boundaries: writer.boundaries.clone(),
         };
         for slice in state.all_slices() {
             self.send(writer.endpoint(), Endpoint::Slice(slice), body.clone());
@@ -1836,7 +1835,7 @@ impl VolumeWorld {
                 alloc,
                 label,
                 epoch: state.epoch,
-                boundary: writer.boundary,
+                boundaries: writer.boundaries.clone(),
                 answered: BTreeSet::new(),
             },
         );

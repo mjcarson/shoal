@@ -51,8 +51,8 @@ pub struct Record {
     pub blocks: Vec<BlockIx>,
     /// Whether it discards the whole stripe
     pub discard: bool,
-    /// The writer's newest snapshot boundary when it sent it
-    pub boundary: Option<(SnapshotIx, Label)>,
+    /// Every snapshot boundary the volume's row named when the writer sent it
+    pub boundaries: BTreeMap<SnapshotIx, Label>,
     /// Whether the committer has synced it
     pub synced: bool,
 }
@@ -340,10 +340,10 @@ impl Slice {
             if synced_only && !record.synced {
                 continue;
             }
-            // every record of the volume teaches its boundary, whatever stripe it writes
+            // every record of the volume teaches its boundaries, whatever stripe it writes
             if record.stripe.volume == stripe.volume {
-                if let Some((snapshot, boundary)) = record.boundary {
-                    known.entry(snapshot).or_insert(boundary);
+                for (snapshot, boundary) in &record.boundaries {
+                    known.entry(*snapshot).or_insert(*boundary);
                 }
             }
             if record.stripe == stripe {
@@ -468,7 +468,7 @@ impl Slice {
                 blocks,
                 discard,
                 epoch,
-                boundary,
+                boundaries,
             } => {
                 if let Admit::Stop = self.admit(from, body, *volume, label.writer, out) {
                     return;
@@ -509,7 +509,7 @@ impl Slice {
                     label: *label,
                     blocks: blocks.clone(),
                     discard: *discard,
-                    boundary: *boundary,
+                    boundaries: boundaries.clone(),
                     synced: false,
                 });
                 out.facts.push(Fact::Accepted {
@@ -806,10 +806,10 @@ impl Slice {
                 kept.push(record);
                 continue;
             }
-            // the record's boundary is learned durably as it is applied
+            // the record's boundaries are learned durably as it is applied
             let known = self.boundaries.entry(record.stripe.volume).or_default();
-            if let Some((snapshot, boundary)) = record.boundary {
-                known.entry(snapshot).or_insert(boundary);
+            for (snapshot, boundary) in &record.boundaries {
+                known.entry(*snapshot).or_insert(*boundary);
             }
             let known = known.clone();
             self.chunks
@@ -868,11 +868,11 @@ mod tests {
 
     /// A lane write of block 0 under a label, at epoch zero
     fn write(writer: u32, write: u32) -> Body {
-        write_past(writer, write, None)
+        write_past(writer, write, &[])
     }
 
-    /// A lane write of block 0 under a label, carrying a snapshot boundary
-    fn write_past(writer: u32, write: u32, boundary: Option<(SnapshotIx, Label)>) -> Body {
+    /// A lane write of block 0 under a label, carrying snapshot boundaries
+    fn write_past(writer: u32, write: u32, boundaries: &[(SnapshotIx, Label)]) -> Body {
         Body::LaneWrite {
             volume: VolumeIx(0),
             stripe: StripeIx(0),
@@ -882,7 +882,7 @@ mod tests {
             blocks: vec![BlockIx(0)],
             discard: false,
             epoch: Epoch(0),
-            boundary,
+            boundaries: boundaries.iter().copied().collect(),
         }
     }
 
@@ -976,11 +976,39 @@ mod tests {
     fn a_snapshot_copy_is_made_at_the_first_write_past_its_boundary() {
         let mut slice = slice();
         deliver(&mut slice, write(7, 3));
-        let boundary = Some((SnapshotIx(0), Label::new(7, 5)));
-        deliver(&mut slice, write_past(7, 6, boundary));
-        deliver(&mut slice, write_past(7, 4, boundary));
+        let boundary = [(SnapshotIx(0), Label::new(7, 5))];
+        deliver(&mut slice, write_past(7, 6, &boundary));
+        deliver(&mut slice, write_past(7, 4, &boundary));
         let chunk = slice.effective(STRIPE);
         assert_eq!(chunk.blocks[0], Label::new(7, 6));
         assert_eq!(chunk.copies[&SnapshotIx(0)][0], Label::new(7, 4));
+    }
+
+    /// A slice whose first write past two boundaries carries both copies the chunk for each, so it
+    /// needs no write past the older one before the newer was taken (x23-older-boundaries)
+    #[test]
+    fn a_slice_copies_for_every_boundary_a_write_carries() {
+        let mut slice = slice();
+        deliver(&mut slice, write(7, 1));
+        // the first write this slice sees past either boundary carries both
+        let both = [(SnapshotIx(0), Label::new(7, 3)), (SnapshotIx(1), Label::new(7, 6))];
+        deliver(&mut slice, write_past(7, 9, &both));
+        let chunk = slice.effective(STRIPE);
+        assert_eq!(chunk.copies[&SnapshotIx(0)][0], Label::new(7, 1));
+        assert_eq!(chunk.copies[&SnapshotIx(1)][0], Label::new(7, 1));
+        // a late write between the boundaries is laid over the newer snapshot's copy alone
+        deliver(&mut slice, write_past(7, 5, &[(SnapshotIx(0), Label::new(7, 3))]));
+        // and one below both over each copy, wherever it is higher
+        deliver(&mut slice, write(7, 2));
+        let chunk = slice.effective(STRIPE);
+        assert_eq!(chunk.blocks[0], Label::new(7, 9));
+        assert_eq!(chunk.copies[&SnapshotIx(0)][0], Label::new(7, 2));
+        assert_eq!(chunk.copies[&SnapshotIx(1)][0], Label::new(7, 5));
+        // applied, the chunk and the boundaries the slice learned durably are the same
+        let mut out = SliceOut::default();
+        slice.sync(&mut out);
+        slice.apply_records(None);
+        assert_eq!(slice.chunks[&STRIPE], chunk);
+        assert_eq!(slice.boundaries[&VolumeIx(0)], both.into_iter().collect());
     }
 }

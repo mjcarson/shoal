@@ -161,6 +161,13 @@ fn no_missed_mark_leaves_a_group_nothing_current() {
 /// other breaks after it were attributed again by their shape: an acknowledgement on a view keeping a
 /// lifted mark, or a rebuild committed while its target lacked a write durably. Any other break went
 /// to triage.
+///
+/// `x23-older-boundaries` (2026-12-31) has a write carry every snapshot boundary its row names, which
+/// changes only what a slice copies, so only snapshot reads answer differently: four runs, each at
+/// its snapshot answers alone. Its three runs that broke past a boundary no longer do, nor triage's
+/// ThreeOnThree-WriteThrough-14, the same shape. Two runs it held break as before, each traced to a
+/// hole of its own: ThreeOnThree-WriteThrough-6's later break, which its first had hidden, and
+/// ThreeOnThree-WriteBack-0, which a switch had put down to it.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
     (
@@ -188,16 +195,6 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
             ("TwoVolumes-WriteBack-7", "P28"),
         ],
     ),
-    // a write carries only the newest boundary, so a slice that missed an older one keeps no copy for it
-    (
-        "x23-older-boundaries",
-        &[
-            ("ThreeOnThree-WriteThrough-3", "P33"),
-            ("ThreeOnThree-WriteThrough-6", "P33"),
-            ("ThreeOnThree-WriteBack-0", "P33"),
-            ("TwoVolumes-WriteBack-15", "P33"),
-        ],
-    ),
     // a rebuild commits a slice whose bar is below its group's, and a touch that left it out never raises it
     ("x23-rebuild-below-bar", &[("ThreeOnThree-WriteThrough-0", "P27")]),
     // a rebuild commits before its target holds, durably, a write its mark excused and the copy missed
@@ -210,13 +207,16 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
             ("TwoVolumes-WriteThrough-11", "P30"),
         ],
     ),
+    // a writer completes its own snapshot before touching the tracts it inherited dirty
+    ("x23-snapshot-before-reconcile", &[("ThreeOnThree-WriteThrough-6", "P33")]),
+    // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost writes of
+    ("x23-rebuild-keeps-stale-copies", &[("ThreeOnThree-WriteBack-0", "P33")]),
     // breaks no hole above explains yet, to be traced
     (
         "x23-safe-triage",
         &[
             ("ThreeOnThree-WriteThrough-6", "P30"),
             ("ThreeOnThree-WriteThrough-8", "P28"),
-            ("ThreeOnThree-WriteThrough-14", "P33"),
             ("ThreeOnThree-WriteBack-12", "P28"),
             ("ThreeOnThree-WriteBack-12", "P30"),
             ("ThreeOnFive-WriteThrough-4", "P33"),
