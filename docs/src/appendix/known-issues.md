@@ -4085,6 +4085,27 @@ alternating. If the sides' intervals are disjoint, a `git bisect` of `69ab94c3..
 commit, and what it names is fixed here or filed as an O number. If they overlap, the 2026-12-30 load was its hosts', and
 this item goes to the resolved page with the figures.
 
+### 576. A relative storage path fails a node's start with EBADF
+
+`shoal-core/src/server/tables/storage/fs/conf.rs` (`FileSystemTableConf::setup_paths`), `shoal-core/src/server/wal/mod.rs`
+(`sync_dir`), `shoal-core/src/server/objects/store/mod.rs`; glommio's `Directory::open` and `OpenOptions::dma_open`
+
+**Low, established by running it.** glommio opens a directory and a DMA file by `openat` with a directory descriptor of
+`-1` (`../glommio/glommio/src/io/directory.rs`, `Directory::open`; `open_options.rs`, `dma_open`), not `AT_FDCWD`, so
+a relative path is refused `EBADF` and only an absolute one opens; and nothing in shoal-core makes `shoal.yml`'s paths
+absolute. A standalone `tmdb-dataset-node serve` (its znver1 build of 2026-12-30) given `latency_sensitive.path: "data"`
+and `throughput_sensitive.path: "data"`, the directory made first, claimed the root through std, writing
+`data/shoal-meta.json`, then failed its shard: `ShardFailed { shard: 0, error: "GlommioIO { source: Os { code: 9, kind:
+Uncategorized, message: \"Bad file descriptor\" }, op: \"Opening directory\", path: Some(\"data\"), fd: None }" }`. The same
+conf with the root absolute served. shoaladm renders absolute roots, so a deployed node never meets it; a `shoal.yml`
+written by hand does, with an error that names neither the path being relative nor the fix. Found on 2026-12-31 by the
+filesystem plan's X25, whose spike holder (`shoal-spike-lane`'s `x24-holder`, on the same glommio calls) panicked on a
+relative `--dir` and now makes it absolute.
+
+**Fix direction:** make every path a `Conf` names absolute when it is loaded (`std::path::absolute`, from the working
+directory), the storage roots, the devices and their journals among them, or refuse a relative one by name. A unit row:
+a conf with a relative root loads with it absolute; and a row that starts a standalone `ShoalPool` from a relative root.
+
 ### 226. `compare` refuses two captures whose nodes' memory differs by kilobytes
 
 `shoal-loadgen/src/compare.rs`, `facts`
