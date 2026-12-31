@@ -1172,13 +1172,30 @@ target/lab/x8/znver1/release/x8 report shoal-spike-small/results/x8.json        
 # into lane chunks by block label (--in-place-sync each|batch, as X8's supplement) and serves reads,
 # stats and X8's sync-floor probe. Its own workspace crate, shoal-spike-lane, on port 13500: the
 # product's mutual kTLS with --cert, --key and --ca, plain TCP without. It refuses a --dir that holds
-# anything, so it never wipes one. The writer (x24-writer) and the lab run (x24-run) are still to come;
-# the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
+# anything, so it never wipes one. A Forward (2026-12-31) is a write and up to seven peers: the holder
+# journals it and sends it on to each peer on lanes of its own (its own leaf under kTLS, so a peer's
+# leaf names the address it is dialled at), answering each position written, refused or unreachable
+# with its time from the last payload byte. The writer (x24-writer, 2026-12-31) runs --depth
+# closed-loop workers, write numbers under one writer number (the Unix ms unless --writer-number),
+# a write's stripe and first block from its number alone (--stripes, --blocks 1-256, --seed); --send
+# fan to every --holder name=addr at once, or --send forward through --via (default the first),
+# whose two copies go on the via holder's link; --mode through (FUA) or back with --flush-every N
+# (every holder flushed directly, timed apart). Latencies inside --window after --warmup (or to
+# --writes N), each holder's counters before and after (device bytes a byte; ring_waits warned on,
+# so size --ring-bytes well past depth by the largest write), --iface's tx/rx bytes, then every
+# stripe touched read whole from every holder against the run replayed (--skip-read-back skips it);
+# a miss or a mismatch exits non-zero after the report (stderr, and JSON at --out). The lab run
+# (x24-run) is still to come; the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
 CARGO_TARGET_DIR=target/lab/x24/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo build --release -p shoal-spike-lane --bins --examples
-reef test -p shoal-spike-lane                                    # 22 tests, every holder in process under target/
+reef test -p shoal-spike-lane                                    # 34 tests, every holder in process under target/
 target/lab/x24/znver1/release/x24-holder --listen 127.0.0.1:13500 --dir /optane/x24-holder-<date> \
     --ring-bytes 67108864 --io-memory 16777216               # add --in-place-sync batch, or --cert --key --ca
 target/lab/x24/znver1/release/examples/holder_check --addr 127.0.0.1:13500   # a write, flush and read back
+# the smoke run: three holders on 127.0.0.1:13500-13502 (dirs under target/lab/x24/smoke/, removed after),
+# then both ways, through and back, at depths 1 and 32; read back passes and ring_waits is 0
+target/lab/x24/znver1/release/x24-writer --holder h0=127.0.0.1:13500 --holder h1=127.0.0.1:13501 \
+    --holder h2=127.0.0.1:13502 --send forward --via h0 --mode back --flush-every 64 --depth 32 \
+    --blocks 1 --stripes 64 --warmup 1 --window 2 --iface lo --out target/lab/x24/smoke/fwd.json
 
 ```
 

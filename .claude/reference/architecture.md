@@ -366,7 +366,7 @@ go through `shoal`.**
   gate a holder, counts every member's WAL syncs and every holder's, and carries every `shoaladm`
   command. The holder's frames (`src/wire.rs`) are the spike's, not the product's. A workspace
   member, since it adds no crate to the lockfile; thrown away like every spike's code
-- **shoal-spike-lane** - The X24 spike's holder ([one 4 KiB write, three ways](docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways)),
+- **shoal-spike-lane** - The X24 spike's holder and writer ([one 4 KiB write, three ways](docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways)),
   since 2026-12-30: `x24-holder`, one glommio executor a host that journals W17/W19 lane records (a
   64 B `WriteHead` of volume, stripe, blocks, label, epoch and allocation, `FUA` its one flag) with
   X8's ring journal and committer copied, the ring a log whose tail passes only records applied and
@@ -374,7 +374,15 @@ go through `shoal`.**
   W19 lane chunks (a header, entry blocks of a label and crc64 a block, 256 units of 4 KiB) where a
   record's label is higher, and serves reads (memory, chunk or zeros), stats and a sync-floor probe;
   and `src/lane.rs`, the tokio client x24-writer, X26 to X28 and X35 drive it with. Its lanes are under
-  the product's mutual kTLS when certificates are given, plain TCP when not. The frames
+  the product's mutual kTLS when certificates are given, plain TCP when not. Since 2026-12-31 a
+  `Forward` (a `ForwardHead` of up to seven peers, then a write) is journalled here and sent on to
+  each peer as a `Write` on lanes the holder opens and keeps (`src/holder/peers.rs`, its own leaf
+  through `shoal::server::peer::tls::connect`), answered with every position's status and time
+  (`ForwardOut`); and `x24-writer` (`src/writer.rs`): closed-loop tokio workers numbering writes
+  under one writer number, each placed by its number alone, fanned out to every holder or forwarded
+  through one, write-through or write-back with a flush every N, latencies by position in an
+  hdrhistogram (`src/stats.rs`), each holder's counters and the host's link read around the run,
+  and every block read back from every holder against the run replayed. The frames
   (`src/wire.rs`) are the spike's, not the product's. A workspace member, since it adds no crate to
   the lockfile; thrown away like every spike's code
 - **shoal-spike-scan** - The X16 spike ([the walk beside the foreground](docs/src/future-work/scans/walk-beside-the-foreground.md)):
