@@ -6,8 +6,9 @@
 //! ([W17](../../../docs/src/future-work/volumes/writer-lane.md#a-position-that-does-not-answer)).
 //! Every tablet group of the stripe table also keeps a bar for each volume ever taken over by force,
 //! below which it commits no lane command
-//! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)). Like the
-//! volume row's, each group is an atomic object read strongly and not modelled again.
+//! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)), and no
+//! rebuild whose copies carried a lower writer number, so no slice is brought current below it. Like
+//! the volume row's, each group is an atomic object read strongly and not modelled again.
 
 use std::collections::BTreeMap;
 
@@ -194,7 +195,8 @@ pub enum GroupCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relies: Vec<Pos>,
     },
-    /// A rebuild commits a marked position current, conditioned on the mark's version and epoch
+    /// A rebuild commits a marked position current, conditioned on the mark's version and epoch, and
+    /// on each volume's bar being at most the writer number the rebuild's copies carried
     RebuildCommit {
         /// The placement group
         pg: PgIx,
@@ -204,8 +206,14 @@ pub enum GroupCommand {
         version: u32,
         /// The epoch the rebuild read
         epoch: Epoch,
+        /// The writer number each volume's copies carried, to which each raised its target's bar:
+        /// a bar above it refuses the commit, so a rebuild that read the row before a takeover never
+        /// brings a slice current below the group's bar
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+        writers: BTreeMap<VolumeIx, WriterNo>,
     },
-    /// Every position restarted under write-back: lift the marks of those that are back
+    /// Every position restarted under write-back: lift the marks of those that are back, conditioned
+    /// as a rebuild's commit is
     RecoverAll {
         /// The placement group
         pg: PgIx,
@@ -213,6 +221,9 @@ pub enum GroupCommand {
         positions: Vec<(Pos, u32)>,
         /// The epoch the recovery read
         epoch: Epoch,
+        /// The writer number each volume's copies carried, as a rebuild's commit names it
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::volume::pairs")]
+        writers: BTreeMap<VolumeIx, WriterNo>,
     },
     /// Begin a move of a position to another slice
     MoveBegin {
@@ -365,10 +376,13 @@ impl TabletGroup {
                 pos,
                 version,
                 epoch,
+                writers,
             } => match next.pgs.get_mut(pg) {
+                // no rebuild commits while a volume's bar is above the number its copies carried
                 Some(state)
                     if *epoch == state.epoch
-                        && state.versions.get(usize::from(pos.0)) == Some(version) =>
+                        && state.versions.get(usize::from(pos.0)) == Some(version)
+                        && writers.iter().all(|(volume, writer)| latest.bar(*volume) <= *writer) =>
                 {
                     // committed current; a position no longer marked at the same version is this
                     // commit answered again
@@ -381,13 +395,16 @@ impl TabletGroup {
                 pg,
                 positions,
                 epoch,
+                writers,
             } => match next.pgs.get_mut(pg) {
+                // nor a recovery, whose copies raised every recovered slice's bar alike
                 Some(state)
                     if *epoch == state.epoch
                         && positions.iter().all(|(pos, version)| {
                             state.versions.get(usize::from(pos.0)) == Some(version)
                                 && state.marks.get(pos).is_none_or(|mark| mark.restarted)
-                        }) =>
+                        })
+                        && writers.iter().all(|(volume, writer)| latest.bar(*volume) <= *writer) =>
                 {
                     let mut changes = false;
                     // lift every recovered position's restart mark
@@ -539,6 +556,7 @@ mod tests {
             pos: Pos(2),
             version,
             epoch: Epoch(0),
+            writers: BTreeMap::new(),
         };
         assert!(!group.propose(&commit(read)).0);
         // at the version now it commits, and once more is answered alike
@@ -584,7 +602,13 @@ mod tests {
         assert_eq!(group.history.len(), before);
         // once 2 is rebuilt current the same mark commits, leaving 1 and 2 current
         let version = group.latest().pg(PgIx(0)).versions[2];
-        let rebuilt = GroupCommand::RebuildCommit { pg: PgIx(0), pos: Pos(2), version, epoch: Epoch(0) };
+        let rebuilt = GroupCommand::RebuildCommit {
+            pg: PgIx(0),
+            pos: Pos(2),
+            version,
+            epoch: Epoch(0),
+            writers: BTreeMap::new(),
+        };
         assert!(group.propose(&rebuilt).0);
         assert!(group.propose(&stale).0);
         assert!(!group.latest().pg(PgIx(0)).current(Pos(0)));
@@ -596,6 +620,56 @@ mod tests {
         assert!(group.propose(&mark(0, 2, &[], true)).0);
         let state = group.latest().pg(PgIx(0)).clone();
         assert!(state.pos_ids().into_iter().all(|pos| !state.current(pos)));
+    }
+
+    /// A rebuild's and a recovery's commit are refused while a volume's bar is above the writer number
+    /// their copies carried, and commit once a rebuild carries the bar's number
+    #[test]
+    fn a_rebuild_commit_is_refused_below_the_groups_bar() {
+        let mut group = group();
+        // position 2 is marked by writer 3, and a takeover bars the volume below 4
+        assert!(group.propose(&mark(3, 0)).0);
+        assert!(group.propose(&GroupCommand::Bar { volume: VolumeIx(0), below: WriterNo(4) }).0);
+        let version = group.latest().pg(PgIx(0)).versions[2];
+        // a rebuild whose copies carried a volume's writer number, and another volume's
+        let commit = |writer: u32, other: u32| GroupCommand::RebuildCommit {
+            pg: PgIx(0),
+            pos: Pos(2),
+            version,
+            epoch: Epoch(0),
+            writers: BTreeMap::from([(VolumeIx(0), WriterNo(writer)), (VolumeIx(1), WriterNo(other))]),
+        };
+        // a rebuild that read the row before the takeover is refused, and changes nothing
+        let before = group.history.len();
+        assert!(!group.propose(&commit(3, 1)).0);
+        assert_eq!(group.history.len(), before);
+        assert!(!group.latest().pg(PgIx(0)).current(Pos(2)));
+        // one that carried the new number commits; another volume's lower number, never barred, holds
+        assert!(group.propose(&commit(4, 1)).0);
+        assert!(group.latest().pg(PgIx(0)).current(Pos(2)));
+        // a recovery is held to the bar alike: position 1 is marked for a restart, by writer 4
+        let restart = GroupCommand::Mark {
+            volume: VolumeIx(0),
+            writer: WriterNo(4),
+            pg: PgIx(0),
+            pos: Pos(1),
+            since: Label::new(4, 1),
+            epoch: Epoch(0),
+            restarted: true,
+            relies: Vec::new(),
+        };
+        assert!(group.propose(&restart).0);
+        let version = group.latest().pg(PgIx(0)).versions[1];
+        let recover = |writer: u32| GroupCommand::RecoverAll {
+            pg: PgIx(0),
+            positions: vec![(Pos(1), version)],
+            epoch: Epoch(0),
+            writers: BTreeMap::from([(VolumeIx(0), WriterNo(writer))]),
+        };
+        assert!(!group.propose(&recover(3)).0);
+        assert!(!group.latest().pg(PgIx(0)).current(Pos(1)));
+        assert!(group.propose(&recover(4)).0);
+        assert!(group.latest().pg(PgIx(0)).current(Pos(1)));
     }
 
     /// A move begins, switches and moves the epoch at each, and an abort leaves the old slice

@@ -146,6 +146,63 @@ fn no_missed_mark_leaves_a_group_nothing_current() {
     assert!(stranded.is_empty(), "missed marks left a group nothing current:\n{}", stranded.join("\n"));
 }
 
+/// No rebuild or recovery brings a position current while its slice's bar for a volume is below its
+/// group's bar across the coverage seeds: such a slice, current again, accepts the superseded writer's
+/// resent writes after its successor touched the stripe, which P27 forbids (`x23-rebuild-below-bar`)
+#[test]
+fn no_rebuild_commits_a_slice_below_its_groups_bar() {
+    // every slice a commit brought current below its group's bar, by its run
+    let mut below = Vec::new();
+    for params in configurations() {
+        let layout = params.layout;
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let outcome = VolumeWorld::replay(&schedule);
+            let truth = Truth::new(&outcome.history, &params, outcome.steps);
+            // each slice's bar for each volume, as the history raises it
+            let mut bars = BTreeMap::new();
+            for (step, fact) in &outcome.history.facts {
+                // a rebuild's or a recovery's commit: its group, placement group and positions
+                let (group, pg, positions) = match fact {
+                    Fact::BarRaised { slice, volume, to } => {
+                        bars.insert((*slice, *volume), *to);
+                        continue;
+                    }
+                    Fact::GroupCommitted { group, cmd: GroupCommand::RebuildCommit { pg, pos, .. } } => {
+                        (*group, *pg, vec![*pos])
+                    }
+                    Fact::GroupCommitted { group, cmd: GroupCommand::RecoverAll { pg, positions, .. } } => {
+                        (*group, *pg, positions.iter().map(|(pos, _)| *pos).collect())
+                    }
+                    _ => continue,
+                };
+                // the group as the commit found it, and every volume with a stripe in the placement group
+                let before = truth.group_before(group, *step);
+                let state = before.pg(pg);
+                let volumes: Vec<_> = layout.stripes_of(pg).into_iter().map(|stripe| stripe.volume).collect();
+                // every slice of a position the commit brought current is at or above each bar
+                for pos in positions.into_iter().filter(|pos| !state.current(*pos)) {
+                    for slice in state.slices(pos) {
+                        for volume in &volumes {
+                            let bar = bars.get(&(slice, *volume)).copied().unwrap_or_default();
+                            if bar < before.bar(*volume) {
+                                below.push(format!(
+                                    "{name}: group {}'s commit at step {step} brought position {} current on slice {} at bar {} for volume {}, below the group's {}",
+                                    pg.0, pos.0, slice.0, bar.0, volume.0, before.bar(*volume).0
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    below.sort();
+    below.dedup();
+    assert!(below.is_empty(), "rebuilds committed slices below their group's bar:\n{}", below.join("\n"));
+}
+
 /// What the safe policy is known to break across the coverage seeds, by the found node that holds
 /// each hole, every entry a run and a property, or a run and the progress bound it broke
 ///
@@ -168,6 +225,20 @@ fn no_missed_mark_leaves_a_group_nothing_current() {
 /// ThreeOnThree-WriteThrough-14, the same shape. Two runs it held break as before, each traced to a
 /// hole of its own: ThreeOnThree-WriteThrough-6's later break, which its first had hidden, and
 /// ThreeOnThree-WriteBack-0, which a switch had put down to it.
+///
+/// `x23-rebuild-below-bar` (2026-12-31) conditions a rebuild's and a recovery's commit on the group's
+/// bar being at most the writer number their copies carried, and copies to every target, so a refused
+/// commit or a recovery's extra copy moves 61 of the 96 runs from the step it first changed one. Every
+/// break before that step stayed as it was. Its own run's P27 no longer breaks, the commit it came
+/// from refused. Thirteen other entries went after their run's divergence, among them
+/// ThreeOnThree-WriteBack-0, the one run that showed `x23-rebuild-keeps-stale-copies`, whose hole
+/// stands by its trace. Seven breaks came after their run's divergence and were attributed by their
+/// shape: three acknowledgements on views keeping a lifted mark, and two rebuilds committed while
+/// their target lacked an acknowledged write its mark had excused, one still in flight to it. Two
+/// went to triage. Eight entries' runs and properties survived the divergence naming another break,
+/// each judged again by its shape: ThreeOnFive-WriteThrough-12's P28 moved from triage to a view
+/// keeping a lifted mark, TwoVolumes-WriteThrough-8's P28 to the rebuild its P30 came from, and
+/// ThreeOnThree-WriteBack-11's P33 to triage; the other five kept their node.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
     (
@@ -182,52 +253,46 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     (
         "x23-view-keeps-lifted-marks",
         &[
+            ("ThreeOnThree-WriteThrough-4", "P28"),
             ("ThreeOnThree-WriteThrough-5", "P28"),
+            ("ThreeOnThree-WriteThrough-6", "P28"),
             ("ThreeOnThree-WriteThrough-9", "P28"),
-            ("ThreeOnThree-WriteThrough-14", "P28"),
             ("ThreeOnThree-WriteThrough-15", "P28"),
-            ("ThreeOnThree-WriteBack-11", "P30"),
-            ("ThreeOnThree-WriteBack-11", "P33"),
+            ("ThreeOnThree-WriteBack-1", "P28"),
             ("ThreeOnFive-WriteThrough-6", "P28"),
+            ("ThreeOnFive-WriteThrough-12", "P28"),
             ("ThreeOnFive-WriteThrough-15", "P28"),
-            ("TwoVolumes-WriteThrough-8", "P28"),
-            ("TwoVolumes-WriteThrough-13", "P28"),
             ("TwoVolumes-WriteBack-7", "P28"),
         ],
     ),
-    // a rebuild commits a slice whose bar is below its group's, and a touch that left it out never raises it
-    ("x23-rebuild-below-bar", &[("ThreeOnThree-WriteThrough-0", "P27")]),
     // a rebuild commits before its target holds, durably, a write its mark excused and the copy missed
     (
         "x23-rebuild-races-excused-writes",
         &[
-            ("TwoVolumes-WriteThrough-4", "P28"),
+            ("ThreeOnFive-WriteThrough-7", "P28"),
             ("TwoVolumes-WriteThrough-6", "P28"),
+            ("TwoVolumes-WriteThrough-8", "P28"),
+            ("TwoVolumes-WriteThrough-8", "P30"),
             ("TwoVolumes-WriteThrough-11", "P28"),
             ("TwoVolumes-WriteThrough-11", "P30"),
         ],
     ),
     // a writer completes its own snapshot before touching the tracts it inherited dirty
     ("x23-snapshot-before-reconcile", &[("ThreeOnThree-WriteThrough-6", "P33")]),
-    // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost writes of
-    ("x23-rebuild-keeps-stale-copies", &[("ThreeOnThree-WriteBack-0", "P33")]),
+    // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost
+    // writes of; no safe seed shows it since x23-rebuild-below-bar moved ThreeOnThree-WriteBack-0
+    ("x23-rebuild-keeps-stale-copies", &[]),
     // breaks no hole above explains yet, to be traced
     (
         "x23-safe-triage",
         &[
             ("ThreeOnThree-WriteThrough-6", "P30"),
-            ("ThreeOnThree-WriteThrough-8", "P28"),
+            ("ThreeOnThree-WriteBack-10", "P33"),
+            ("ThreeOnThree-WriteBack-11", "P33"),
             ("ThreeOnThree-WriteBack-12", "P28"),
             ("ThreeOnThree-WriteBack-12", "P30"),
-            ("ThreeOnFive-WriteThrough-4", "P33"),
-            ("ThreeOnFive-WriteThrough-12", "P28"),
-            ("ThreeOnFive-WriteBack-4", "P33"),
-            ("ThreeOnFive-WriteBack-9", "P28"),
-            ("ThreeOnFive-WriteBack-9", "P30"),
-            ("TwoVolumes-WriteBack-1", "P28"),
+            ("ThreeOnFive-WriteBack-1", "P30"),
             ("TwoVolumes-WriteBack-3", "P30"),
-            ("TwoVolumes-WriteBack-8", "P28"),
-            ("TwoVolumes-WriteBack-9", "progress-write"),
             ("TwoVolumes-WriteBack-12", "progress-mark"),
         ],
     ),

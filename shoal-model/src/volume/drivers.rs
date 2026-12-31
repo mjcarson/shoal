@@ -4,6 +4,8 @@
 //! newest label, copies it to the position by the one rule, and commits the position current on the
 //! mark version it read; a concurrent mark changes the version and the commit is refused
 //! ([W20](../../../docs/src/future-work/volumes/placement-under-a-writer.md#rebuilding-a-marked-position)).
+//! Each copy carries the row's writer number, to which it raises its target's bar, and the commit
+//! names it, so a takeover that barred the group above it since refuses the commit.
 //! When every position is marked for a write-back restart, the rebuild lists them all once all are
 //! back and commits a recovery that lifts every mark. A move installs its new epoch at every holder
 //! before it copies to the arrival, switches or aborts, and installs the epoch after
@@ -21,6 +23,7 @@ use crate::volume::group::{GroupCommand, PgState};
 use crate::volume::history::{Declined, OpKind, Outcome, ReadFrom};
 use crate::volume::ids::{
     AllocCount, BlockIx, Epoch, Label, PgIx, Pos, SliceId, SnapshotIx, StripeIx, StripeRef, VolumeIx,
+    WriterNo,
 };
 use crate::volume::layout::WIDTH;
 use crate::volume::row::RowState;
@@ -139,6 +142,8 @@ pub struct Driver {
     pub listings: BTreeMap<StripeRef, BTreeMap<SliceId, Listing>>,
     /// The copies not yet laid, by stripe and target
     pub copies_out: BTreeSet<(StripeRef, SliceId)>,
+    /// The writer number each volume's copies carry, which a rebuild's or recovery's commit names
+    pub writers: BTreeMap<VolumeIx, WriterNo>,
     /// The installs not yet answered
     pub installs_out: BTreeSet<SliceId>,
     /// The epoch it is installing
@@ -272,6 +277,7 @@ impl VolumeWorld {
             targets: BTreeSet::new(),
             listings: BTreeMap::new(),
             copies_out: BTreeSet::new(),
+            writers: BTreeMap::new(),
             installs_out: BTreeSet::new(),
             installing: Epoch(0),
             outstanding: Vec::new(),
@@ -526,20 +532,18 @@ impl VolumeWorld {
             self.driver_fail(driver.clone());
             return false;
         }
-        // every target that lacks what the sources agree on is sent it
+        // every target is sent what the sources agree on, one that holds it already too, since the
+        // copy raises the target's bar to the row's writer number, which the commit names
         driver.phase = DriverPhase::Copying;
         driver.copies_out.clear();
+        driver.writers.clear();
         for stripe in stripes {
             let listings: Vec<&Listing> = usable.iter().map(|s| &driver.listings[&stripe][s]).collect();
             let row = driver.rows.get(&stripe.volume);
             let (alloc, blocks, copies) = adopt(&listings, row);
             let current = row.map(|row| row.writer).unwrap_or_default();
+            driver.writers.insert(stripe.volume, current);
             for target in driver.targets.clone() {
-                let held = driver.listings[&stripe].get(&target);
-                let same = held.is_some_and(|l| l.alloc == alloc && l.blocks == blocks && l.copies == copies);
-                if same {
-                    continue;
-                }
                 let body = Body::Copy {
                     volume: stripe.volume,
                     stripe: stripe.stripe,
@@ -581,7 +585,8 @@ impl VolumeWorld {
         }
     }
 
-    /// Every copy is laid: a rebuild commits on the mark version it read, a move switches
+    /// Every copy is laid: a rebuild commits on the mark version it read and the writer numbers its
+    /// copies carried, a move switches
     ///
     /// # Arguments
     ///
@@ -599,12 +604,14 @@ impl VolumeWorld {
                     .map(|p| (p, state.versions[usize::from(p.0)]))
                     .collect(),
                 epoch: state.epoch,
+                writers: driver.writers.clone(),
             },
             Task::Rebuild { pos } => GroupCommand::RebuildCommit {
                 pg: driver.pg,
                 pos,
                 version: state.versions[usize::from(pos.0)],
                 epoch: state.epoch,
+                writers: driver.writers.clone(),
             },
             Task::Move { pos, to } => GroupCommand::MoveSwitch { pg: driver.pg, pos, to, epoch: state.epoch },
         };
