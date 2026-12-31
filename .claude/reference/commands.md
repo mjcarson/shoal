@@ -1184,8 +1184,8 @@ target/lab/x8/znver1/release/x8 report shoal-spike-small/results/x8.json        
 # --writes N), each holder's counters before and after (device bytes a byte; ring_waits warned on,
 # so size --ring-bytes well past depth by the largest write), --iface's tx/rx bytes, then every
 # stripe touched read whole from every holder against the run replayed (--skip-read-back skips it);
-# a miss or a mismatch exits non-zero after the report (stderr, and JSON at --out). The lab run
-# (x24-run) is still to come; the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
+# a miss or a mismatch exits non-zero after the report (stderr, and JSON at --out). The lab run is
+# x24-run (below); the design is docs/src/future-work/volumes/spikes.md#x24-one-4-kib-write-three-ways
 CARGO_TARGET_DIR=target/lab/x24/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo build --release -p shoal-spike-lane --bins --examples
 reef test -p shoal-spike-lane                                    # 34 tests, every holder in process under target/
 target/lab/x24/znver1/release/x24-holder --listen 127.0.0.1:13500 --dir /optane/x24-holder-<date> \
@@ -1196,6 +1196,30 @@ target/lab/x24/znver1/release/examples/holder_check --addr 127.0.0.1:13500   # a
 target/lab/x24/znver1/release/x24-writer --holder h0=127.0.0.1:13500 --holder h1=127.0.0.1:13501 \
     --holder h2=127.0.0.1:13502 --send forward --via h0 --mode back --flush-every 64 --depth 32 \
     --blocks 1 --stripes 64 --warmup 1 --window 2 --iface lo --out target/lab/x24/smoke/fwd.json
+# the lab run (x24-run, 2026-12-31): shoal-spike-lane/results/x24-lab.sh, predictions first in
+# x24-predictions.md. Three legs a round: lab (the writer on europa, holders on europa's Optane and
+# titan's and hyperion's 970 EVO over 1 GbE), loop (three holders on europa's loopback, on the
+# Optane), each with five arms at 4 KiB and depths 1 and 32 (the object store's patch100 into 1 MiB
+# objects at small_writes 64KiB and 0, on a bench cluster deployed fresh for each from
+# examples/tmdb_dataset with SHOAL_BIN_DIR/SHOAL_DEPLOY_HOME under target/lab/x24, ports 13600-13602
+# moved to 13700-13702; lane write-through; write-back with a flush every 32, and with none), and fwd
+# (the writer on titan, holders hyperion and two on europa's Optane, write-through fanned out against
+# forwarded through hyperion, 4 KiB to 1 MiB). Mutual kTLS everywhere (examples/x24_certs mints a
+# leaf a name=ip). Holders are system units x24-holder-<name> on fresh directories under /optane/x24
+# and /xfs/x24, primed with 4096 writes so every chunk exists before a cell is timed. Every cell
+# writes its JSON, log and a facts JSON (each host's drive, data device and link counters) to
+# ../shoal-benchmarks/shoal-spike-lane/results/x24, and x24-cells.txt marks ring waits, misses and
+# mismatches. It holds every host's tmdb node, e2scrub, fstrim and apt timers and the governor, and
+# puts them back on every way out; never reef.service, cpu 15/31 or port 11180. About 50 minutes a round
+sh shoal-spike-lane/results/x24-lab.sh snapshot && sh shoal-spike-lane/results/x24-lab.sh build
+sh shoal-spike-lane/results/x24-lab.sh certs && sh shoal-spike-lane/results/x24-lab.sh stage
+sh shoal-spike-lane/results/x24-lab.sh check
+QUICK=1 ROUNDS=1 OUT=target/lab/x24/quick sh shoal-spike-lane/results/x24-lab.sh start   # every cell once, short
+sh shoal-spike-lane/results/x24-lab.sh start          # the four rounds, in the unit x24-lab; then status
+sh shoal-spike-lane/results/x24-lab.sh stop           # ends it early, the hosts put back; RESUME=1 start carries on
+sh shoal-spike-lane/results/x24-lab.sh fetch          # x24-report.md, copied into shoal-spike-lane/results
+sh shoal-spike-lane/results/x24-lab.sh teardown && sh shoal-spike-lane/results/x24-lab.sh verify
+python3 -I shoal-spike-lane/results/x24-report.py ../shoal-benchmarks/shoal-spike-lane/results/x24   # medians, ranges, verdicts
 
 ```
 
