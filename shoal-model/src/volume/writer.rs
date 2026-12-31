@@ -2057,8 +2057,10 @@ impl VolumeWorld {
         self.drain(writer);
     }
 
-    /// Complete every pending snapshot whose writes at or below its boundary are held everywhere or
-    /// marked, and flushed under write-back; a takeover's once its dirty tracts are reconciled
+    /// Complete every pending snapshot once the writer knows every write at or below its boundary is
+    /// held by every position or marked: none of its own still in flight, and every tract it inherited
+    /// dirty reconciled, since an old writer's write there may be held by some positions only until a
+    /// first touch makes them agree; and flushed under write-back
     ///
     /// # Arguments
     ///
@@ -2070,15 +2072,18 @@ impl VolumeWorld {
             if writer.outstanding.iter().any(|(_, body)| *body == asked) {
                 continue;
             }
+            // every snapshot, its own too, waits for the stripes it inherited to be reconciled
+            let reconciled = writer.inherited.is_empty() && writer.touches.is_empty();
             let (ready, covered) = if boundary.writer == writer.number {
+                // its own: none of its writes at or below the boundary in flight, and flushed past it
                 (
-                    writer.writes.values().all(|w| w.label > boundary),
+                    reconciled && writer.writes.values().all(|w| w.label > boundary),
                     writer.flushed_past(boundary),
                 )
             } else {
-                // an old writer's snapshot: its stripes reconciled, and a flush of this writer since
+                // an old writer's snapshot: a flush of this writer since
                 (
-                    writer.inherited.is_empty() && writer.touches.is_empty(),
+                    reconciled,
                     writer.durability == Durability::WriteThrough || writer.last_flush.writer == writer.number,
                 )
             };

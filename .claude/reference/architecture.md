@@ -422,7 +422,7 @@ go through `shoal`.**
   P27 to P34 and a progress bound (`oracle`, `progress`), from a ground truth (`truth`) rebuilt from
   the history alone: every slice records what it holds of a stripe in a `Holds` fact, written and
   durable, at the end of every step that changed it, and no oracle lays a record itself. The safe
-  policy still breaks what ~~six~~ ~~five~~ ~~six~~ ~~five~~ ~~five~~ five holes in the pages' rules and the model (four of them found 2026-12-31, one the fence below's cost to progress) and a triage, empty since, explain, each a found node of
+  policy still breaks what ~~six~~ ~~five~~ ~~six~~ ~~five~~ ~~five~~ ~~five~~ four holes in the pages' rules and the model (two of them found 2026-12-31, one the fence below's cost to progress, and one takeovers that complete past it) and a triage, empty since, explain, each a found node of
   X23, held as known by `tests/volume_model.rs`, which fails on a break nobody filed or on one that
   no longer breaks. Since x23-marks-from-stale-views (2026-12-31) a missed mark names the positions
   it relies on (`GroupCommand::Mark`'s `relies`: a straggler's holders, or the positions a first
@@ -461,7 +461,7 @@ go through `shoal`.**
   its own request's: a clear's by its version, a mark's no older than the newest row it has seen and
   never on a tract it is clearing (`writer_receive`'s `settled`).
   `no_tract_reads_clean_under_its_writers_write_in_flight` holds every seed to it; it found the hole
-  in 18 runs where the oracles had seen two. Its saved schedules (`schedules/volume/`) and search are still to come.
+  in 18 runs where the oracles had seen two. Since x23-snapshot-before-reconcile (2026-12-31) a writer completes its own snapshot, as an older writer's, only once every tract it inherited dirty is reconciled (`complete_snapshots`), since a takeover's boundary is above the old writer's unacknowledged writes, which may be held by some positions only until a first touch makes them agree; `a_takeover_completes_no_snapshot_before_reconciling` builds the hole by hand. The held snapshot can lie on a takeover's path to completion, so four seeds' takeovers complete past the progress bound (x23-takeovers-outlast-progress). Its saved schedules (`schedules/volume/`) and search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing

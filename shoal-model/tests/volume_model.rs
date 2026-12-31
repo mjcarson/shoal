@@ -17,7 +17,7 @@ use shoal_model::volume::coverage::VolumeCoverage;
 use shoal_model::volume::event::{Body, Endpoint, Message, VolumeEvent};
 use shoal_model::volume::group::GroupCommand;
 use shoal_model::volume::history::{Fact, Held, Outcome};
-use shoal_model::volume::ids::{BlockIx, GroupIx, PgIx, Pos, SliceId, StripeIx, StripeRef, VolumeIx, WriterId};
+use shoal_model::volume::ids::{BlockIx, GroupIx, PgIx, Pos, SliceId, SnapshotIx, StripeIx, StripeRef, VolumeIx, WriterId};
 use shoal_model::volume::layout::VolumeLayout;
 use shoal_model::volume::oracle::{answered, holds_write};
 use shoal_model::volume::policy::VolumePolicy;
@@ -494,6 +494,90 @@ fn a_recovery_fences_a_writer_that_kept_a_restart_mark() {
     assert!(verdict.of(Property::P28).is_none(), "P28 broke: {}", verdict.of(Property::P28).expect("just found"));
 }
 
+/// A takeover completes no snapshot before it reconciles the tracts it inherited dirty
+/// (`x23-snapshot-before-reconcile`): writer 0's write reaches two of stripe 0's three positions and
+/// is lost to the third before writer 0 dies, writer 1 takes the volume over with tract 0 dirty and
+/// takes a snapshot above the write, and a read of the snapshot at the position lacking the write and
+/// one at a position holding it would answer differently, which P33 forbids. The snapshot completes
+/// only once writer 1's first touches have made the positions agree, so both reads before them are
+/// declined and both after them answer alike.
+#[test]
+fn a_takeover_completes_no_snapshot_before_reconciling() {
+    let params = VolumeParams::by_hand(VolumeLayout::ThreeOnThree, Durability::WriteThrough);
+    let mut built = VolumeBuilder::new("a-takeover-completes-no-snapshot-before-reconciling", &params, VolumePolicy::safe());
+    // stripe 0 is in placement group 0, on slices 0, 2 and 4
+    let (first, second) = (WriterId(0), WriterId(1));
+    let volume = VolumeIx(0);
+    // writer 0 attaches the volume
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Attach { op, writer: first, volume }), "writer 0 attaches");
+    built.settle();
+    // writer 0 writes block 0 of stripe 0, and its write reaches slices 0 and 2 and is lost to slice 4
+    let write = built.op();
+    assert!(built.apply(VolumeEvent::Write { op: write, writer: first, stripe: StripeIx(0), blocks: vec![BlockIx(0)] }));
+    let lost = |m: &Message| m.from == Endpoint::Writer(first) && m.to == Endpoint::Slice(SliceId(4)) && matches!(m.body, Body::LaneWrite { .. });
+    while built.deliver(|m| !lost(m)) {}
+    built.drop_matching(lost);
+    built.settle();
+    assert!(!built.world.history.answered(write), "writer 0's write is not acknowledged");
+    // writer 0 dies, and writer 1 takes the volume over with tract 0 dirty
+    assert!(built.apply(VolumeEvent::WriterCrash { writer: first }));
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Takeover { op, writer: second, volume, from: first }), "writer 1 takes over");
+    built.settle();
+    let inherited = built.world.writers[&second].untouched();
+    assert!(inherited.contains(&StripeIx(0)), "writer 1 inherited stripe 0's tract dirty: {inherited:?}");
+    // writer 1 takes a snapshot, its boundary above writer 0's write
+    let op = built.op();
+    assert!(built.apply(VolumeEvent::Snapshot { op, writer: second }));
+    built.settle();
+    // whether the snapshot completed before any first touch
+    let early = built.world.rows[&volume].latest().snapshots.iter().any(|snap| snap.complete);
+    // a read of the snapshot at the position lacking the write, then at one holding it
+    let mut reads = Vec::new();
+    for pos in [Pos(2), Pos(0)] {
+        let op = built.op();
+        assert!(built.apply(VolumeEvent::SnapshotRead { op, volume, snapshot: SnapshotIx(0), stripe: StripeIx(0), block: BlockIx(0), pos }));
+        built.settle();
+        reads.push(op);
+    }
+    // writer 1 touches every stripe of the tract it inherited, and the snapshot completes
+    for stripe in inherited {
+        assert!(built.apply(VolumeEvent::Reconcile { writer: second, stripe }), "writer 1 touches stripe {}", stripe.0);
+        built.settle();
+    }
+    assert!(built.world.writers[&second].inherited.is_empty(), "writer 1 reconciled every tract it inherited");
+    assert!(
+        built.world.rows[&volume].latest().snapshots.iter().any(|snap| snap.complete),
+        "writer 1 completed its snapshot once reconciled"
+    );
+    // and both positions are read again
+    for pos in [Pos(2), Pos(0)] {
+        let op = built.op();
+        assert!(built.apply(VolumeEvent::SnapshotRead { op, volume, snapshot: SnapshotIx(0), stripe: StripeIx(0), block: BlockIx(0), pos }));
+        built.settle();
+        reads.push(op);
+    }
+    // every event fits on replay, and P33 holds
+    let schedule = built.build();
+    let outcome = VolumeWorld::replay(&schedule);
+    assert_eq!(outcome.skipped, 0, "every built event fits on replay");
+    let verdict = outcome.judge(&params);
+    assert!(verdict.of(Property::P33).is_none(), "P33 broke: {}", verdict.of(Property::P33).expect("just found"));
+    // the reads before the touches are declined, the snapshot incomplete, and those after answer alike
+    assert!(!early, "writer 1 completed its snapshot before reconciling the tract it inherited");
+    let answers: Vec<_> = reads.iter().map(|op| outcome.history.ops[op].outcome.clone()).collect();
+    assert!(answers[..2].iter().all(|answer| matches!(answer, Some(Outcome::Declined(_)))), "the early reads: {answers:?}");
+    let labels: Vec<_> = answers[2..]
+        .iter()
+        .map(|answer| match answer {
+            Some(Outcome::Read { label, .. }) => *label,
+            other => panic!("a read of the complete snapshot is answered: {other:?}"),
+        })
+        .collect();
+    assert_eq!(labels[0], labels[1], "both positions answer the snapshot alike");
+}
+
 /// No tract reads clean in its volume's row while the writer the row names has a write into it in
 /// flight across the coverage seeds: a takeover reconciles only the dirty tracts, so a write in flight
 /// in a clean one is left for no successor to reconcile (W16's tract rule, `x23-resent-clear`)
@@ -636,13 +720,35 @@ fn no_tract_reads_clean_under_its_writers_write_in_flight() {
 /// each finishing late but for ThreeOnThree-WriteBack-25's fenced rebuild, still copying at the run's
 /// end; one P31 came, TwoVolumes-WriteBack-37's, untraced and left to `x23-wider-seeds-triage`; and
 /// two went, one of a restarted slice's FLUSH and one of an unlearned allocation count.
+///
+/// `x23-snapshot-before-reconcile` (2026-12-31) has a writer complete its own snapshot, as an old
+/// writer's, only once every tract it inherited dirty is reconciled, so 33 of the 96 runs, and 96 of
+/// the 384 of seeds 0 to 63, generate differently from the step a snapshot was first held back, the
+/// earliest at step 90. Every break before its run's divergence stayed as it was. Its own entry went,
+/// and after their run's divergence so did ThreeOnThree-WriteThrough-0's P27,
+/// `x23-row-vouches-superseded-writer`'s only one, whose hole stands by its trace, and
+/// TwoVolumes-WriteBack-3's progress. `a_takeover_completes_no_snapshot_before_reconciling` builds the
+/// hole by hand. Six breaks came after their run's divergence, each traced: ThreeOnFive-WriteBack-1's
+/// P30 to a restarted slice answering a FLUSH synced though it lost the write, TwoVolumes-WriteThrough-1's
+/// progress to a fenced rebuild in the calm, and four takeovers that completed past the bound, a bound
+/// no coverage seed broke before, filed as `x23-takeovers-outlast-progress` as the user chose. In three
+/// the held snapshot lay on the takeover's path: a detaching writer clears only once its snapshots
+/// complete, a snapshot's commit refused a clear sent at the version before it, and a successor
+/// inherited a snapshot its superseded writer could no longer complete. In ThreeOnThree-WriteThrough-0
+/// no snapshot did, its last clear waiting on its host's writes. TwoVolumes-WriteBack-4's and -14's
+/// progress survived the divergence, each with a recovery in the calm. So 16 known breaks are 19. Seeds
+/// 16 to 63, run once and not held here, broke 51 times in 46 of 288 runs, against 53 in 47: nine went,
+/// ThreeOnFive-WriteThrough-18's P33, a read that changed as this hole's did, among them, and seven
+/// came, five of an unlearned allocation count, and a P27 and a progress bound left to
+/// `x23-wider-seeds-triage`.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a writer's view keeps a mark a rebuild or a recovery lifted, and acknowledges a write the position,
     // current again, lacks; no safe seed shows it since x23-rebuild-races-excused-writes fenced a rebuild's
     // begin, nor ever showed a recovery's, which a_recovery_fences_a_writer_that_kept_a_restart_mark builds
     ("x23-view-keeps-lifted-marks", &[]),
-    // a writer completes its own snapshot before touching the tracts it inherited dirty
-    ("x23-snapshot-before-reconcile", &[("ThreeOnFive-WriteBack-4", "P33")]),
+    // a writer completed its own snapshot before touching the tracts it inherited dirty; fixed, and
+    // a_takeover_completes_no_snapshot_before_reconciling builds it
+    ("x23-snapshot-before-reconcile", &[]),
     // a rebuild lays only its sources' snapshot copies, so its target keeps one made from a chunk it lost
     // writes of; no safe seed shows it since x23-rebuild-below-bar moved ThreeOnThree-WriteBack-0
     ("x23-rebuild-keeps-stale-copies", &[]),
@@ -652,13 +758,25 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         "x23-fenced-rebuilds-outlast-progress",
         &[
             ("ThreeOnFive-WriteBack-10", "progress-mark"),
+            ("TwoVolumes-WriteThrough-1", "progress-mark"),
             ("TwoVolumes-WriteThrough-13", "progress-write"),
-            ("TwoVolumes-WriteBack-3", "progress-mark"),
             ("TwoVolumes-WriteBack-4", "progress-write"),
             ("TwoVolumes-WriteBack-9", "progress-mark"),
             ("TwoVolumes-WriteBack-12", "progress-write"),
             ("TwoVolumes-WriteBack-14", "progress-write"),
             ("TwoVolumes-WriteBack-15", "progress-write"),
+        ],
+    ),
+    // a takeover in the calm completes past the progress bound; in three runs the snapshot it holds to
+    // its first touches lies on its path, since a detaching writer clears only once its snapshots
+    // complete and a snapshot's commit refuses a clear sent at the version before it
+    (
+        "x23-takeovers-outlast-progress",
+        &[
+            ("ThreeOnThree-WriteThrough-0", "progress-takeover"),
+            ("ThreeOnThree-WriteBack-0", "progress-takeover"),
+            ("TwoVolumes-WriteBack-2", "progress-takeover"),
+            ("TwoVolumes-WriteBack-5", "progress-takeover"),
         ],
     ),
     // a writer learns a stripe's allocation count only at a first touch, so it writes or discards a
@@ -674,11 +792,15 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     // a slice cut off through a takeover admits the superseded writer's deferred write once the row
-    // names a writer at or above it
-    ("x23-row-vouches-superseded-writer", &[("ThreeOnThree-WriteThrough-0", "P27")]),
+    // names a writer at or above it; no safe seed shows it since x23-snapshot-before-reconcile moved
+    // ThreeOnThree-WriteThrough-0, and it stands by its trace
+    ("x23-row-vouches-superseded-writer", &[]),
     // a write-back slice restarted after answering a write answers its writer's FLUSH synced though it
     // lost the write, so the writer clears the tract with a current position lacking it
-    ("x23-restarted-slice-answers-flush", &[("ThreeOnThree-WriteBack-5", "P30")]),
+    (
+        "x23-restarted-slice-answers-flush",
+        &[("ThreeOnThree-WriteBack-5", "P30"), ("ThreeOnFive-WriteBack-1", "P30")],
+    ),
     // a rebuild's commit is not conditioned on its sources staying current, so a source marked
     // after the listing brings back what its mark excluded; no safe seed shows it, and it stands by
     // its trace
@@ -775,4 +897,3 @@ fn the_model_adds_no_dependency_beyond_serde_and_serde_json() {
         );
     }
 }
-
