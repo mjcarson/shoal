@@ -91,7 +91,7 @@ def lane_cell(report, facts, leg):
     }
 
 
-def object_cells(capture):
+def object_cells(capture, leg):
     """Each object arm's figures and marks by its depth, from a bench capture"""
     cells = {}
     for arm in capture.get("arms", []):
@@ -115,10 +115,12 @@ def object_cells(capture):
         # what every device under a root or pool wrote over the arm, a copy of a byte written
         written = sum(device["written_bytes"] for host in run.get("devices", []) for device in host["devices"])
         sent = (patch.get("ok", 0) + warm.get("ok", 0)) * PATCH_BYTES
+        # what europa sent a byte written: br0's port, enp4s0, which the bench reads, or loopback
         europa = [host for host in run.get("devices", []) if host["host"] == "europa"]
+        faces = ("lo",) if leg == "loop" else ("enp4s0", "br0")
         link = None
         if europa and sent:
-            link = sum(face["sent_bytes"] for face in europa[0].get("interfaces", []) if face["name"] in ("br0",)) / sent
+            link = sum(face["sent_bytes"] for face in europa[0].get("interfaces", []) if face["name"] in faces[:1]) / sent
         cells[depth] = {
             "p50": latency.get("p50_ms", 0) * 1000,
             "p99": latency.get("p99_ms", 0) * 1000,
@@ -147,7 +149,7 @@ def gather(directory):
             continue
         facts = load(os.path.join(directory, name[: -len(".json")] + ".facts.json"))
         if arm.startswith("obj-"):
-            for in_flight, figures in object_cells(data).items():
+            for in_flight, figures in object_cells(data, leg).items():
                 cells.setdefault((leg, arm, in_flight, PATCH_BYTES // 4096), {})[int(round_)] = figures
         else:
             cells.setdefault((leg, arm, int(depth), int(blocks)), {})[int(round_)] = lane_cell(data, facts, leg)
@@ -217,8 +219,9 @@ def leg_tables(cells, leg, out):
     out.append("")
     out.append("Device bytes are what the data devices under the holders or the nodes wrote, over every copy "
                "of every byte written (a copy each holder or node keeps); the holders' own count is their "
-               "journal's and chunks' bytes over what they journalled; the link is the writer's host's bytes "
-               "sent a byte written (europa's br0, or loopback's lo on the loop leg).")
+               "journal's and chunks' bytes over what they journalled; the link is what europa sent a byte "
+               "written: br0 as the writer reads it, its port enp4s0 as the bench reads it (europa's node "
+               "sends its copies on there too), or loopback's lo on the loop leg.")
     out.append("")
     out.append("| Arm | Depth | device bytes a byte, a copy | the holders' own count | host link tx a byte |")
     out.append("| --- | --- | --- | --- | --- |")
