@@ -740,6 +740,20 @@ impl VolumeWorld {
             self.writers.insert(id, writer);
             return;
         }
+        // a mark's answer older than the newest row the writer has seen is a copy's, decided before
+        // something it has heard of since, perhaps its tract's clear: it settles nothing and changes
+        // nothing, so a mark still out is asked again at the next resend (`x23-resent-clear`)
+        if let Body::RowDecided { cmd: RowCommand::MarkTract { .. }, state, .. } = &msg.body {
+            if writer.row.as_ref().is_some_and(|row| state.version < row.version) {
+                self.put_writer(writer);
+                return;
+            }
+        }
+        // whether the message answers a request still out, rather than a copy answered already
+        let settled = writer
+            .outstanding
+            .iter()
+            .any(|(to, request)| answers(*to, request, msg.from, &msg.body));
         // whatever answers a request it kept for a resend settles that request
         writer
             .outstanding
@@ -753,7 +767,7 @@ impl VolumeWorld {
             }
             Body::RowDecided { cmd, committed, state, .. } => {
                 self.note_row(&mut writer, state);
-                self.row_decided(&mut writer, cmd, *committed, state);
+                self.row_decided(&mut writer, cmd, *committed, state, settled);
             }
             Body::GroupAnswer { group, state } => {
                 writer.reading.remove(group);
@@ -948,7 +962,8 @@ impl VolumeWorld {
     /// * `cmd` - The command
     /// * `committed` - Whether it committed
     /// * `state` - The row after it
-    fn row_decided(&mut self, writer: &mut Writer, cmd: &RowCommand, committed: bool, state: &RowState) {
+    /// * `settled` - Whether it answered a request still out, rather than a copy answered already
+    fn row_decided(&mut self, writer: &mut Writer, cmd: &RowCommand, committed: bool, state: &RowState, settled: bool) {
         // a change of its own the row refuses below another writer's number means it is superseded
         let superseded = !committed && state.writer != writer.number && writer.number > WriterNo(0);
         match cmd {
@@ -965,7 +980,11 @@ impl VolumeWorld {
             }
             RowCommand::MarkTract { tract, .. } => {
                 if committed {
-                    writer.tracts.insert(*tract, TractState::Dirty);
+                    // a clearing tract is the clear's to decide: a copy of its mark answered late
+                    // never lets a write out while the clear may commit (`x23-resent-clear`)
+                    if writer.tracts.get(tract) != Some(&TractState::Clearing) {
+                        writer.tracts.insert(*tract, TractState::Dirty);
+                    }
                 } else if superseded {
                     self.barred(writer);
                 } else {
@@ -973,6 +992,11 @@ impl VolumeWorld {
                 }
             }
             RowCommand::ClearTracts { tracts, .. } => {
+                // a clear's version names it, so an answer to a copy settled already is a late
+                // copy's and changes no tract (`x23-resent-clear`)
+                if !settled && !superseded {
+                    return;
+                }
                 if committed {
                     for tract in tracts {
                         if writer.tracts.get(tract) == Some(&TractState::Clearing) {
@@ -984,8 +1008,12 @@ impl VolumeWorld {
                 } else if superseded {
                     self.barred(writer);
                 } else {
+                    // refused at a version the row has moved past: dirty again, to be cleared at
+                    // the version this answer carries
                     for tract in tracts {
-                        writer.tracts.insert(*tract, TractState::Dirty);
+                        if writer.tracts.get(tract) == Some(&TractState::Clearing) {
+                            writer.tracts.insert(*tract, TractState::Dirty);
+                        }
                     }
                 }
             }
@@ -1774,7 +1802,9 @@ impl VolumeWorld {
         for tract in &covered {
             writer.tracts.insert(*tract, TractState::Clearing);
         }
-        let cmd = RowCommand::ClearTracts { tracts: covered, writer: writer.number };
+        // conditioned on the row's version it last read, so a late copy never clears a later mark
+        let version = writer.row.as_ref().map_or(0, |row| row.version);
+        let cmd = RowCommand::ClearTracts { tracts: covered, writer: writer.number, version };
         self.ask(writer, Endpoint::Row(writer.volume), Body::RowPropose(cmd));
     }
 

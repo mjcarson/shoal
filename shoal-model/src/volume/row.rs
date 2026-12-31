@@ -4,9 +4,11 @@
 //! snapshots ([W16](../../../docs/src/future-work/volumes/volumes-and-rows.md#the-volume-row)). Every
 //! change is conditioned on the row's version or on the writer number of the writer asking, F68's
 //! idiom, which is what bars an old writer from its own row
-//! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)). The group
-//! is an atomic object that applies commands in one order and answers every read with its latest
-//! state: P1-P6 are what it is held to, by the tablet model, and they are not modelled again.
+//! ([W18](../../../docs/src/future-work/volumes/attach-and-takeover.md#the-three-bars)). A tract's
+//! clear is conditioned on both, so a late copy of one never clears a tract marked since
+//! (`x23-resent-clear`). The group is an atomic object that applies commands in one order and
+//! answers every read with its latest state: P1-P6 are what it is held to, by the tablet model, and
+//! they are not modelled again.
 
 use std::collections::BTreeSet;
 
@@ -110,11 +112,17 @@ pub enum RowCommand {
         writer: WriterNo,
     },
     /// Clear tracts whose every write is held everywhere or marked
+    ///
+    /// Conditioned on the row's version as well as the writer number: a writer marks a tract only
+    /// once its clear is answered, so a copy of a clear that lands after a later mark finds the row
+    /// moved and is refused, never leaving a tract clean while a write into it is in flight.
     ClearTracts {
         /// The tracts
         tracts: Vec<Tract>,
         /// The writer number of the writer asking
         writer: WriterNo,
+        /// The row's version the writer last read
+        version: u32,
     },
     /// Name a pending snapshot at a boundary
     Snapshot {
@@ -213,11 +221,16 @@ impl RowGroup {
                     Some(next)
                 }
             }
-            RowCommand::ClearTracts { tracts, writer } => {
+            RowCommand::ClearTracts { tracts, writer, version } => {
                 if *writer != latest.writer || latest.attachment.is_none() {
                     None
                 } else if tracts.iter().all(|tract| !latest.dirty.contains(tract)) {
+                    // every tract clean already: a copy of a clear that committed, answered again
                     return (true, latest);
+                } else if latest.version != *version {
+                    // the row moved since the writer read it, perhaps by a later mark of a tract this
+                    // clear names: a late copy of a clear never clears it
+                    None
                 } else {
                     let mut next = latest.clone();
                     for tract in tracts {
@@ -314,7 +327,7 @@ mod tests {
         assert_eq!(state.writer, WriterNo(2));
         // the old writer can dirty no tract, clear none, snapshot nothing and not detach
         assert!(!row.propose(&RowCommand::MarkTract { tract: Tract(1), writer: WriterNo(1) }).0);
-        assert!(!row.propose(&RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1) }).0);
+        assert!(!row.propose(&RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1), version: state.version }).0);
         assert!(!row.propose(&RowCommand::Snapshot { boundary: Label::new(1, 3), writer: WriterNo(1) }).0);
         assert!(!row.propose(&RowCommand::Detach { writer: WriterNo(1) }).0);
         // and the dirty tract is still the new writer's to reconcile
@@ -346,8 +359,38 @@ mod tests {
         let mut row = attached();
         assert!(row.propose(&RowCommand::MarkTract { tract: Tract(1), writer: WriterNo(1) }).0);
         assert!(!row.propose(&RowCommand::Detach { writer: WriterNo(1) }).0);
-        assert!(row.propose(&RowCommand::ClearTracts { tracts: vec![Tract(1)], writer: WriterNo(1) }).0);
+        let version = row.latest().version;
+        assert!(row.propose(&RowCommand::ClearTracts { tracts: vec![Tract(1)], writer: WriterNo(1), version }).0);
         assert!(row.propose(&RowCommand::Detach { writer: WriterNo(1) }).0);
         assert_eq!(row.latest().attachment, None);
+    }
+
+    /// A copy of a clear delivered after a later mark of its tract is refused, and the tract stays
+    /// dirty, while a copy delivered with every tract still clean is answered again
+    #[test]
+    fn a_late_copy_of_a_clear_never_clears_a_later_mark() {
+        let mut row = attached();
+        // writer 1 dirties tract 0 and clears it at the version it read
+        assert!(row.propose(&RowCommand::MarkTract { tract: Tract(0), writer: WriterNo(1) }).0);
+        let clear = RowCommand::ClearTracts {
+            tracts: vec![Tract(0)],
+            writer: WriterNo(1),
+            version: row.latest().version,
+        };
+        assert!(row.propose(&clear).0);
+        // a copy delivered while the tract is still clean is the same commit, answered again
+        let length = row.history.len();
+        assert!(row.propose(&clear).0);
+        assert_eq!(row.history.len(), length);
+        // the writer marks the tract again for its next write
+        assert!(row.propose(&RowCommand::MarkTract { tract: Tract(0), writer: WriterNo(1) }).0);
+        // and a copy of the old clear delivered after it is refused, leaving the tract dirty
+        let (committed, state) = row.propose(&clear);
+        assert!(!committed);
+        assert!(state.dirty.contains(&Tract(0)));
+        // a clear at the version the writer reads now commits
+        let fresh = RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1), version: state.version };
+        assert!(row.propose(&fresh).0);
+        assert!(row.latest().dirty.is_empty());
     }
 }

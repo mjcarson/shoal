@@ -422,7 +422,7 @@ go through `shoal`.**
   P27 to P34 and a progress bound (`oracle`, `progress`), from a ground truth (`truth`) rebuilt from
   the history alone: every slice records what it holds of a stripe in a `Holds` fact, written and
   durable, at the end of every step that changed it, and no oracle lays a record itself. The safe
-  policy still breaks what ~~six~~ ~~five~~ ~~six~~ ~~five~~ five holes in the pages' rules and the model (three of them found 2026-12-31, one the fence below's cost to progress) and a triage, empty since, explain, each a found node of
+  policy still breaks what ~~six~~ ~~five~~ ~~six~~ ~~five~~ ~~five~~ five holes in the pages' rules and the model (four of them found 2026-12-31, one the fence below's cost to progress) and a triage, empty since, explain, each a found node of
   X23, held as known by `tests/volume_model.rs`, which fails on a break nobody filed or on one that
   no longer breaks. Since x23-marks-from-stale-views (2026-12-31) a missed mark names the positions
   it relies on (`GroupCommand::Mark`'s `relies`: a straggler's holders, or the positions a first
@@ -447,7 +447,13 @@ go through `shoal`.**
   (`PgState::awaited`), counting it toward no floor and never naming it a straggler, and a mark that
   lands on it gives the rebuild up; a recovery begins nothing, since nothing is acknowledged while no
   position is current. `no_rebuild_commits_a_position_lacking_an_acknowledged_write` holds every seed
-  to it. Its saved schedules (`schedules/volume/`) and search are still to come.
+  to it. Since x23-resent-clear (2026-12-31) a tract's clear is conditioned on the row's version as
+  well as the writer number (`RowCommand::ClearTracts`'s `version`), so a resent clear that lands
+  after a later mark of its tract is refused, and a writer acts on a row's answer about a tract only as
+  its own request's: a clear's by its version, a mark's no older than the newest row it has seen and
+  never on a tract it is clearing (`writer_receive`'s `settled`).
+  `no_tract_reads_clean_under_its_writers_write_in_flight` holds every seed to it; it found the hole
+  in 18 runs where the oracles had seen two. Its saved schedules (`schedules/volume/`) and search are still to come.
   Depends on `serde` and
   `serde_json` alone and names no shoal crate; keep it that way, since a schedule that needs the
   engine to replay is worth nothing

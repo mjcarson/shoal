@@ -269,6 +269,52 @@ fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
     );
 }
 
+/// No tract reads clean in its volume's row while the writer the row names has a write into it in
+/// flight across the coverage seeds: a takeover reconciles only the dirty tracts, so a write in flight
+/// in a clean one is left for no successor to reconcile (W16's tract rule, `x23-resent-clear`)
+///
+/// A write is in flight from its sending until every current position holds it or is marked, as the
+/// writer counts it, and a writer the row no longer names is left out, since its successor reconciles
+/// what it had out.
+#[test]
+fn no_tract_reads_clean_under_its_writers_write_in_flight() {
+    // the first step each write was in flight in a tract its row named clean, by its run
+    let mut clean: BTreeMap<(String, u8, String), (u64, u8)> = BTreeMap::new();
+    for params in configurations() {
+        for seed in 0..COVERAGE_SEEDS {
+            let name = format!("{:?}-{:?}-{seed}", params.layout, params.durability);
+            let schedule = generate(&name, seed, &params, VolumePolicy::safe());
+            let mut world = VolumeWorld::new(&schedule.params, schedule.policy);
+            for event in &schedule.events {
+                world.apply(event);
+                // every running writer its volume's row still names
+                for writer in world.writers.values().filter(|writer| writer.runs()) {
+                    let row = world.rows[&writer.volume].latest();
+                    if row.writer != writer.number {
+                        continue;
+                    }
+                    // each write it has in flight in a tract the row names clean
+                    for write in writer.writes.values() {
+                        let tract = writer.layout.tract_of(write.stripe);
+                        if !row.dirty.contains(&tract) {
+                            let key = (name.clone(), writer.id.0, write.label.to_string());
+                            clean.entry(key).or_insert((world.step, tract.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // one line a write, at the first step it was so
+    let lines: Vec<String> = clean
+        .iter()
+        .map(|((run, writer, label), (step, tract))| {
+            format!("{run}: writer {writer}'s write {label} was in flight in tract {tract}, clean in the row, at step {step}")
+        })
+        .collect();
+    assert!(lines.is_empty(), "tracts read clean under a write in flight:\n{}", lines.join("\n"));
+}
+
 /// What the safe policy is known to break across the coverage seeds, by the found node that holds
 /// each hole, every entry a run and a property, or a run and the progress bound it broke
 ///
@@ -317,15 +363,20 @@ fn no_rebuild_commits_a_position_lacking_an_acknowledged_write() {
 /// progress bound to the fence's slower rebuilds, five to a writer that never learned a stripe's
 /// allocation count, one to a slice admitting a superseded writer's write on the row's word, and one
 /// to a snapshot completed before its writer reconciled.
+///
+/// `x23-resent-clear` (2026-12-31) conditions a tract's clear on the row's version as well as the
+/// writer number, and has a writer act on a row's answer about a tract only as its own request's: a
+/// clear's by its version, a mark's no older than the newest row it has seen and never on a tract it
+/// is clearing. `no_tract_reads_clean_under_its_writers_write_in_flight` found the hole in 18 runs
+/// the oracles had seen in two: in 15 a resent clear committed after a later mark, in three a late
+/// answer to a mark's copy made the writer take a clean or clearing tract for dirty. A clear refused at
+/// a moved version moves 57 of the 96 runs, the earliest at step 24, and every break before its
+/// run's divergence stayed as it was. Both of this node's breaks went: ThreeOnThree-WriteThrough-3's,
+/// and ThreeOnThree-WriteBack-3's, which breaks P30 again later from another hole, a restarted
+/// write-back slice answering a FLUSH synced though it lost the write it had answered. Two progress
+/// entries went after their run's divergence, and three of the fenced rebuilds' moved, each traced to a
+/// rebuild in the calm outlasting the bound.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
-    // a resent ClearTracts commits after a later MarkTract, so a tract with a write in flight reads clean
-    (
-        "x23-resent-clear",
-        &[
-            ("ThreeOnThree-WriteThrough-3", "P30"),
-            ("ThreeOnThree-WriteBack-3", "P30"),
-        ],
-    ),
     // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks;
     // no safe seed shows it since x23-rebuild-races-excused-writes fenced the writer at a rebuild's begin
     ("x23-view-keeps-lifted-marks", &[]),
@@ -340,10 +391,9 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
         "x23-fenced-rebuilds-outlast-progress",
         &[
             ("ThreeOnThree-WriteBack-0", "progress-mark"),
-            ("TwoVolumes-WriteThrough-8", "progress-mark"),
-            ("TwoVolumes-WriteThrough-13", "progress-mark"),
-            ("TwoVolumes-WriteBack-7", "progress-mark"),
-            ("TwoVolumes-WriteBack-9", "progress-write"),
+            ("ThreeOnFive-WriteBack-10", "progress-mark"),
+            ("TwoVolumes-WriteThrough-13", "progress-write"),
+            ("TwoVolumes-WriteBack-9", "progress-mark"),
             ("TwoVolumes-WriteBack-12", "progress-write"),
         ],
     ),
@@ -362,6 +412,9 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a slice cut off through a takeover admits the superseded writer's deferred write once the row
     // names a writer at or above it
     ("x23-row-vouches-superseded-writer", &[("ThreeOnThree-WriteThrough-0", "P27")]),
+    // a write-back slice restarted after answering a write answers its writer's FLUSH synced though it
+    // lost the write, so the writer clears the tract with a current position lacking it
+    ("x23-restarted-slice-answers-flush", &[("ThreeOnThree-WriteBack-3", "P30")]),
     // breaks no hole above explains yet, to be traced; none is left since
     // x23-rebuild-races-excused-writes moved every run, its eight untraced
     ("x23-safe-triage", &[]),

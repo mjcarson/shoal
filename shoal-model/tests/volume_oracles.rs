@@ -340,14 +340,14 @@ fn the_p30_oracle_fails_a_quiet_stripe_whose_positions_differ() {
     hand.row(2, RowCommand::MarkTract { tract: Tract(0), writer: WriterNo(1) });
     let op = hand.write(1, 0, &[0], Label::new(1, 1), 3, &[0, 2, 4], None);
     hand.history.complete(op, Outcome::Barred, 6);
-    hand.row(7, RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1) });
+    hand.row(7, RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1), version: 2 });
     assert!(hand.judge().holds(), "{:?}", hand.judge());
     // the same write taken by two positions only
     let mut broken = Hand::attached();
     broken.row(2, RowCommand::MarkTract { tract: Tract(0), writer: WriterNo(1) });
     let op = broken.write(1, 0, &[0], Label::new(1, 1), 3, &[0, 2], None);
     broken.history.complete(op, Outcome::Barred, 6);
-    broken.row(7, RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1) });
+    broken.row(7, RowCommand::ClearTracts { tracts: vec![Tract(0)], writer: WriterNo(1), version: 2 });
     broke(p30(&broken.truth()), Property::P30, 7, "at position 2 on slice 4");
 }
 
