@@ -344,9 +344,11 @@ def main():
     cells = gather(directory)
     rounds = sorted({round_ for figures in cells.values() for round_ in figures})
     out = ["# X24 report", ""]
-    out.append("%d cells over %d rounds; every figure is the median of the rounds with the lowest and the highest in "
-               "brackets, set-apart cells left out. Hosts, devices and builds are in x24-facts.txt; the predictions, "
-               "written first, are x24-predictions.md." % (sum(len(figures) for figures in cells.values()), len(rounds)))
+    # a cell is an arm at a depth and a size in a round, and one object store run gives a cell at each depth
+    out.append("%d cells over %d rounds (an object store run gives a cell at each depth); every figure is the median "
+               "of the rounds with the lowest and the highest in brackets, set-apart cells left out. Hosts, devices "
+               "and builds are in x24-facts.txt; the predictions, written first, are x24-predictions.md."
+               % (sum(len(figures) for figures in cells.values()), len(rounds)))
     out.append("")
     titles = {"lab": "lab: the 970 EVO behind 1 GbE, the writer on europa",
               "loop": "loop: the Optane on europa's loopback"}
