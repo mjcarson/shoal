@@ -376,6 +376,22 @@ fn no_tract_reads_clean_under_its_writers_write_in_flight() {
 /// write-back slice answering a FLUSH synced though it lost the write it had answered. Two progress
 /// entries went after their run's divergence, and three of the fenced rebuilds' moved, each traced to a
 /// rebuild in the calm outlasting the bound.
+///
+/// `x23-safe-triage` (2026-12-31) traced the eight breaks triage last held, each replayed from the
+/// schedule dbcc71e1 generated, on that tree, with the per-step checks added since beside it. Three
+/// were a restarted write-back slice answering its writer's FLUSH synced, by three paths
+/// (`x23-restarted-slice-answers-flush`); one was the rebuild race seen from the writer, which the
+/// fence has closed since; two were writes acknowledged at an allocation count their writer never
+/// learned (`x23-unlearned-allocation-count`); one was a rebuild in the calm outlasting the
+/// progress bound with no fence in it (`x23-fenced-rebuilds-outlast-progress`); and one is a hole
+/// of its own: a rebuild's commit is not conditioned on its sources staying current, so a source a
+/// takeover's touch marked after the listing brought back the old writer's unacknowledged write
+/// (`x23-rebuild-from-a-source-marked-since`). Seeds 16 to 63 of each configuration, run once on
+/// c9ecfd84 and not held here, broke 46 times in 40 of 288 runs: ten from an unlearned count, five
+/// from a restarted slice's FLUSH, five from a write-through slice answering a write `Superseded`
+/// against a discard it had not synced (`x23-superseded-before-sync`), two from a rebuild's copy
+/// lowering an earlier writer's write its target took after the listing
+/// (`x23-copy-lowers-an-earlier-writers-write`), and 24 left to `x23-wider-seeds-triage`.
 const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a writer's view keeps a mark a rebuild lifted, and acknowledges a write the rebuilt position lacks;
     // no safe seed shows it since x23-rebuild-races-excused-writes fenced the writer at a rebuild's begin
@@ -415,9 +431,17 @@ const KNOWN: &[(&str, &[(&str, &str)])] = &[
     // a write-back slice restarted after answering a write answers its writer's FLUSH synced though it
     // lost the write, so the writer clears the tract with a current position lacking it
     ("x23-restarted-slice-answers-flush", &[("ThreeOnThree-WriteBack-3", "P30")]),
-    // breaks no hole above explains yet, to be traced; none is left since
-    // x23-rebuild-races-excused-writes moved every run, its eight untraced
-    ("x23-safe-triage", &[]),
+    // a rebuild's commit is not conditioned on its sources staying current, so a source marked
+    // after the listing brings back what its mark excluded; no safe seed shows it, and it stands by
+    // its trace
+    ("x23-rebuild-from-a-source-marked-since", &[]),
+    // a write-through slice answers a write superseded against a discard it has not synced, which
+    // its writer counts as held; no coverage seed shows it, five breaks of seeds 16 to 63 do
+    ("x23-superseded-before-sync", &[]),
+    // a copy keeps a target's block only under the current writer number, so it lowers a cleanly
+    // detached writer's write the target took after the listing; no coverage seed shows it, one of
+    // seeds 16 to 63 does
+    ("x23-copy-lowers-an-earlier-writers-write", &[]),
 ];
 
 /// The safe policy breaks no property and no progress bound across a block of seeds of every

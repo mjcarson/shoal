@@ -35,9 +35,9 @@
 //! - [`progress`]: with the network healed and every node up, every write is answered, every
 //!   takeover completes and every mark is lifted within a bound.
 //!
-//! The safe policy is the pages' rules as written, and across the seeds it still breaks P27, P28,
-//! P30 and P33, and the progress bound: each break is held in `tests/volume_model.rs` by the found
-//! node of X23 whose hole explains it, or by its triage node.
+//! The safe policy is the pages' rules as written, and across the seeds it still breaks P27, P29 to
+//! P31, P33 and P34, and the progress bound: each break is held in `tests/volume_model.rs` by the
+//! found node of X23 whose hole explains it.
 //!
 //! Bytes are not modelled: a block's content is its label. Clones, the light scrub, the
 //! forwarding of large writes and FUA are not modelled either (decided 2026-12-30).
